@@ -30,10 +30,12 @@ import os
 import shutil
 import socket
 import subprocess
+import tarfile
 import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Callable, Optional
 
 from workflow.deploy.run_changes import git_base
@@ -475,6 +477,81 @@ class Checkpointer:
         return True
 
 
+# --- sending them up ----------------------------------------------------------
+
+# What an uploaded checkpoint holds, top-level files only: the cloud runner
+# reads nothing else. Each is optional but the manifest.
+UPLOAD_MEMBERS = ("manifest.json", "work.bundle", "session.jsonl", "handoff.md")
+# The packed checkpoint while it is sent; removed once it has gone.
+UPLOAD_FILE = "checkpoint.upload.tar.gz"
+
+
+def newest_seq(job_dir: Path) -> int:
+    """The seq of the checkpoint in the job directory; 0 when there is none."""
+    seq = (_read_json(job_dir / "checkpoint" / "manifest.json") or {}).get("seq")
+    return seq if isinstance(seq, int) and not isinstance(seq, bool) and seq > 0 else 0
+
+
+def pack(job_dir: Path, dest: Path) -> Optional[int]:
+    """Pack the newest checkpoint into `dest` as a gzipped tar; returns its seq.
+
+    None when there is no checkpoint, or a newer one was swapped in while it
+    was packed (its files may then be from two checkpoints; the next tick
+    packs the new one).
+    """
+    seq = newest_seq(job_dir)
+    if not seq:
+        return None
+    source = job_dir / "checkpoint"
+    try:
+        with tarfile.open(dest, "w:gz") as tar:
+            for name in UPLOAD_MEMBERS:
+                path = source / name
+                if path.is_file() and not path.is_symlink():
+                    tar.add(path, arcname=name, recursive=False)
+    except (OSError, tarfile.TarError):
+        dest.unlink(missing_ok=True)
+        return None
+    if newest_seq(job_dir) != seq:
+        dest.unlink(missing_ok=True)
+        return None
+    return seq
+
+
+# --- the last one, when a run is moved ------------------------------------------
+
+def take_last(job_dir: Path, why: str = "move") -> bool:
+    """Take a checkpoint of a run whose agent has stopped, from outside it.
+
+    The run's own Checkpointer lived in job_exec, which has ended; this one
+    is put together from what it left: base.json, session.json, cmd.json and
+    the last manifest (for the spend so far and the files outside the repo).
+    True if one was written. Never raises.
+    """
+    try:
+        last = _read_json(job_dir / "checkpoint" / "manifest.json") or {}
+        session = _read_json(job_dir / "session.json") or {}
+        spec = _read_json(job_dir / "cmd.json") or {}
+        cwd = last.get("cwd") or session.get("cwd") or spec.get("cwd")
+        start = _read_json(job_dir / "base.json")
+        if not (start and start.get("top") and start.get("base")
+                and Path(start["top"]).is_dir()):
+            start = None
+        taker = Checkpointer(job_dir, cwd, start, spec.get("env") or None,
+                             last.get("job") or spec.get("job"), background=False)
+        if session.get("id"):
+            taker.session = session
+        spent = last.get("spent") or {}
+        run = SimpleNamespace(
+            session_id=session.get("id") or (last.get("session") or {}).get("id"),
+            steps=spent.get("steps") or 0, cost=spent.get("costUsd"),
+            tokens=spent.get("tokens"),
+            recorder=SimpleNamespace(files=[{"path": p} for p in last.get("outside") or []]))
+        return taker.take(run, why)
+    except Exception:
+        return False
+
+
 # --- dropping them ------------------------------------------------------------
 
 # A failed run's checkpoint is kept this long, to be continued from.
@@ -505,6 +582,7 @@ def discard(job_dir: Path) -> None:
     except OSError:
         pass
     (job_dir / "ckpt.index").unlink(missing_ok=True)
+    (job_dir / UPLOAD_FILE).unlink(missing_ok=True)
 
 
 # --- following up on a run that ended ------------------------------------------
