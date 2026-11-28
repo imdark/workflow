@@ -117,17 +117,25 @@ class JobClient:
         self.token = token or load_token()
         self.timeout = timeout
 
-    def _request(self, method: str, path: str, payload: Optional[dict] = None) -> dict:
+    def _request(self, method: str, path: str, payload: Optional[dict] = None,
+                 raw=None, raw_size: Optional[int] = None) -> dict:
+        """Send JSON `payload`, or `raw` (bytes or an open file of `raw_size`
+        bytes) as application/octet-stream; returns the JSON answer."""
         if not self.token:
             raise NotesGraphError(
                 "No NotesGraph token. Run 'wf deploy notes-login <token>' first."
             )
-        body = json.dumps(payload).encode("utf-8") if payload is not None else None
-        request = urllib.request.Request(
-            f"{self.url}{path}", data=body, method=method,
-            headers={"Authorization": f"Bearer {self.token}",
-                     "Content-Type": "application/json"},
-        )
+        headers = {"Authorization": f"Bearer {self.token}"}
+        if raw is not None:
+            body = raw
+            headers["Content-Type"] = "application/octet-stream"
+            if raw_size is not None:
+                headers["Content-Length"] = str(raw_size)
+        else:
+            body = json.dumps(payload).encode("utf-8") if payload is not None else None
+            headers["Content-Type"] = "application/json"
+        request = urllib.request.Request(f"{self.url}{path}", data=body, method=method,
+                                         headers=headers)
         try:
             with urllib.request.urlopen(request, timeout=self.timeout) as response:
                 raw = response.read().decode("utf-8")
@@ -140,10 +148,12 @@ class JobClient:
                     # SPA, which answers 200 with index.html. Without this the
                     # failure reads as a parse error rather than what it is.
                     if raw.lstrip()[:1] == "<":
-                        raise NotesGraphError(
+                        error = NotesGraphError(
                             f"{path} returned a web page, not JSON — the agent "
-                            "jobs API is not deployed on this server."
-                        ) from e
+                            "jobs API is not deployed on this server.")
+                        # Said apart from a failure: a server without this path.
+                        error.no_api = True
+                        raise error from e
                     raise NotesGraphError(f"{path} returned invalid JSON: {e}") from e
         except urllib.error.HTTPError as e:
             detail = ""
@@ -206,6 +216,14 @@ class JobClient:
         return self._request("POST", f"{self._base()}/jobs/{job_id}/report",
                              {"leaseSeconds": LEASE_SECONDS, **fields}).get("job")
 
+    def upload_checkpoint(self, job_id: str, seq: int, path: Path) -> dict:
+        """Send a running job's checkpoint (a gzipped tar, see checkpoint.pack);
+        returns {seq, at, size} as the server kept it."""
+        with open(path, "rb") as body:
+            return self._request(
+                "POST", f"{self._base()}/jobs/{job_id}/checkpoint?seq={int(seq)}",
+                raw=body, raw_size=os.fstat(body.fileno()).st_size).get("checkpoint") or {}
+
     def list_jobs(self, device_key: Optional[str] = None) -> list:
         query = f"?device={device_key}" if device_key else ""
         return self._request("GET", f"{self._base()}/jobs{query}").get("jobs", [])
@@ -239,7 +257,7 @@ def follow_log(client: JobClient, job_id: str, follow: bool = False,
             if not question.get("answeredAt") and question["id"] not in seen_questions:
                 seen_questions.add(question["id"])
                 yield "question", question
-        if not follow or job.get("status") in ("done", "error", "cancelled"):
+        if not follow or job.get("status") in ("done", "error", "cancelled", "moved"):
             yield "end", job
             return
         sleep(poll_seconds)
@@ -1225,7 +1243,16 @@ def _stop(session: Optional[str], proc: Optional[subprocess.Popen],
 
 
 class JobCancelled(Exception):
-    """The job was cancelled from NotesGraph while it ran."""
+    """The job was stopped from NotesGraph while it ran: `reason` is
+    "cancelled", or "move"/"moved" for a run going on elsewhere (see _Reporter)."""
+
+    def __init__(self, reason: str = "cancelled"):
+        super().__init__(reason)
+        self.reason = reason
+
+    @property
+    def moving(self) -> bool:
+        return self.reason in ("move", "moved")
 
 
 def run_job(job: Job, config: Optional[dict] = None, timeout: Optional[int] = None,
@@ -1239,7 +1266,9 @@ def run_job(job: Job, config: Optional[dict] = None, timeout: Optional[int] = No
     Runs non-interactively, in a tmux session named by `tmux_session_name`
     when tmux is installed, so anyone on the machine can attach and watch.
     Every `tick_seconds` the transcript produced since the last tick is
-    passed to `on_tick`; it returns True to cancel the run.
+    passed to `on_tick`; it returns True to stop the run, which then raises
+    JobCancelled with the tick's `stop_reason`, if it has one. A run stopped
+    to move keeps its worktree, for the checkpoint taken after it.
 
     A job whose model is "claude-code" runs Claude Code with NotesGraph's
     tools and can ask the user questions (`client` is then required, to
@@ -1399,20 +1428,25 @@ def run_job(job: Job, config: Optional[dict] = None, timeout: Optional[int] = No
             from workflow.session import task_branch_name
             # So `wf start` sees this repo is busy, as it does for `wf ai`.
             create_ai_pid_file(repo_path, issue.key, task_branch_name(issue))
+    moving = False
     try:
         return _watch(job, job_dir, timeout, on_tick, use_tmux, tick_seconds)
+    except JobCancelled as stopped:
+        moving = stopped.moving
+        raise
     finally:
         # Holds the NotesGraph token; nothing needs it once the run is over.
         (job_dir / "mcp.json").unlink(missing_ok=True)
         with _SETUP_LOCK:
-            if job.model == CLAUDE_CODE_MODEL:
+            if job.model == CLAUDE_CODE_MODEL and not moving:
                 _drop_worktree_if_empty(tree_dir)
             if issue is not None:
                 _save_session(issue, job_dir, workdir)
             if repo_path:
                 from workflow.pid_manager import remove_ai_pid_file
                 remove_ai_pid_file(repo_path)
-            if job.model == WORKFLOW_MODEL and workdir is not None and workdir != job_dir:
+            if (job.model == WORKFLOW_MODEL and workdir is not None and workdir != job_dir
+                    and not moving):
                 _drop_task_worktree(workdir)
 
 
@@ -1449,7 +1483,7 @@ def _watch(job: Job, job_dir: Path, timeout: Optional[int],
         text = drain()
         if on_tick and on_tick(text) and not done:
             _stop(session, proc, job_dir)
-            raise JobCancelled()
+            raise JobCancelled(getattr(on_tick, "stop_reason", None) or "cancelled")
         if done:
             break
         if deadline is None:
@@ -1498,21 +1532,111 @@ def _usage(outcome: dict) -> dict:
     return usage
 
 
+# The most a checkpoint upload may weigh: the server keeps none bigger.
+MAX_UPLOAD_BYTES = 100 * 1024 * 1024
+
+
+class _CheckpointUploader:
+    """Sends a running job's newest checkpoint to the server (docs/MOBILE_AGENTS.md).
+
+    `tick` runs on every reporter tick. When the job directory holds a
+    checkpoint newer than the last one sent, it is packed and posted on a
+    thread of its own, so the transcript never waits on it, and one at a
+    time, so they arrive in order. An upload that fails on the network is
+    tried again on a later tick, by then perhaps with a newer checkpoint in
+    its place. A server from before checkpoints (404) is not asked again for
+    this job; one that refuses a checkpoint (400: too big, or the job has
+    stopped running) is not sent that one again.
+    """
+
+    def __init__(self, client: JobClient, job_id: str, job_dir: Path):
+        self.client, self.job_id, self.job_dir = client, job_id, job_dir
+        self.sent = 0
+        self.unsupported = False
+        self.thread: Optional[threading.Thread] = None
+
+    def tick(self) -> bool:
+        """Start sending a newer checkpoint if there is one; True if started."""
+        if self.unsupported or (self.thread is not None and self.thread.is_alive()):
+            return False
+        if checkpoint.newest_seq(self.job_dir) <= self.sent:
+            return False
+        self.thread = threading.Thread(target=self._send, name=f"upload-{self.job_id[:8]}",
+                                       daemon=True)
+        self.thread.start()
+        return True
+
+    def wait(self) -> None:
+        if self.thread is not None:
+            self.thread.join()
+            self.thread = None
+
+    def flush(self) -> bool:
+        """Send the newest checkpoint now, after any upload in flight; True
+        if the server has it."""
+        self.wait()
+        if self.unsupported:
+            return False
+        newest = checkpoint.newest_seq(self.job_dir)
+        if not newest:
+            return False
+        return newest <= self.sent or self._send()
+
+    def _send(self) -> bool:
+        dest = self.job_dir / checkpoint.UPLOAD_FILE
+        seq = None
+        try:
+            seq = checkpoint.pack(self.job_dir, dest)
+            if seq is None or seq <= self.sent:
+                return False
+            if dest.stat().st_size > MAX_UPLOAD_BYTES:
+                # Never kept: the run goes on, and so do its next checkpoints.
+                self.sent = seq
+                return False
+            self.client.upload_checkpoint(self.job_id, seq, dest)
+            self.sent = seq
+            return True
+        except NotesGraphError as e:
+            status = getattr(e, "status", None)
+            if status == 404 or getattr(e, "no_api", False):
+                self.unsupported = True
+            elif status in (400, 413) and seq is not None:
+                self.sent = seq
+            return False
+        except Exception:
+            return False
+        finally:
+            dest.unlink(missing_ok=True)
+
+
 class _Reporter:
     """Ships a running job's transcript and renews its lease.
 
     Called on every tick of `run_job`. Text is sent as it arrives; with
     nothing new, a bare report still goes out every HEARTBEAT_SECONDS so a
     long quiet run is not re-claimed. Single-threaded on purpose: reports
-    for one job then can never arrive out of order.
+    for one job then can never arrive out of order. Checkpoints go up beside
+    the reports, through `uploader`, never holding them up.
+
+    Returns True to stop the run, and says why in `stop_reason`: the job was
+    "cancelled", it already "moved" to another device (the server moved it
+    without waiting), or the person asked to "move" it (`move_to`, the
+    device), which this runner hands over (see _hand_over).
     """
 
-    def __init__(self, client: JobClient, job_id: str, session: Optional[str]):
+    def __init__(self, client: JobClient, job_id: str, session: Optional[str],
+                 uploader: Optional[_CheckpointUploader] = None):
         self.client, self.job_id, self.session = client, job_id, session
+        self.uploader = uploader
         self.pending = ""
         self.last = 0.0
+        self.stop_reason: Optional[str] = None
+        self.move_to: Optional[str] = None
+        self.moved_to: Optional[str] = None
 
     def __call__(self, text: str) -> bool:
+        if self.uploader is not None:
+            self.uploader.tick()
         self.pending += text
         if not self.pending and time.monotonic() - self.last < HEARTBEAT_SECONDS:
             return False
@@ -1529,7 +1653,14 @@ class _Reporter:
             # the correct outcome if this runner has actually died.
             return False
         self.pending, self.last = "", time.monotonic()
-        return (job or {}).get("status") == "cancelled"
+        job = job or {}
+        if job.get("status") == "cancelled":
+            self.stop_reason = "cancelled"
+        elif job.get("status") == "moved":
+            self.stop_reason, self.moved_to = "moved", job.get("movedTo")
+        elif job.get("moveTo"):
+            self.stop_reason, self.move_to = "move", job["moveTo"]
+        return self.stop_reason is not None
 
 
 def _run_automation(client: JobClient, job: Job, emit) -> bool:
@@ -1555,13 +1686,38 @@ def _run_automation(client: JobClient, job: Job, emit) -> bool:
     return False
 
 
+def _hand_over(client: JobClient, job: Job, reporter: _Reporter, reason: str) -> None:
+    """A run stopped because it is going on on another device.
+
+    Asked to move ("move"), with its agent now stopped: take a last
+    checkpoint, send it, and report `moved` with the transcript not yet
+    sent, which tells the server the hand-over is done. A checkpoint that
+    can't be taken or sent doesn't hold that up: the server moves the run
+    from the newest one it has. Already moved ("moved"): there is nothing
+    to hand over; the server has stopped taking this run's reports.
+    """
+    if reason != "move":
+        return
+    reporter.uploader.wait()
+    checkpoint.take_last(JOB_ROOT / job.id, "move")
+    reporter.uploader.flush()
+    try:
+        client.report(job.id, status="moved",
+                      **({"logAppend": reporter.pending} if reporter.pending else {}))
+        reporter.pending = ""
+    except NotesGraphError:
+        # The server moves it anyway once it has waited long enough.
+        pass
+
+
 def _run_claimed(client: JobClient, job: Job, config, emit) -> bool:
     """Run a claimed job and report how it ended. True if it finished."""
     if job.kind == "automation":
         return _run_automation(client, job, emit)
     session = tmux_session_name(job.id) if shutil.which("tmux") else None
     emit("claimed", job, session or "")
-    reporter = _Reporter(client, job.id, session)
+    uploader = _CheckpointUploader(client, job.id, JOB_ROOT / job.id)
+    reporter = _Reporter(client, job.id, session, uploader)
     try:
         outcome = run_job(job, config, on_tick=reporter,
                           use_tmux=session is not None, client=client)
@@ -1574,11 +1730,20 @@ def _run_claimed(client: JobClient, job: Job, config, emit) -> bool:
         checkpoint.discard(JOB_ROOT / job.id)
         emit("done", job)
         return True
-    except JobCancelled:
-        # Stopped on purpose: nothing will continue it.
-        checkpoint.discard(JOB_ROOT / job.id)
-        emit("cancelled", job)
+    except JobCancelled as stopped:
+        if stopped.moving:
+            # It goes on elsewhere from its checkpoint; the worktree and the
+            # checkpoint ref stay, for whatever this run got further than that.
+            _hand_over(client, job, reporter, stopped.reason)
+            emit("moved", job, reporter.moved_to or reporter.move_to or "")
+        else:
+            # Stopped on purpose: nothing will continue it.
+            checkpoint.discard(JOB_ROOT / job.id)
+            emit("cancelled", job)
     except Exception as e:
+        # The checkpoint job_exec took as it failed, so Continue elsewhere
+        # starts from the latest; the server takes none once the job ended.
+        uploader.flush()
         try:
             client.report(job.id, status="error", error=str(e)[:2000],
                           **(e.usage if isinstance(e, RunFailed) else {}),

@@ -94,6 +94,10 @@ def agent_serve(
             console.print(f"   [green]✓[/green] {job.agent_name} finished")
         elif kind == "cancelled":
             console.print(f"   [dim]■ {job.agent_name} cancelled from NotesGraph[/dim]")
+        elif kind == "moved":
+            where = f" to {detail}" if detail else ""
+            console.print(f"   [cyan]↪[/cyan] {job.agent_name} moved{where}; "
+                          "its worktree stays here")
         elif kind == "failed":
             console.print(f"   [red]✗[/red] {job.agent_name}: {detail}")
         elif kind == "error":
@@ -203,7 +207,7 @@ def agent_jobs(
         return
 
     styles = {"done": "green", "error": "red", "running": "yellow",
-              "queued": "cyan", "cancelled": "dim"}
+              "queued": "cyan", "cancelled": "dim", "moved": "cyan"}
     for job in jobs:
         when = time.strftime("%m-%d %H:%M", time.localtime(job.get("createdAt", 0)))
         status = job.get("status", "?")
