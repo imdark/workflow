@@ -1,11 +1,12 @@
 """Checkpoints: what a run carries if it has to start again (docs/MOBILE_AGENTS.md).
 
 A run is packed while it is healthy, because a device that has lost the
-network can pack nothing. This is phase 1 of that design: checkpoints are
-written into the job directory, and a job that is claimed again on the same
-device resumes its Claude session (`claude --resume`) in the worktree its
-first attempt left, instead of starting over. Uploading them, so a run can
-move to another device, comes later.
+network can pack nothing. Checkpoints are written into the job directory,
+and a job that is claimed again on the same device resumes its Claude
+session (`claude --resume`) in the worktree its first attempt left, instead
+of starting over (phase 1). The runner also sends each new one to the server
+(`pack`, and jobs._CheckpointUploader), so a run can move to another device
+and go on there (phase 2).
 
 Files in <job-dir>:
     base.json        where the repo stood before the first attempt
