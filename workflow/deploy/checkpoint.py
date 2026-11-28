@@ -15,9 +15,10 @@ Files in <job-dir>:
     session.json     the provider's session {"id", "cwd", "file"?},
                      written as soon as the session starts
     checkpoint/      the newest checkpoint, replaced whole each time:
-        manifest.json    job, seq, when, why, device, session, repo,
-                         spent, outside
-        work.bundle      git bundle base..snapshot (see `snapshot`)
+        manifest.json    job, seq, when, why, device, cwd, session, repo
+                         (base, branch, remote, top, head, checkpoint,
+                         headBranch), spent, outside
+        work.bundle      git bundle of the snapshot (see `bundle_range`)
         session.jsonl    a copy of Claude's session transcript
 
 A checkpoint holds no secrets: mcp.json (the NotesGraph token) is never in
@@ -264,9 +265,27 @@ def snapshot(top: str, job_id: str, scratch: Path) -> Optional[dict]:
     return {**staged, "commit": made} if made else None
 
 
+def head_branch(top: str) -> Optional[str]:
+    """The branch checked out at `top`, or None on a detached HEAD."""
+    return _git(top, "symbolic-ref", "--short", "-q", "HEAD") or None
+
+
+def bundle_range(top: str, base: str, job_id: str) -> list:
+    """What the bundle holds: everything the checkpoint has that origin lacks.
+
+    Another machine opens it in a clone of origin, so its prerequisites have
+    to be commits origin has; `base` may be a local commit that was never
+    pushed. A repo with no remote-tracking refs falls back to base..checkpoint.
+    """
+    ref = REF_PREFIX + job_id
+    if _git(top, "for-each-ref", "--count=1", "--format=%(refname)", "refs/remotes/origin"):
+        return [ref, "--not", "--remotes=origin"]
+    return [f"{base}..{ref}"]
+
+
 def write_bundle(top: str, base: str, job_id: str, path: Path) -> Optional[str]:
-    """Bundle what the run made since `base`; None when it fits, else why not."""
-    if _git(top, "bundle", "create", str(path), f"{base}..{REF_PREFIX}{job_id}") is None:
+    """Bundle what the run made (see bundle_range); None when it fits, else why not."""
+    if _git(top, "bundle", "create", str(path), *bundle_range(top, base, job_id)) is None:
         path.unlink(missing_ok=True)
         return "git could not bundle the work"
     if path.stat().st_size > MAX_BUNDLE_BYTES:
@@ -419,6 +438,8 @@ class Checkpointer:
             "spent": {"costUsd": facts["cost"], "tokens": facts["tokens"],
                       "steps": facts["steps"]},
         }
+        if self.cwd:
+            manifest["cwd"] = self.cwd
         if session_id:
             manifest["session"] = {"id": session_id, "copied": bool(
                 session_file and _copy_session(session_file, new / "session.jsonl"))}
@@ -426,7 +447,11 @@ class Checkpointer:
         if self.start and made:
             repo = {key: self.start[key] for key in ("base", "branch", "remote")
                     if self.start.get(key)}
-            repo.update(head=staged["head"], checkpoint=made)
+            # The cloud places cwd at the same path under its own checkout.
+            repo.update(top=self.start["top"], head=staged["head"], checkpoint=made)
+            branch = head_branch(self.start["top"])
+            if branch:
+                repo["headBranch"] = branch
             if staged["skipped"]:
                 repo["filesSkipped"] = staged["skipped"]
             skipped = write_bundle(self.start["top"], self.start["base"],
