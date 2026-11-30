@@ -74,6 +74,37 @@ def _project_tracker_key(project_config):
     return "Project Key", None
 
 
+def _resolve_linear_project(ref, team=None):
+    """Look a Linear project up for `wf project add --linear-project`.
+
+    Returns (team key, {"project": name, "project_id": uuid}) or, after
+    printing why, None. The team comes from the project when it has exactly
+    one; `team` must otherwise name one of the project's teams.
+    """
+    backend = get_backend(load_effective_config(), force_type="linear")
+    if not backend:
+        return None
+    try:
+        found = backend.resolve_project(ref)
+    except Exception as e:
+        console.print(f"❌ Could not find the Linear project: {e}")
+        return None
+
+    teams = found["teams"]
+    if team:
+        team = team.strip().upper()
+        if team not in teams:
+            console.print(f"❌ Linear project '{found['name']}' is not in team {team}. Its teams: {', '.join(teams) or '(none)'}")
+            return None
+    elif len(teams) == 1:
+        team = teams[0]
+    else:
+        console.print(f"❌ Linear project '{found['name']}' spans {len(teams)} teams ({', '.join(teams) or 'none'}). Pick one with --linear-team")
+        return None
+
+    return team, {"project": found["name"], "project_id": found["id"]}
+
+
 def _issue_link(backend, issue, cfg=None):
     """Web URL for an issue, whichever backend it came from.
 
@@ -238,13 +269,17 @@ def project_add(
     jira_token: str = typer.Option(None, help="Jira API token"),
     jira_project: str = typer.Option(None, help="Jira project key"),
     linear_team: str = typer.Option(None, help="Linear team key (use instead of the --jira-* options)"),
+    linear_project: str = typer.Option(
+        None, "--linear-project",
+        help="Scope to one Linear project: its URL, slug id or name. The team is taken from the project unless --linear-team is given",
+    ),
     markdown: bool = typer.Option(False, "--markdown", help="Track tasks as local markdown files in ~/.wf/tasks/<name>"),
     default_repo: str = typer.Option(None, help="Default repository path")
 ):
     """Add a new project configuration, tracked in Jira, Linear or local markdown"""
     try:
         chosen = [f for f, on in (
-            ("--markdown", markdown), ("--linear-team", linear_team), ("--jira-*", jira_project),
+            ("--markdown", markdown), ("--linear-team", linear_team or linear_project), ("--jira-*", jira_project),
         ) if on]
         if len(chosen) > 1:
             console.print(f"❌ Pass only one tracker: {', '.join(chosen)} were all given")
@@ -260,12 +295,18 @@ def project_add(
                 "git_enabled": True,
                 "github_enabled": False,
             }
-        elif linear_team:
+        elif linear_team or linear_project:
+            linear_block = {}
+            if linear_project:
+                resolved = _resolve_linear_project(linear_project, linear_team)
+                if resolved is None:
+                    return
+                linear_team, linear_block = resolved
             project_config = {
                 "name": linear_team.upper(),
                 "task_backend": "linear",
                 # The API key lives in the Keychain, not per-project config.
-                "linear": {"team": linear_team.upper()},
+                "linear": {"team": linear_team.upper(), **linear_block},
                 "repositories": {},
                 "git_enabled": True,
                 "github_enabled": False,
@@ -311,6 +352,8 @@ def project_add(
         if jira_url:
             console.print(f"🔗 Jira: {jira_url}")
         console.print(f"📝 {tracker_label}: {tracker_key}")
+        if project_config.get("linear", {}).get("project"):
+            console.print(f"📁 Linear Project: {project_config['linear']['project']}")
         if markdown:
             console.print(f"📂 Tasks: {Path.home() / '.wf' / 'tasks' / name.lower()}")
         if default_repo:
@@ -404,6 +447,8 @@ def project_list():
             default_repo = project_config.get("default_repo")
             console.print(f"{i}. {project_name}{marker}")
             console.print(f"   {tracker_label}: {tracker_key or 'Unknown'}")
+            if project_config.get("linear", {}).get("project"):
+                console.print(f"   Linear Project: {project_config['linear']['project']}")
             console.print(f"   Repositories: {len(repos)}")
             if default_repo:
                 console.print(f"   Default Repo: {default_repo}")

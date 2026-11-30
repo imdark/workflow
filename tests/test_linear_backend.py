@@ -783,3 +783,120 @@ class TestWorkflowIntrospection:
 ])
 def test_looks_like_uuid(value, expected):
     assert _looks_like_uuid(value) is expected
+
+
+# ---------------------------------------------------------------------------
+# Scoping a wf project to one Linear project (linear.project)
+# ---------------------------------------------------------------------------
+
+PROJECT_NODE = {
+    "id": "proj-uuid",
+    "name": "Security",
+    "slugId": "724445b7e39e",
+    "url": "https://linear.app/acme/project/security-724445b7e39e",
+    "teams": {"nodes": [{"key": "ENG"}]},
+}
+
+
+def project_page(*nodes):
+    return {"projects": {"nodes": [dict(n) for n in nodes]}}
+
+
+class TestProjectScope:
+    SCOPED = {"project": "Security", "project_id": "proj-uuid"}
+
+    @pytest.mark.parametrize("ref,expected", [
+        ("https://linear.app/acme/project/security-724445b7e39e/overview", {"slugId": {"eq": "724445b7e39e"}}),
+        ("https://linear.app/acme/project/security-724445b7e39e", {"slugId": {"eq": "724445b7e39e"}}),
+        ("0f8fad5b-d9cb-469f-a165-70867728950e", {"id": {"eq": "0f8fad5b-d9cb-469f-a165-70867728950e"}}),
+        ("Security", {"name": {"eqIgnoreCase": "Security"}}),
+        ("724445b7e39e", {"or": [{"slugId": {"eq": "724445b7e39e"}}, {"name": {"eqIgnoreCase": "724445b7e39e"}}]}),
+    ])
+    def test_resolves_a_project_from_url_uuid_slug_or_name(self, monkeypatch, ref, expected):
+        client = FakeClient([project_page(PROJECT_NODE)])
+        backend = make_backend(monkeypatch, client)
+        found = backend.resolve_project(ref)
+        assert client.last_variables()["filter"] == expected
+        assert (found["id"], found["name"], found["teams"]) == ("proj-uuid", "Security", ["ENG"])
+
+    def test_unknown_project_is_an_error(self, monkeypatch):
+        backend = make_backend(monkeypatch, FakeClient([project_page()]))
+        with pytest.raises(LinearError, match="No Linear project matches 'Nope'"):
+            backend.resolve_project("Nope")
+
+    def test_ambiguous_name_asks_for_a_url(self, monkeypatch):
+        other = dict(PROJECT_NODE, id="proj-2", url="https://linear.app/acme/project/security-aaaaaaaaaaaa")
+        backend = make_backend(monkeypatch, FakeClient([project_page(PROJECT_NODE, other)]))
+        with pytest.raises(LinearError, match="matches 2 Linear projects"):
+            backend.resolve_project("Security")
+
+    def test_assigned_tasks_are_limited_to_the_project(self, monkeypatch):
+        client = FakeClient([{"viewer": {"assignedIssues": {"nodes": [ISSUE_NODE]}}}])
+        backend = make_backend(monkeypatch, client, linear_cfg=self.SCOPED)
+        backend.get_assigned_tasks()
+        assert client.last_variables()["filter"] == {
+            "state": {"type": {"nin": ["completed", "canceled"]}},
+            "project": {"id": {"eq": "proj-uuid"}},
+        }
+        assert len(client.calls) == 1  # project_id saves the lookup
+
+    def test_assigned_tasks_are_unscoped_without_a_project(self, monkeypatch):
+        client = FakeClient([{"viewer": {"assignedIssues": {"nodes": []}}}])
+        backend = make_backend(monkeypatch, client)
+        backend.get_assigned_tasks()
+        assert client.last_variables()["filter"] == {"state": {"type": {"nin": ["completed", "canceled"]}}}
+
+    def test_a_project_configured_by_name_only_is_looked_up_once(self, monkeypatch):
+        client = FakeClient([
+            project_page(PROJECT_NODE),
+            {"issues": {"nodes": []}},
+            {"issues": {"nodes": []}},
+        ])
+        backend = make_backend(monkeypatch, client, linear_cfg={"project": "Security"})
+        backend.list_tasks()
+        backend.list_tasks()
+        assert client.last_variables()["filter"] == {
+            "project": {"id": {"eq": "proj-uuid"}},
+            "assignee": {"isMe": {"eq": True}},
+        }
+
+    def test_a_project_that_cannot_be_found_does_not_widen_the_scope(self, monkeypatch):
+        backend = make_backend(monkeypatch, FakeClient([project_page()]), linear_cfg={"project": "Gone"})
+        with pytest.raises(LinearError, match="No Linear project matches 'Gone'"):
+            backend.get_assigned_tasks()
+
+    def test_explicit_project_name_overrides_the_scope(self, monkeypatch):
+        client = FakeClient([{"issues": {"nodes": []}}])
+        backend = make_backend(monkeypatch, client, linear_cfg=self.SCOPED)
+        backend.list_tasks(project_name="Teleop")
+        assert client.last_variables()["filter"] == {"project": {"name": {"eqIgnoreCase": "Teleop"}}}
+
+    def _create_client(self):
+        return FakeClient(handler=lambda doc, v: (
+            {"viewer": {"id": "user-uuid", "name": "me", "displayName": "Me", "email": "m@e.com"}}
+            if "viewer {" in doc
+            else {"team": {"activeCycle": None}} if "activeCycle" in doc
+            else {"issueCreate": {"success": True, "issue": ISSUE_NODE}}
+        ))
+
+    def test_new_issues_are_created_in_the_project(self, monkeypatch, capsys):
+        client = self._create_client()
+        backend = make_backend(monkeypatch, client, linear_cfg=self.SCOPED)
+        backend.create_issue("Rotate the keys", "")
+        assert client.last_variables()["input"]["projectId"] == "proj-uuid"
+        assert "to project Security" in capsys.readouterr().out
+
+    def test_new_issues_have_no_project_without_a_scope(self, monkeypatch):
+        client = self._create_client()
+        backend = make_backend(monkeypatch, client)
+        backend.create_issue("Rotate the keys", "")
+        assert "projectId" not in client.last_variables()["input"]
+
+    def test_an_issue_for_another_team_stays_out_of_the_project(self, monkeypatch):
+        ops = dict(TEAM, id="ops-uuid", key="OPS")
+        client = self._create_client()
+        backend = make_backend(monkeypatch, client, linear_cfg=self.SCOPED, teams=(TEAM, ops))
+        backend.create_issue("Rotate the keys", "", project_key="OPS")
+        sent = client.last_variables()["input"]
+        assert sent["teamId"] == "ops-uuid"
+        assert "projectId" not in sent

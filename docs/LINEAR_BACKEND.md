@@ -125,6 +125,28 @@ wf project add teleop --linear-team PAN --default-repo ~/code/teleop
 That writes `task_backend: linear` and `linear.team` into the project's config,
 which then wins over the global setting for commands run inside it.
 
+### Scoping to one Linear project
+
+A team often holds several Linear projects. To work against just one, give its
+URL, slug id or name:
+
+```bash
+wf project add security \
+  --linear-project https://linear.app/acme/project/security-724445b7e39e \
+  --default-repo ~/code/security
+```
+
+The team is read from the project (pass `--linear-team` when the project spans
+several). This stores `linear.project` (the name) and `linear.project_id`, and
+from then on, inside that wf project:
+
+- task pickers, completion and `wf task list` show only that project's issues,
+- new issues are created in that project.
+
+An issue key typed with another team's prefix is still honoured and is not
+added to the project. `wf task list --project <name>` overrides the scope for
+one listing.
+
 ## Not the Slack `@Linear` flow
 
 `wf slack teleop-linear-sync` and `wf slack teleop-convert` are a separate,
