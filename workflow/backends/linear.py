@@ -40,6 +40,11 @@ LINEAR_API_URL = "https://api.linear.app/graphql"
 # so asking for 100 teams x 100 states at once is rejected as "Query too
 # complex". These sizes stay well inside the limit; _teams() pages.
 TEAMS_PAGE_SIZE = 25
+
+# A project URL ends in "<name-slug>-<slugId>", optionally followed by a tab
+# such as /overview: https://linear.app/acme/project/security-724445b7e39e
+_PROJECT_URL_RE = re.compile(r"/project/(?:[^/?#]*-)?([0-9a-f]{12})(?:[/?#]|$)")
+_PROJECT_SLUG_RE = re.compile(r"[0-9a-f]{12}")
 STATES_PAGE_SIZE = 50
 
 # Linear's numeric priority scale, and the names people actually type.
@@ -231,6 +236,7 @@ class LinearBackend(TaskBackend):
         self._active_cycle_cache_ttl = 300  # Cache active cycle for 5 minutes
 
         self._viewer_cache = None
+        self._project_scope_cache = None  # {} once resolved to "no scope"
         self._variable_resolver = VariableResolver(self._cfg)
 
     def _get_config(self):
@@ -244,6 +250,67 @@ class LinearBackend(TaskBackend):
     def _default_team_key(self) -> Optional[str]:
         key = self._linear_cfg.get("team")
         return key.upper() if key else None
+
+    def resolve_project(self, ref: str) -> Dict[str, Any]:
+        """Find one Linear project from its URL, slug id, UUID or name.
+
+        Returns {id, name, slugId, url, teams}. Raises LinearError when
+        nothing matches or a name matches several projects."""
+        ref = (ref or "").strip()
+        url_match = _PROJECT_URL_RE.search(ref)
+        if url_match:
+            project_filter = {"slugId": {"eq": url_match.group(1)}}
+        elif _looks_like_uuid(ref):
+            project_filter = {"id": {"eq": ref}}
+        elif _PROJECT_SLUG_RE.fullmatch(ref):
+            project_filter = {"or": [{"slugId": {"eq": ref}}, {"name": {"eqIgnoreCase": ref}}]}
+        else:
+            project_filter = {"name": {"eqIgnoreCase": ref}}
+
+        data = self.client.query("""
+            query($filter: ProjectFilter) {
+              projects(first: 10, filter: $filter) {
+                nodes { id name slugId url teams { nodes { key } } }
+              }
+            }
+        """, {"filter": project_filter})
+        nodes = data["projects"]["nodes"]
+        if not nodes:
+            raise LinearError(f"No Linear project matches '{ref}'")
+        if len(nodes) > 1:
+            urls = ", ".join(n.get("url") or n["id"] for n in nodes)
+            raise LinearError(f"'{ref}' matches {len(nodes)} Linear projects; pass one project's URL: {urls}")
+        node = nodes[0]
+        node["teams"] = [t["key"].upper() for t in (node.get("teams") or {}).get("nodes", [])]
+        return node
+
+    def _default_project(self) -> Optional[Dict[str, Any]]:
+        """The Linear project this wf project is scoped to (`linear.project`,
+        with `linear.project_id` saving the lookup), or None when the scope
+        is the whole team. Raises when a configured project can't be found,
+        rather than silently widening the scope."""
+        if self._project_scope_cache is not None:
+            return self._project_scope_cache or None
+
+        project_id = self._linear_cfg.get("project_id")
+        ref = self._linear_cfg.get("project")
+        if project_id:
+            scope = {"id": project_id, "name": ref or project_id, "teams": []}
+        elif ref:
+            scope = self.resolve_project(ref)
+        else:
+            scope = {}
+        self._project_scope_cache = scope
+        return scope or None
+
+    def _project_scope_for(self, team_key: Optional[str]) -> Optional[Dict[str, Any]]:
+        """The configured project, if issues of `team_key` belong in it: an
+        explicitly different team (`OPS-...` typed into a PAN project) is
+        outside the scope."""
+        default_team = self._default_team_key()
+        if team_key and default_team and team_key.upper() != default_team:
+            return None
+        return self._default_project()
 
     def _viewer(self) -> Dict[str, Any]:
         if self._viewer_cache is None:
@@ -505,17 +572,18 @@ class LinearBackend(TaskBackend):
                 and now - self._cache_time < self._cache_ttl):
             return self._assigned_issues_cache
 
+        issue_filter: Dict[str, Any] = {"state": {"type": {"nin": ["completed", "canceled"]}}}
+        scope = self._default_project()
+        if scope:
+            issue_filter["project"] = {"id": {"eq": scope["id"]}}
+
         data = self.client.query("""
-            query {
+            query($filter: IssueFilter) {
               viewer {
-                assignedIssues(
-                  first: 100
-                  orderBy: updatedAt
-                  filter: { state: { type: { nin: ["completed", "canceled"] } } }
-                ) { nodes { %s } }
+                assignedIssues(first: 100, orderBy: updatedAt, filter: $filter) { nodes { %s } }
               }
             }
-        """ % ISSUE_FIELDS)
+        """ % ISSUE_FIELDS, {"filter": issue_filter})
         nodes = data["viewer"]["assignedIssues"]["nodes"]
 
         # Keep the raw nodes so select_interactively() can show statuses and
@@ -535,8 +603,13 @@ class LinearBackend(TaskBackend):
 
         `project_name` accepts either a team key (ENG) or a Linear project
         name, since the CLI's --project flag is shared with Jira where the
-        two concepts are one."""
+        two concepts are one. Without it, a wf project scoped to a Linear
+        project (`linear.project`) lists only that project's issues."""
         issue_filter: Dict[str, Any] = {}
+
+        scope = None if project_name else self._default_project()
+        if scope:
+            issue_filter["project"] = {"id": {"eq": scope["id"]}}
 
         if project_name:
             team_keys = {t["key"].upper() for t in self._teams()}
@@ -667,6 +740,10 @@ class LinearBackend(TaskBackend):
                 "description": description or "",
             }
 
+            scope = self._project_scope_for(project_key)
+            if scope:
+                issue_input["projectId"] = scope["id"]
+
             try:
                 issue_input["assigneeId"] = self._viewer()["id"]
             except LinearError as e:
@@ -708,6 +785,8 @@ class LinearBackend(TaskBackend):
                 typer.echo(f"👤 Assigned ticket {task.key} to current user")
             if issue_input.get("cycleId"):
                 typer.echo(f"🏃 Added ticket {task.key} to active cycle")
+            if issue_input.get("projectId"):
+                typer.echo(f"📁 Added ticket {task.key} to project {scope['name']}")
             return task.to_issue()
 
         except Exception as e:
