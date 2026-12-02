@@ -3518,6 +3518,13 @@ def ai(
     provider = get_ai_provider(session_project)
     say(f"Using AI provider: {provider.name}")
 
+    # The Mac stays awake for as long as this command runs, so a session
+    # left working is not cut off by sleep. `ai.caffeinate: false` in the wf
+    # config turns it off.
+    if sys.platform == "darwin" and (load_effective_config(session_project).get("ai") or {}).get("caffeinate", True):
+        from workflow.deploy.job_exec import keep_awake
+        keep_awake(os.getpid())
+
     try:
         transcript = provider.run(context, issue, args=claude_args, project=session_project)
         debug(f"provider.run returned, transcript length: {len(transcript) if transcript else 0}")
