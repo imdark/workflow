@@ -469,6 +469,9 @@ agent:
   caffeinate: true
 ```
 
+`wf ai` does the same for an interactive session: the Mac stays awake until
+the command exits. `ai.caffeinate: false` turns that off.
+
 ## The "Agent rules" note
 
 The conventions a Claude run follows (facts go under "Agent memory", every

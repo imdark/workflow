@@ -54,13 +54,16 @@ def test_claude_loads_wf_tools_unless_mcp_is_strict():
         assert not ClaudeProvider().loads_wf_tools()
 
 
-def _invoke(provider, argv, task=None):
+def _invoke(provider, argv, task=None, config=None):
     import workflow.cli as cli
     def pick(project=None):
         provider.picked = project
         return provider
 
     with mock.patch("workflow.ai.get_ai_provider", side_effect=pick), \
+         mock.patch("workflow.deploy.job_exec.keep_awake") as provider.keep_awake, \
+         mock.patch("workflow.cli.sys.platform", "darwin"), \
+         mock.patch("workflow.cli.load_effective_config", return_value=config or {}), \
          mock.patch("workflow.cli.get_current_task", return_value=task), \
          mock.patch("workflow.cli.build_context", return_value="CTX", create=True), \
          mock.patch("workflow.ai_context.build_context", return_value="CTX"):
@@ -72,6 +75,18 @@ def test_cli_forwards_args_after_double_dash():
     r = _invoke(p, ["--", "-r", "abc", "--model", "opus"])
     assert r.exit_code == 0, r.output
     assert p.calls == [(None, ["-r", "abc", "--model", "opus"])]
+
+
+def test_cli_keeps_the_mac_awake_for_the_session_unless_configured_off():
+    import os
+
+    p = _Provider()
+    r = _invoke(p, [])
+    assert r.exit_code == 0, r.output
+    p.keep_awake.assert_called_once_with(os.getpid())
+    r = _invoke(p, [], config={"ai": {"caffeinate": False}})
+    assert r.exit_code == 0, r.output
+    p.keep_awake.assert_not_called()
 
 
 def test_cli_resume_skips_task_context_but_prompt_wins():
