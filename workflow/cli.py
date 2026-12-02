@@ -3391,12 +3391,15 @@ def ai(
     resume/continue flag (-r, -c, --from-pr) it is left out: that session
     already has it. With no current task Claude starts without context.
 
+    A claude verb (wf ai -- remote-control, -- mcp list, -- doctor) runs as
+    given under the project's Claude account: nothing is piped or added.
+
     --here infers the project from the folder you run in; --project names
     one. A current task from another project is then left out.
     """
     # Use configurable AI provider
     from workflow.ai import get_ai_provider
-    from workflow.ai_providers.claude import resumes_session, prints_once
+    from workflow.ai_providers.claude import resumes_session, prints_once, runs_command
     from workflow.memory import save_session, save_summary, save_meta
     from workflow.pid_manager import create_ai_pid_file, remove_ai_pid_file
     from workflow.projects import (get_default_repo, get_project, get_current_project,
@@ -3436,6 +3439,22 @@ def ai(
         else:
             say(f"📁 No project's repository contains {os.getcwd()}; "
                 f"using the current project ({get_current_project() or 'none'})")
+
+    # The Mac stays awake for as long as this command runs, so a session
+    # left working is not cut off by sleep. `ai.caffeinate: false` in the wf
+    # config turns it off.
+    if sys.platform == "darwin" and (load_effective_config(session_project).get("ai") or {}).get("caffeinate", True):
+        from workflow.deploy.job_exec import keep_awake
+        keep_awake(os.getpid())
+
+    if runs_command(claude_args):
+        # `wf ai -- remote-control`, `-- mcp list`, `-- doctor`: a claude verb,
+        # not a session. It runs as given under the project's Claude account,
+        # with no task context, wf-tools config, plugin dir or transcript.
+        import subprocess
+        from workflow.session import apply_claude_env
+        apply_claude_env(project=session_project)
+        raise typer.Exit(subprocess.call(["claude", *claude_args]))
 
     # Create PID file to track this AI session
     pid_file = None
@@ -3517,13 +3536,6 @@ def ai(
 
     provider = get_ai_provider(session_project)
     say(f"Using AI provider: {provider.name}")
-
-    # The Mac stays awake for as long as this command runs, so a session
-    # left working is not cut off by sleep. `ai.caffeinate: false` in the wf
-    # config turns it off.
-    if sys.platform == "darwin" and (load_effective_config(session_project).get("ai") or {}).get("caffeinate", True):
-        from workflow.deploy.job_exec import keep_awake
-        keep_awake(os.getpid())
 
     try:
         transcript = provider.run(context, issue, args=claude_args, project=session_project)

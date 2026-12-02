@@ -92,6 +92,27 @@ def resumes_session(args) -> bool:
     return False
 
 
+# Verbs of the claude CLI (`claude --help`, plus remote-control, which it
+# does not list). They are their own programs, not sessions: remote-control
+# refuses to start with --mcp-config before it, and none reads a piped prompt.
+CLAUDE_COMMANDS = {
+    "agents", "attach", "auth", "auto-mode", "doctor", "gateway", "import",
+    "install", "kill", "logs", "mcp", "plugin", "plugins", "purge", "rc",
+    "remote-control", "respawn", "rm", "setup-token", "stop", "ultrareview",
+    "update", "upgrade",
+}
+
+
+def runs_command(args) -> bool:
+    """True when `args` start with a claude verb, e.g. ["remote-control", "--name", "x"].
+
+    Only the first argument counts: after a flag, a word may be that flag's
+    value or the prompt.
+    """
+    args = [a for a in args or () if a != "--"]
+    return bool(args) and args[0] in CLAUDE_COMMANDS
+
+
 def prints_once(args) -> bool:
     """True when `args` run claude in print mode: one answer, no session to track."""
     return any(a in ("-p", "--print") or a.startswith("--print=") for a in args or ())

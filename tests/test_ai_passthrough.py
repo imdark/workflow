@@ -149,3 +149,27 @@ def test_cli_project_flag_rejects_unknown_and_excludes_here():
     r = _invoke(p, ["--here", "--project", "x"])
     assert r.exit_code == 2
     assert p.calls == []
+
+
+def test_runs_command_looks_only_at_the_first_argument():
+    from workflow.ai_providers.claude import runs_command
+
+    assert runs_command(["remote-control", "--name", "x"])
+    assert runs_command(["--", "mcp", "list"])
+    assert not runs_command([])
+    assert not runs_command(["--model", "opus"])
+    assert not runs_command(["-p", "doctor"])  # the prompt, not the verb
+    assert not runs_command(["fix the mcp server"])
+
+
+def test_cli_runs_a_claude_verb_untouched_under_the_project_account():
+    task = mock.Mock(key="T-1")
+    p = _Provider()
+    with mock.patch("subprocess.call", return_value=3) as call, \
+         mock.patch("workflow.session.apply_claude_env") as env, \
+         mock.patch("workflow.projects.get_project", return_value={"name": "acme"}):
+        r = _invoke(p, ["--project", "acme", "--", "remote-control", "--name", "x"], task=task)
+    assert r.exit_code == 3, r.output
+    call.assert_called_once_with(["claude", "remote-control", "--name", "x"])
+    env.assert_called_once_with(project="acme")
+    assert p.calls == []  # no session: nothing piped, no wf-tools config
