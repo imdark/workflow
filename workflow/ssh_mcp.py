@@ -103,8 +103,9 @@ def build_server():
             "in Bash. The shell keeps state between commands (cwd, exported variables). "
             "Sessions are shared by all Claude sessions on this machine (ssh_list), and "
             "one session runs one command at a time: open more sessions to run commands "
-            "in parallel. Authentication is non-interactive (keys or ssh-agent; hosts "
-            "from ~/.ssh/config work)."
+            "in parallel. Authentication is non-interactive: keys or ssh-agent (hosts "
+            "from ~/.ssh/config work), or pass `password` to ssh_open for hosts that "
+            "only take a password."
         ),
     )
 
@@ -117,10 +118,11 @@ def build_server():
         options: Annotated[Optional[List[str]], "Extra `ssh -o` options, e.g. ['ProxyJump=bastion']"] = None,
         cwd: Annotated[Optional[str], "Remote directory to start in"] = None,
         label: Annotated[Optional[str], "A note on what the session is for, shown by ssh_list"] = None,
+        password: Annotated[Optional[str], "Password, for hosts without key auth (uses sshpass; never shown by ssh_list)"] = None,
     ) -> str:
         """Open a persistent SSH session and return its session_id for ssh_exec."""
         return _tool("open", 60, host=host, user=user, port=port, identity_file=identity_file,
-                     options=options, cwd=cwd, label=label)
+                     options=options, cwd=cwd, label=label, password=password)
 
     @mcp.tool()
     def ssh_exec(

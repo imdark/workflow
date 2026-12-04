@@ -23,6 +23,7 @@ import json
 import os
 import secrets
 import shlex
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -115,10 +116,13 @@ class Job:
 
 
 class Session:
-    def __init__(self, session_id: str, host: str, argv: List[str], label: Optional[str]):
+    def __init__(self, session_id: str, host: str, argv: List[str], label: Optional[str],
+                 env: Optional[Dict[str, str]] = None):
         self.id = session_id
         self.host = host
         self.argv = argv
+        # Extra environment for ssh (SSHPASS); kept out of argv so `ps` never shows it.
+        self.env = {**os.environ, **env} if env else None
         self.label = label
         self.created = time.time()
         self.last_used = self.created
@@ -155,6 +159,7 @@ class Session:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             start_new_session=True,
+            env=self.env,
         )
         asyncio.ensure_future(self._read("stdout", self.proc.stdout))
         asyncio.ensure_future(self._read("stderr", self.proc.stderr))
@@ -253,6 +258,7 @@ class Session:
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            env=self.env,
         )
         _, err = await asyncio.wait_for(proc.communicate(), CONNECT_TIMEOUT)
         return {"interrupted": proc.returncode == 0,
@@ -272,10 +278,14 @@ class Session:
 
 
 def ssh_argv(host: str, user: Optional[str], port: Optional[int], identity_file: Optional[str],
-             options: Optional[List[str]]) -> List[str]:
-    argv = [
+             options: Optional[List[str]], password: bool = False) -> List[str]:
+    """The ssh command line. With `password`, ssh runs under `sshpass -e`, which
+    reads the password from $SSHPASS, and BatchMode is off because it disables
+    password prompts."""
+    prefix = ["sshpass", "-e"] if password else []
+    argv = prefix + [
         "ssh", "-T",
-        "-o", "BatchMode=yes",
+        "-o", "NumberOfPasswordPrompts=1" if password else "BatchMode=yes",
         "-o", f"ConnectTimeout={CONNECT_TIMEOUT}",
         "-o", "ServerAliveInterval=30",
         "-o", "ServerAliveCountMax=4",
@@ -307,11 +317,15 @@ class Daemon:
         return session
 
     async def op_open(self, host, user=None, port=None, identity_file=None, options=None,
-                      cwd=None, label=None):
+                      cwd=None, label=None, password=None):
         if not host:
             raise SessionError("host is required")
+        if password and not shutil.which("sshpass"):
+            raise SessionError("password auth needs sshpass on this machine (brew install sshpass)")
         session_id = "s-" + secrets.token_hex(4)
-        session = Session(session_id, host, ssh_argv(host, user, port, identity_file, options), label)
+        argv = ssh_argv(host, user, port, identity_file, options, bool(password))
+        session = Session(session_id, host, argv, label,
+                          env={"SSHPASS": password} if password else None)
         await session.start(cwd)
         self.sessions[session_id] = session
         return session.describe()

@@ -35,6 +35,38 @@ def test_ssh_argv_passes_connection_options():
     assert argv[-2:] == ["box", ssh_daemon.REMOTE_SHELL]
 
 
+def test_ssh_argv_password_uses_sshpass_without_batch_mode():
+    argv = ssh_daemon.ssh_argv("box", "me", None, None, None, True)
+    assert argv[:4] == ["sshpass", "-e", "ssh", "-T"]
+    assert "BatchMode=yes" not in argv
+    assert argv[-2:] == ["box", ssh_daemon.REMOTE_SHELL]
+
+
+def test_password_reaches_ssh_env_not_argv_or_listing(monkeypatch):
+    monkeypatch.setattr(ssh_daemon.shutil, "which", lambda name: "/usr/bin/" + name)
+    seen = {}
+
+    def fake_argv(host, user, port, identity_file, options, password=False):
+        seen["password_flag"] = password
+        return ["sh", "-c", ssh_daemon.REMOTE_SHELL]
+
+    monkeypatch.setattr(ssh_daemon, "ssh_argv", fake_argv)
+    d = ssh_daemon.Daemon()
+
+    async def go():
+        opened = await d.op_open("box", password="s3cret")
+        sid = opened["session_id"]
+        out = await d.op_exec(sid, 'printf %s "$SSHPASS"')
+        listing = await d.op_list()
+        await d.op_close(sid)
+        return opened, out, listing
+
+    opened, out, listing = run(go())
+    assert seen["password_flag"] is True
+    assert out["stdout"] == "s3cret"
+    assert "s3cret" not in json.dumps(opened) + json.dumps(listing)
+
+
 def test_state_carries_between_commands(daemon):
     async def go():
         s = await daemon.op_open("box", cwd="/tmp")
