@@ -154,17 +154,66 @@ def test_parallel_sessions_run_concurrently(daemon):
     assert len(listed["sessions"]) == 2
 
 
-def test_exit_closes_session(daemon):
+def test_dropped_connection_reconnects_on_next_command_in_same_dir(daemon, tmp_path):
     async def go():
         sid = (await daemon.op_open("box"))["session_id"]
+        await daemon.op_exec(sid, f"cd {tmp_path}; export X=1")
         r = await daemon.op_exec(sid, "exit 3", timeout=5)
-        with pytest.raises(ssh_daemon.SessionError, match="closed"):
-            await daemon.op_exec(sid, "true")
-        return r
+        after = await daemon.op_exec(sid, 'pwd; echo "x=$X"')
+        listed = (await daemon.op_list())["sessions"][0]
+        await daemon.op_close(sid)
+        return r, after, listed
 
-    r = run(go())
-    assert r["exit_code"] is None
-    assert "session closed" in r["error"]
+    r, after, listed = run(go())
+    assert r["exit_code"] is None and "session closed" in r["error"]
+    assert after["exit_code"] == 0
+    assert after["stdout"] == f"{tmp_path}\nx=\n"          # same directory; shell variables reset
+    assert "reconnected" in after
+    assert listed["alive"] is True and listed["reconnects"] == 1
+
+
+def test_maintain_reopens_dead_sessions_in_the_background(daemon):
+    async def go():
+        sid = (await daemon.op_open("box"))["session_id"]
+        session = daemon.sessions[sid]
+        session.proc.kill()
+        await session.proc.wait()
+        await asyncio.sleep(0.1)
+        dead = session.alive
+        await daemon.maintain()
+        alive = session.alive
+        r = await daemon.op_exec(sid, "echo up")
+        await daemon.op_close(sid)
+        return dead, alive, r
+
+    dead, alive, r = run(go())
+    assert dead is False and alive is True
+    assert r["stdout"] == "up\n" and "reconnected" not in r
+
+
+def test_closed_session_is_not_reopened(daemon):
+    async def go():
+        sid = (await daemon.op_open("box"))["session_id"]
+        session = daemon.sessions[sid]
+        await daemon.op_close(sid)
+        await daemon.maintain()
+        return session.alive, sid in daemon.sessions
+
+    alive, kept = run(go())
+    assert alive is False and kept is False
+
+
+def test_idle_sessions_are_kept_by_default(daemon):
+    async def go():
+        sid = (await daemon.op_open("box"))["session_id"]
+        daemon.sessions[sid].last_used -= 30 * 24 * 3600
+        await daemon.maintain()
+        kept = sid in daemon.sessions and daemon.sessions[sid].alive
+        await daemon.op_close(sid)
+        return kept
+
+    assert ssh_daemon.IDLE_TIMEOUT is None
+    assert run(go()) is True
 
 
 def test_output_is_cut_to_its_end(daemon):
