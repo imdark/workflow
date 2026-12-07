@@ -19,6 +19,11 @@ from workflow.ssh_daemon import LOG_PATH, SOCKET_PATH, STATE_DIR
 
 # Room for the daemon to answer after a command's own timeout runs out.
 SLACK_SECONDS = 15
+# The longest one tool call waits. A call still open when the user interrupts is abandoned by Claude Code, and the
+# answer it sends later ("a response for an unknown message ID") makes Claude Code drop this whole server (2026-12-04:
+# a 300 s ssh_exec, interrupted at ~60 s, answered at 300 s and took the ssh tools down for the rest of the session).
+# So no call stays open long: a command still running after this is followed with ssh_read.
+MAX_WAIT_SECONDS = 100
 
 
 class DaemonError(Exception):
@@ -92,6 +97,13 @@ def _tool(op: str, wait: float, **args) -> str:
         return "Error: the ssh daemon did not answer in time"
 
 
+async def _atool(op: str, wait: float, **args) -> str:
+    """_tool off the event loop. abandon_on_cancel: when the client cancels the call, the request ends at once and
+    no late answer is sent for it; the daemon keeps running the command (ssh_read picks it up)."""
+    import anyio
+    return await anyio.to_thread.run_sync(lambda: _tool(op, wait, **args), abandon_on_cancel=True)
+
+
 def build_server():
     from fastmcp import FastMCP
 
@@ -103,13 +115,17 @@ def build_server():
             "in Bash. The shell keeps state between commands (cwd, exported variables). "
             "Sessions are shared by all Claude sessions on this machine (ssh_list), and "
             "one session runs one command at a time: open more sessions to run commands "
-            "in parallel. Authentication is non-interactive (keys or ssh-agent; hosts "
-            "from ~/.ssh/config work)."
+            "in parallel. Authentication is non-interactive: keys or ssh-agent (hosts "
+            "from ~/.ssh/config work), or pass `password` to ssh_open for hosts that "
+            "only take a password. Sessions stay open until ssh_close: a dropped "
+            "connection is reopened automatically (same directory, shell variables "
+            f"reset). One call waits at most {MAX_WAIT_SECONDS} s; a longer command keeps "
+            "running and is followed with ssh_read."
         ),
     )
 
     @mcp.tool()
-    def ssh_open(
+    async def ssh_open(
         host: Annotated[str, "Host name, IP, or a Host alias from ~/.ssh/config"],
         user: Annotated[Optional[str], "Remote user (default: from ssh config)"] = None,
         port: Annotated[Optional[int], "Port (default: from ssh config, else 22)"] = None,
@@ -117,46 +133,49 @@ def build_server():
         options: Annotated[Optional[List[str]], "Extra `ssh -o` options, e.g. ['ProxyJump=bastion']"] = None,
         cwd: Annotated[Optional[str], "Remote directory to start in"] = None,
         label: Annotated[Optional[str], "A note on what the session is for, shown by ssh_list"] = None,
+        password: Annotated[Optional[str], "Password, for hosts without key auth (uses sshpass; never shown by ssh_list)"] = None,
     ) -> str:
         """Open a persistent SSH session and return its session_id for ssh_exec."""
-        return _tool("open", 60, host=host, user=user, port=port, identity_file=identity_file,
-                     options=options, cwd=cwd, label=label)
+        return await _atool("open", 60, host=host, user=user, port=port, identity_file=identity_file,
+                     options=options, cwd=cwd, label=label, password=password)
 
     @mcp.tool()
-    def ssh_exec(
+    async def ssh_exec(
         session_id: Annotated[str, "Id from ssh_open"],
         command: Annotated[str, "Shell command; runs in the session's shell, so cd/export persist"],
-        timeout: Annotated[float, "Seconds to wait; a command still running after it keeps running (follow with ssh_read)"] = 120,
+        timeout: Annotated[float, f"Seconds to wait (at most {MAX_WAIT_SECONDS}); a command still running after it keeps running (follow with ssh_read)"] = 90,
         max_output: Annotated[int, "Characters kept per stream; longer output keeps its end"] = 30000,
     ) -> str:
         """Run a command in an open session. Returns stdout, stderr, exit_code and cwd; stdin is /dev/null."""
-        return _tool("exec", timeout + SLACK_SECONDS, session_id=session_id, command=command,
+        timeout = min(float(timeout), MAX_WAIT_SECONDS)
+        return await _atool("exec", timeout + SLACK_SECONDS, session_id=session_id, command=command,
                      timeout=timeout, max_output=max_output)
 
     @mcp.tool()
-    def ssh_read(
+    async def ssh_read(
         session_id: Annotated[str, "Id from ssh_open"],
         timeout: Annotated[float, "Seconds to wait for the command to finish"] = 30,
         max_output: Annotated[int, "Characters kept per stream"] = 30000,
     ) -> str:
         """Get output a still-running command produced since the last read, and its exit code once done."""
-        return _tool("read", timeout + SLACK_SECONDS, session_id=session_id, timeout=timeout,
+        timeout = min(float(timeout), MAX_WAIT_SECONDS)
+        return await _atool("read", timeout + SLACK_SECONDS, session_id=session_id, timeout=timeout,
                      max_output=max_output)
 
     @mcp.tool()
-    def ssh_interrupt(session_id: Annotated[str, "Id from ssh_open"]) -> str:
+    async def ssh_interrupt(session_id: Annotated[str, "Id from ssh_open"]) -> str:
         """Send SIGINT to the command running in a session (like Ctrl-C); the session stays open."""
-        return _tool("interrupt", 45, session_id=session_id)
+        return await _atool("interrupt", 45, session_id=session_id)
 
     @mcp.tool()
-    def ssh_list() -> str:
+    async def ssh_list() -> str:
         """List open sessions from every Claude session on this machine."""
-        return _tool("list", 10)
+        return await _atool("list", 10)
 
     @mcp.tool()
-    def ssh_close(session_id: Annotated[str, "Id from ssh_open"]) -> str:
+    async def ssh_close(session_id: Annotated[str, "Id from ssh_open"]) -> str:
         """Close a session and its connection."""
-        return _tool("close", 15, session_id=session_id)
+        return await _atool("close", 15, session_id=session_id)
 
     return mcp
 

@@ -23,6 +23,7 @@ import json
 import os
 import secrets
 import shlex
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -37,7 +38,10 @@ LOG_PATH = STATE_DIR / "daemon.log"
 REMOTE_SHELL = "command -v bash >/dev/null 2>&1 && exec bash -l; exec sh -l"
 
 CONNECT_TIMEOUT = 30
-IDLE_TIMEOUT = 8 * 3600
+# Sessions are kept until closed: a dead connection is reopened (in the background by reap, and on the next
+# command), so a network blip or a sleep of the laptop does not lose the session. None: never close an idle one.
+IDLE_TIMEOUT: Optional[float] = None
+RECONNECT_EVERY = 60
 MAX_OUTPUT = 30000
 
 
@@ -115,10 +119,13 @@ class Job:
 
 
 class Session:
-    def __init__(self, session_id: str, host: str, argv: List[str], label: Optional[str]):
+    def __init__(self, session_id: str, host: str, argv: List[str], label: Optional[str],
+                 env: Optional[Dict[str, str]] = None):
         self.id = session_id
         self.host = host
         self.argv = argv
+        # Extra environment for ssh (SSHPASS); kept out of argv so `ps` never shows it.
+        self.env = {**os.environ, **env} if env else None
         self.label = label
         self.created = time.time()
         self.last_used = self.created
@@ -129,6 +136,10 @@ class Session:
         self.closed_reason: Optional[str] = None
         self.lock = asyncio.Lock()
         self.ssh_errors = bytearray()
+        self.start_cwd: Optional[str] = None
+        self.reconnects = 0
+        self.last_reconnect_error: Optional[str] = None
+        self.closed_by_user = False
 
     @property
     def alive(self) -> bool:
@@ -145,19 +156,27 @@ class Session:
             "cwd": self.cwd,
             "created": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(self.created)),
             "idle_seconds": int(time.time() - self.last_used),
-            "closed_reason": self.closed_reason,
+            "closed_reason": None if self.alive else self.closed_reason,
+            "reconnects": self.reconnects,
+            "last_reconnect_error": None if self.alive else self.last_reconnect_error,
         }
 
     async def start(self, cwd: Optional[str]):
+        if self.start_cwd is None:
+            self.start_cwd = cwd
+        self.ssh_errors = bytearray()
+        self.job = None
+        self.closed_reason = None
         self.proc = await asyncio.create_subprocess_exec(
             *self.argv,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             start_new_session=True,
+            env=self.env,
         )
-        asyncio.ensure_future(self._read("stdout", self.proc.stdout))
-        asyncio.ensure_future(self._read("stderr", self.proc.stderr))
+        asyncio.ensure_future(self._read("stdout", self.proc.stdout, self.proc))
+        asyncio.ensure_future(self._read("stderr", self.proc.stderr, self.proc))
         setup = "echo $$" + (f"; cd {shlex.quote(cwd)}" if cwd else "")
         try:
             result = await asyncio.wait_for(self._run(setup), CONNECT_TIMEOUT)
@@ -175,22 +194,40 @@ class Session:
         lines = result["stdout"].strip().splitlines()
         self.remote_pid = lines[-1].strip() if lines and lines[-1].strip().isdigit() else None
 
-    async def _read(self, stream: str, reader: asyncio.StreamReader):
+    async def _read(self, stream: str, reader: asyncio.StreamReader, proc):
         while True:
             data = await reader.read(65536)
             if not data:
                 break
+            if proc is not self.proc:                                  # an older connection's late output
+                continue
             if self.job is not None:
                 self.job.feed(stream, data)
             elif stream == "stderr":
                 # Before the first command: ssh's own errors (auth, host key).
                 self.ssh_errors.extend(data[-4096:])
-        if self.proc:
-            await self.proc.wait()
+        await proc.wait()
+        if proc is not self.proc:                                      # replaced by a reconnect meanwhile
+            return
         if not self.closed_reason:
-            self.closed_reason = f"ssh exited with code {self.proc.returncode if self.proc else '?'}"
+            self.closed_reason = f"ssh exited with code {proc.returncode}"
         if self.job is not None and not self.job.done.is_set():
             self.job.done.set()
+
+    async def reconnect(self) -> None:
+        """Open the connection again with the same ssh command, in the last known directory. Shell variables
+        and the like are lost; the working directory is kept."""
+        old = self.proc
+        if old is not None and old.returncode is None:
+            old.kill()
+            await old.wait()
+        try:
+            await self.start(self.cwd or self.start_cwd)
+        except SessionError as e:
+            self.last_reconnect_error = str(e)
+            raise
+        self.reconnects += 1
+        self.last_reconnect_error = None
 
     async def _run(self, command: str) -> dict:
         """Send a command and wait for it to finish (the caller bounds the wait)."""
@@ -227,6 +264,13 @@ class Session:
         return result
 
     async def exec(self, command: str, timeout: float, max_output: int) -> dict:
+        reconnected = None
+        if not self.alive and not self.closed_by_user:
+            was = self.closed_reason
+            async with self.lock:
+                if not self.alive:
+                    await self.reconnect()
+            reconnected = f"the connection had dropped ({was}); reconnected in {self.cwd or self.start_cwd or '~'}: shell variables are reset"
         if self.job and not self.job.done.is_set():
             raise SessionError(
                 f"session {self.id} is still running {self.job.command!r}; "
@@ -234,7 +278,10 @@ class Session:
         async with self.lock:
             self._send(command)
             await self.proc.stdin.drain()
-            return await self._wait(timeout, max_output)
+            result = await self._wait(timeout, max_output)
+        if reconnected:
+            result["reconnected"] = reconnected
+        return result
 
     async def read(self, timeout: float, max_output: int) -> dict:
         if self.job is None:
@@ -253,12 +300,14 @@ class Session:
             stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
+            env=self.env,
         )
         _, err = await asyncio.wait_for(proc.communicate(), CONNECT_TIMEOUT)
         return {"interrupted": proc.returncode == 0,
                 "detail": err.decode(errors="replace").strip() or "sent SIGINT"}
 
-    async def close(self, reason: str = "closed"):
+    async def close(self, reason: str = "closed", by_user: bool = False):
+        self.closed_by_user = self.closed_by_user or by_user
         self.closed_reason = self.closed_reason or reason
         if self.proc and self.proc.returncode is None:
             try:
@@ -272,10 +321,14 @@ class Session:
 
 
 def ssh_argv(host: str, user: Optional[str], port: Optional[int], identity_file: Optional[str],
-             options: Optional[List[str]]) -> List[str]:
-    argv = [
+             options: Optional[List[str]], password: bool = False) -> List[str]:
+    """The ssh command line. With `password`, ssh runs under `sshpass -e`, which
+    reads the password from $SSHPASS, and BatchMode is off because it disables
+    password prompts."""
+    prefix = ["sshpass", "-e"] if password else []
+    argv = prefix + [
         "ssh", "-T",
-        "-o", "BatchMode=yes",
+        "-o", "NumberOfPasswordPrompts=1" if password else "BatchMode=yes",
         "-o", f"ConnectTimeout={CONNECT_TIMEOUT}",
         "-o", "ServerAliveInterval=30",
         "-o", "ServerAliveCountMax=4",
@@ -307,11 +360,15 @@ class Daemon:
         return session
 
     async def op_open(self, host, user=None, port=None, identity_file=None, options=None,
-                      cwd=None, label=None):
+                      cwd=None, label=None, password=None):
         if not host:
             raise SessionError("host is required")
+        if password and not shutil.which("sshpass"):
+            raise SessionError("password auth needs sshpass on this machine (brew install sshpass)")
         session_id = "s-" + secrets.token_hex(4)
-        session = Session(session_id, host, ssh_argv(host, user, port, identity_file, options), label)
+        argv = ssh_argv(host, user, port, identity_file, options, bool(password))
+        session = Session(session_id, host, argv, label,
+                          env={"SSHPASS": password} if password else None)
         await session.start(cwd)
         self.sessions[session_id] = session
         return session.describe()
@@ -327,7 +384,7 @@ class Daemon:
 
     async def op_close(self, session_id):
         session = self._get(session_id)
-        await session.close()
+        await session.close(by_user=True)
         del self.sessions[session_id]
         return {"closed": session_id}
 
@@ -339,7 +396,7 @@ class Daemon:
 
     async def op_shutdown(self):
         for session in list(self.sessions.values()):
-            await session.close("daemon stopped")
+            await session.close("daemon stopped", by_user=True)
         self.sessions.clear()
         asyncio.get_event_loop().call_later(0.1, os._exit, 0)
         return {"stopped": True}
@@ -362,15 +419,26 @@ class Daemon:
             writer.close()
 
     async def reap(self):
-        """Drop sessions that died and close ones idle past IDLE_TIMEOUT."""
+        """Keep sessions up: reopen any whose connection died (a failure is retried on the next round), and
+        close ones idle past IDLE_TIMEOUT when one is set."""
         while True:
-            await asyncio.sleep(60)
-            now = time.time()
-            for session in list(self.sessions.values()):
-                busy = session.job and not session.job.done.is_set()
-                if not session.alive or (not busy and now - session.last_used > IDLE_TIMEOUT):
-                    await session.close("idle timeout")
-                    self.sessions.pop(session.id, None)
+            await asyncio.sleep(RECONNECT_EVERY)
+            await self.maintain()
+
+    async def maintain(self):
+        now = time.time()
+        for session in list(self.sessions.values()):
+            busy = session.job and not session.job.done.is_set()
+            if IDLE_TIMEOUT is not None and not busy and now - session.last_used > IDLE_TIMEOUT:
+                await session.close("idle timeout", by_user=True)
+                self.sessions.pop(session.id, None)
+            elif not session.alive and not session.closed_by_user and not session.lock.locked():
+                try:
+                    async with session.lock:
+                        if not session.alive:
+                            await session.reconnect()
+                except Exception:
+                    pass                                            # kept in last_reconnect_error; tried again next round
 
     async def serve(self):
         if SOCKET_PATH.exists():
