@@ -7018,6 +7018,10 @@ app.add_typer(notes_app, name="notes")
 from workflow.cli_ssh import ssh_app
 app.add_typer(ssh_app, name="ssh")
 
+# Screen capture and control for Claude (the `screen` MCP server).
+from workflow.cli_screen import screen_app
+app.add_typer(screen_app, name="screen")
+
 # Set this machine up: deps, launcher, completion, the claude alias, skills.
 from workflow.cli_install import install as install_cmd
 app.command("install")(install_cmd)
