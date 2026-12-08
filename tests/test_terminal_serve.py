@@ -21,6 +21,13 @@ def test_harness_argv():
     assert harness_argv("claude", "abc") == ["claude", "--resume", "abc"]
     assert harness_argv("codex", "abc") == ["codex", "resume", "abc"]
     assert harness_argv("claude", None, {"claude": "wf ai --x"}) == ["wf", "ai", "--x"]
+    # A model goes to wf's own command; an owner's override runs as written.
+    assert harness_argv("claude", "abc", model="haiku") == [
+        "claude", "--model", "haiku", "--resume", "abc"]
+    assert harness_argv("claude", None, {"claude": "wf ai --x"}, model="haiku") == [
+        "wf", "ai", "--x"]
+    with pytest.raises(HarnessRefused):
+        harness_argv("claude", model="haiku; rm -rf /")
     with pytest.raises(HarnessRefused):
         harness_argv("vim")
 

@@ -210,6 +210,9 @@ class ClaudeProvider(AIProvider):
         
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         transcript_file = task_dir / f"transcript_{timestamp}.txt"
+        # Where the running session's terminal output goes; `wf ai` reads the
+        # window title from it for NotesGraph's Sessions list.
+        self.transcript_file = transcript_file
         
         try:
             if context is not None:
