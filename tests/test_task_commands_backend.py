@@ -212,6 +212,45 @@ def test_update_adds_and_removes_labels(world):
     assert r.exit_code == 0, r.output
 
 
+# ---------------------------------------------------------------- closing a task as done
+
+def test_done_closes_a_task_and_keeps_the_note(world):
+    world.linear.complete_task = lambda key: "Done" if key == "PEN-7" else None
+    r = _wf("done", "PEN-7", "--note", "merged in #106", "--project", "work")
+    assert r.exit_code == 0, r.output
+    assert "Closed PEN-7 (status: Done)" in r.output
+    assert world.linear.comments == [("PEN-7", "merged in #106")]
+    # `close` is the same command.
+    assert _wf("close", "PEN-7", "--project", "work").exit_code == 0
+    # No such task: a failure, and no comment.
+    r = _wf("done", "PEN-8", "--note", "x", "--project", "work")
+    assert r.exit_code == 1 and len(world.linear.comments) == 1
+
+
+def test_a_backend_that_cannot_close_says_so(world):
+    r = _wf("done", "PERSONAL-1", "--project", "personal")
+    assert r.exit_code == 1 and "cannot be closed from wf yet" in r.output
+
+
+def test_markdown_closes_a_task_straight_from_to_do(tmp_path, monkeypatch):
+    from workflow.backends.markdown import MarkdownBackend
+    monkeypatch.setattr("workflow.backends.markdown.Path.home", lambda: tmp_path)
+    backend = MarkdownBackend({})
+    issue = backend.create_issue("Fix the browser daemon", "why", project_key="personal")
+    # The workflow itself only offers the next step, which is why transition can't do this.
+    assert "Done" not in backend.get_available_transitions(issue.key)
+    assert backend.complete_task(issue.key) == "Done"
+    assert backend.get_available_transitions(issue.key) == ["In Progress"]
+    assert backend.complete_task("PERSONAL-999") is None
+
+
+def test_linear_closes_into_the_teams_done_state(monkeypatch):
+    backend, client = _linear(monkeypatch)
+    done = next(s for s in backend._states("ENG") if s["type"] == "completed")
+    assert backend.complete_task("ENG-123") == done["name"]
+    assert _sent(client, "issueUpdate")[-1] == {"id": "issue-uuid", "input": {"stateId": done["id"]}}
+
+
 # ---------------------------------------------------------------- rejecting a task
 
 def test_reject_closes_a_task_and_keeps_the_reason(world):

@@ -1033,6 +1033,15 @@ class LinearBackend(TaskBackend):
         self._update_issue(key, {"stateId": state["id"]})
         return True
 
+    def complete_task(self, key: str) -> Optional[str]:
+        """Close an issue as done. Returns the name of the state it moved to:
+        the configured or conventionally named done state, else the team's
+        first state of the completed type."""
+        team_key = key.split("-")[0].upper() if "-" in str(key) else None
+        state = self._resolve_state("done", team_key)
+        self._update_issue(key, {"stateId": state["id"]})
+        return state["name"]
+
     def reject_task(self, key: str) -> Optional[str]:
         """Close an issue that won't be done. Returns the name of the state it
         moved to, or None when the team has no rejected or canceled state."""
