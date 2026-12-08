@@ -412,6 +412,13 @@ class MarkdownBackend(TaskBackend):
         """Move task to In Review status"""
         self.transition_task(issue.key, 'In Review')
 
+    def complete_task(self, key: str) -> Optional[str]:
+        """Close a task as done, from whatever status it is in. Returns the
+        status it now has, or None when there is no such task. The steps a
+        project's workflow puts before Done are for work that goes through
+        `wf start` and `wf done`; this is for a task finished some other way."""
+        return 'Done' if self.transition_task(key, 'Done') else None
+
     def reject_task(self, key: str) -> Optional[str]:
         """Close a task that won't be done. Returns the status it now has, or
         None when there is no such task. A project's own workflow.yaml doesn't

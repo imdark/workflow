@@ -6572,6 +6572,40 @@ def task_transition(
         raise typer.Exit(1)
 
 
+@task_app.command("done")
+@task_app.command("close", hidden=True)
+def task_done(
+    key: str = typer.Argument(..., autocompletion=autocomplete_tasks, help="Task key"),
+    note: str = typer.Option(None, "--note", "-n", help="How it was finished (a PR link, a commit); kept as a comment on the task"),
+    project: str = typer.Option(None, "--project", help=PROJECT_OPTION_HELP),
+):
+    """Close a task as done, from any status, without shipping anything.
+
+    For work that was finished outside `wf start` / `wf done` -- merged by
+    hand, or done in another repo. `wf task transition` only takes the next
+    step of the workflow; this goes straight to Done. Also: `wf task close`."""
+    backend, target, backend_type = _project_backend(project)
+    if not hasattr(backend, "complete_task"):
+        typer.echo(f"❌ {backend_type} tasks cannot be closed from wf yet")
+        raise typer.Exit(1)
+    try:
+        status = backend.complete_task(key)
+    except Exception as e:                                  # noqa: BLE001
+        typer.echo(f"❌ {key}: {e}")
+        raise typer.Exit(1)
+    if not status:
+        typer.echo(f"❌ Task '{key}' not found in {_where(target, backend_type)}")
+        raise typer.Exit(1)
+    typer.echo(f"✅ Closed {key} (status: {status})")
+    if note and hasattr(backend, "add_comment"):
+        try:
+            backend.add_comment(key, note, None)
+        except Exception as e:                              # noqa: BLE001
+            typer.echo(f"⚠️  {key} is closed, but the note wasn't saved: {e}")
+            raise typer.Exit(1)
+        typer.echo(f"   Note: {note}")
+
+
 @task_app.command("reject")
 def task_reject(
     key: str = typer.Argument(..., autocompletion=autocomplete_tasks, help="Task key"),
