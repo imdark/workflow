@@ -33,13 +33,17 @@ def chrome_debug_port():
 def chrome_ws_endpoint(port):
     """Chrome's CDP websocket URL, or None when no debuggable Chrome is up.
 
-    Asks over `localhost` rather than 127.0.0.1 for the same reason
-    workflow.browser_daemon.discover_ws_endpoint does -- Chrome doesn't
-    always answer on the IPv4 literal.
+    Found the way the daemon finds it, so the tests run against exactly the
+    Chromes the daemon can drive -- including one that only advertises
+    itself through its DevToolsActivePort file.
     """
+    import asyncio
+    from workflow.browser_daemon import discover_ws_endpoint
+
+    if os.environ.get("CHROME_WS_ENDPOINT"):
+        return os.environ["CHROME_WS_ENDPOINT"]
     try:
-        response = requests.get(f"http://localhost:{port}/json/version", timeout=2)
-        return response.json().get("webSocketDebuggerUrl")
+        return asyncio.run(discover_ws_endpoint(port))
     except Exception:
         return None
 
@@ -48,10 +52,9 @@ def chrome_ws_endpoint(port):
 def chrome():
     """Skip unless a Chrome with remote debugging is available to drive.
 
-    Every endpoint except /health goes through the daemon's get_browser(),
-    which connects to an already-running Chrome over CDP. Without one those
-    endpoints return 500 (or a non-JSON body), so the tests are skipped
-    rather than reported as failures of this codebase.
+    Every endpoint except /health connects to an already-running Chrome
+    over CDP. Without one those endpoints return 500, so the tests are
+    skipped rather than reported as failures of this codebase.
     """
     port = chrome_debug_port()
     endpoint = chrome_ws_endpoint(port)

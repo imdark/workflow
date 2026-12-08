@@ -10,12 +10,12 @@ help:
 
 test:
 	@echo "Running non-destructive integration tests..."
-	@pip install -q pytest requests aiohttp pyppeteer 2>/dev/null || true
+	@pip install -q pytest requests aiohttp 2>/dev/null || true
 	@pytest tests/integration/ -v --ignore=tests/integration/test_browser_destructive.py
 
 test-all:
 	@echo "Running all integration tests..."
-	@pip install -q pytest requests aiohttp pyppeteer 2>/dev/null || true
+	@pip install -q pytest requests aiohttp 2>/dev/null || true
 	@pytest tests/integration/ -v
 
 lint:
@@ -29,4 +29,4 @@ typecheck:
 install:
 	@echo "Installing dependencies..."
 	pip install -e .
-	pip install pytest requests aiohttp pyppeteer
+	pip install pytest requests aiohttp

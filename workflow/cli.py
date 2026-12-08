@@ -6971,6 +6971,30 @@ def task_comment_delete(
 browser_app = typer.Typer(help="Browser automation commands", no_args_is_help=True)
 app.add_typer(browser_app, name="browser")
 
+
+def _browser_call(method: str, path: str, payload: Optional[dict] = None, timeout: int = 30) -> dict:
+    """One request to the browser daemon. The daemon reports failures as JSON
+    with an HTTP error status; return that body instead of raising, so the
+    caller can show the daemon's own message."""
+    import json
+    import urllib.error
+    import urllib.request
+
+    req = urllib.request.Request(
+        f"http://127.0.0.1:18765{path}",
+        data=json.dumps(payload or {}).encode(),
+        headers={"Content-Type": "application/json"},
+        method=method,
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as response:
+            return json.loads(response.read().decode())
+    except urllib.error.HTTPError as e:
+        try:
+            return json.loads(e.read().decode())
+        except ValueError:
+            return {"status": "error", "error": f"HTTP {e.code} {e.reason}"}
+
 doc_app = typer.Typer(help="Documentation management via Confluence API", no_args_is_help=True)
 app.add_typer(doc_app, name="doc")
 
@@ -7427,9 +7451,13 @@ def browser_status():
 
 
 @browser_app.command("open")
-def browser_open(url: str = typer.Argument(..., help="URL to open")):
-    """Open a URL using the daemon server"""
+def browser_open(
+    url: str = typer.Argument(..., help="URL to open"),
+    background: bool = typer.Option(False, "--background", "-b", help="Open the tab without bringing it to the front"),
+):
+    """Open a URL in a new tab and make it the current one"""
     import json
+    import sys
     import urllib.request
     import socket
     
@@ -7449,7 +7477,7 @@ def browser_open(url: str = typer.Argument(..., help="URL to open")):
         
         typer.echo("Starting daemon...")
         subprocess.Popen(
-            ["python", "-m", "workflow.browser_daemon"],
+            [sys.executable, "-m", "workflow.browser_daemon"],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL
         )
@@ -7464,21 +7492,14 @@ def browser_open(url: str = typer.Argument(..., help="URL to open")):
                 time.sleep(0.5)
     
     try:
-        req = urllib.request.Request(
-            "http://127.0.0.1:18765/open",
-            data=json.dumps({"url": url}).encode(),
-            headers={"Content-Type": "application/json"},
-            method="PUT"
-        )
-        with urllib.request.urlopen(req, timeout=30) as response:
-            result = json.loads(response.read().decode())
-            if result.get("status") == "ok":
-                typer.echo(f"✅ Opened: {url}")
-            else:
-                typer.echo(f"Response: {result}")
+        result = _browser_call("PUT", "/open", {"url": url, "background": background}, timeout=150)
     except Exception as e:
         typer.echo(f"❌ Failed to open URL: {e}")
         raise typer.Exit(1)
+    if result.get("status") != "ok":
+        typer.echo(f"❌ Failed to open URL: {result.get('error', result)}")
+        raise typer.Exit(1)
+    typer.echo(f"✅ Opened: {url}" + ("" if result.get("loaded", True) else " (still loading)"))
 
 
 @browser_app.command("screenshot")
@@ -7488,6 +7509,7 @@ def browser_screenshot(
 ):
     """Take a screenshot using the daemon server"""
     import json
+    import sys
     import urllib.request
     import socket
     
@@ -7507,7 +7529,7 @@ def browser_screenshot(
         
         typer.echo("Starting daemon...")
         subprocess.Popen(
-            ["python", "-m", "workflow.browser_daemon"],
+            [sys.executable, "-m", "workflow.browser_daemon"],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL
         )
@@ -7541,26 +7563,38 @@ def browser_screenshot(
 
 @browser_app.command("pages")
 def browser_pages():
-    """List all open pages"""
-    import json
-    import urllib.request
-    
+    """List all open pages; the current one is marked with *"""
     try:
-        req = urllib.request.Request(
-            "http://127.0.0.1:18765/pages",
-            method="POST"
-        )
-        with urllib.request.urlopen(req, timeout=30) as response:
-            result = json.loads(response.read().decode())
-            pages = result.get("pages", [])
-            if pages:
-                for i, page in enumerate(pages, 1):
-                    typer.echo(f"{i}. {page.get('title', 'Unknown')} - {page.get('url', 'Unknown')}")
-            else:
-                typer.echo("No pages open")
+        result = _browser_call("POST", "/pages", timeout=150)
     except Exception as e:
         typer.echo(f"❌ Failed to list pages: {e}")
         raise typer.Exit(1)
+    if result.get("status") != "ok":
+        typer.echo(f"❌ Failed to list pages: {result.get('error', result)}")
+        raise typer.Exit(1)
+    pages = result.get("pages", [])
+    if not pages:
+        typer.echo("No pages open")
+    for i, page in enumerate(pages, 1):
+        mark = "*" if page.get("current") else " "
+        typer.echo(f"{mark}{i}. {page.get('title', 'Unknown')} - {page.get('url', 'Unknown')}")
+
+
+@browser_app.command("select")
+def browser_select(
+    match: str = typer.Argument(..., help="Text the tab's URL contains"),
+    title: bool = typer.Option(False, "--title", "-t", help="Match the tab's title instead of its URL"),
+):
+    """Make an already-open tab the current one"""
+    try:
+        result = _browser_call("POST", "/select_page", {"title_contains" if title else "url_contains": match}, timeout=150)
+    except Exception as e:
+        typer.echo(f"❌ Failed to select page: {e}")
+        raise typer.Exit(1)
+    if result.get("status") != "ok":
+        typer.echo(f"❌ {result.get('error', result)}")
+        raise typer.Exit(1)
+    typer.echo(f"✅ Selected: {result.get('title') or result.get('url')}")
 
 
 @browser_app.command("snapshot")
@@ -7583,48 +7617,48 @@ def browser_snapshot():
 
 
 @browser_app.command("click")
-def browser_click(uid: str = typer.Argument(..., help="Element uid to click")):
-    """Click an element by uid"""
-    import json
-    import urllib.request
-    
+def browser_click(
+    uid: str = typer.Argument(..., help="CSS selector of the element to click"),
+    dom: bool = typer.Option(False, "--dom", help="Dispatch pointer events from script instead of real mouse input (works in a background tab)"),
+):
+    """Click an element by CSS selector"""
     try:
-        req = urllib.request.Request(
-            "http://127.0.0.1:18765/click",
-            data=json.dumps({"uid": uid}).encode(),
-            headers={"Content-Type": "application/json"},
-            method="POST"
-        )
-        with urllib.request.urlopen(req, timeout=30) as response:
-            result = json.loads(response.read().decode())
-            typer.echo("✅ Clicked")
+        result = _browser_call("POST", "/click", {"uid": uid, "mode": "dom" if dom else "mouse"})
     except Exception as e:
         typer.echo(f"❌ Failed to click: {e}")
         raise typer.Exit(1)
+    if result.get("status") != "ok":
+        typer.echo(f"❌ Failed to click: {result.get('error', result)}")
+        raise typer.Exit(1)
+    typer.echo("✅ Clicked")
 
 
 @browser_app.command("fill")
 def browser_fill(
-    uid: str = typer.Argument(..., help="Element uid to fill"),
-    value: str = typer.Argument(..., help="Value to fill"),
+    uid: str = typer.Argument(..., help="CSS selector of the element to fill"),
+    value: str = typer.Argument(None, help="Value to fill"),
+    file: str = typer.Option(None, "--file", "-f", help="Read the value from a file ('-' for stdin), keeping it out of the command line"),
 ):
     """Fill an input element"""
-    import json
-    import urllib.request
-    
+    import sys
+    from pathlib import Path
+
+    if file:
+        value = sys.stdin.read() if file == "-" else Path(file).read_text()
+        value = value.rstrip("\n")
+    elif value is None:
+        typer.echo("Error: either provide the value as an argument or use --file")
+        raise typer.Exit(1)
+
     try:
-        req = urllib.request.Request(
-            "http://127.0.0.1:18765/fill",
-            data=json.dumps({"uid": uid, "value": value}).encode(),
-            headers={"Content-Type": "application/json"},
-            method="POST"
-        )
-        with urllib.request.urlopen(req, timeout=30) as response:
-            result = json.loads(response.read().decode())
-            typer.echo("✅ Filled")
+        result = _browser_call("POST", "/fill", {"uid": uid, "value": value})
     except Exception as e:
         typer.echo(f"❌ Failed to fill: {e}")
         raise typer.Exit(1)
+    if result.get("status") != "ok":
+        typer.echo(f"❌ Failed to fill: {result.get('error', result)}")
+        raise typer.Exit(1)
+    typer.echo("✅ Filled")
 
 
 @browser_app.command("press")
