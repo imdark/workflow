@@ -45,6 +45,32 @@ def detect_terminal(env=None) -> Optional[str]:
     return None
 
 
+def terminal_of(pid: int) -> Optional[str]:
+    """The terminal a process runs in, read off its ancestors.
+
+    The /side mod's child doesn't always inherit TERM_PROGRAM or TMUX, but
+    the session's process tree still ends at the terminal (or tmux server)
+    that owns its tab.
+    """
+    for _ in range(32):
+        out = subprocess.run(["ps", "-o", "ppid=,comm=", "-p", str(pid)],
+                             capture_output=True, text=True).stdout.strip()
+        ppid, _, comm = out.partition(" ")
+        if not ppid.isdigit():
+            return None
+        name = os.path.basename(comm.strip())
+        if name == "Terminal":
+            return "terminal"
+        if name == "iTerm2":
+            return "iterm"
+        if name.startswith("tmux"):
+            return "tmux"
+        pid = int(ppid)
+        if pid <= 1:
+            return None
+    return None
+
+
 def tty_of(pid: int) -> Optional[str]:
     """The controlling tty of a process, as /dev/ttysNNN, if it has one."""
     out = subprocess.run(["ps", "-o", "tty=", "-p", str(pid)],
@@ -117,7 +143,7 @@ def open_side(session_id: str, cwd: Optional[str] = None, terminal: Optional[str
               pid: Optional[int] = None) -> str:
     """Open the fork in a new tab and switch to it. Returns the terminal used."""
     cwd = str(Path(cwd or os.getcwd()).expanduser())
-    terminal = terminal or detect_terminal()
+    terminal = terminal or detect_terminal() or terminal_of(pid or os.getppid())
     if terminal not in TERMINALS:
         raise RuntimeError("couldn't tell which terminal this is (TERM_PROGRAM="
                            f"{os.environ.get('TERM_PROGRAM', '')!r}); pass --terminal "
