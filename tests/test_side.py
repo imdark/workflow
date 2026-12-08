@@ -80,8 +80,56 @@ def test_open_side_reports_failures(monkeypatch):
         side.open_side("abc", "/repo", "terminal")
 
 
+def _process_tree(monkeypatch, tree):
+    """Answer `ps -o ppid=,comm=` from {pid: (ppid, comm)}; record other calls."""
+    calls = []
+
+    def run(cmd, **kwargs):
+        if cmd[:3] == ["ps", "-o", "ppid=,comm="]:
+            row = tree.get(int(cmd[-1]))
+            out = f"{row[0]:>5} {row[1]}\n" if row else ""
+            return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+        calls.append((cmd, kwargs))
+        if cmd[0] == "ps":
+            return subprocess.CompletedProcess(cmd, 0, stdout="ttys001\n", stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(side.subprocess, "run", run)
+    return calls
+
+
+@pytest.mark.parametrize("app, expected", [
+    ("/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal", "terminal"),
+    ("/Applications/iTerm.app/Contents/MacOS/iTerm2", "iterm"),
+    ("tmux", "tmux"),
+    ("/Applications/Visual Studio Code.app/Contents/MacOS/Electron", None),
+])
+def test_terminal_of_walks_up_to_the_terminal(monkeypatch, app, expected):
+    _process_tree(monkeypatch, {42: (41, "claude"), 41: (40, "-zsh"), 40: (30, "login"),
+                                30: (1, app)})
+    assert side.terminal_of(42) == expected
+
+
+def test_terminal_of_a_missing_process_is_none(monkeypatch):
+    _process_tree(monkeypatch, {})
+    assert side.terminal_of(42) is None
+
+
+def test_open_side_without_terminal_env_uses_the_process_tree(monkeypatch):
+    monkeypatch.delenv("TERM_PROGRAM", raising=False)
+    monkeypatch.delenv("TMUX", raising=False)
+    calls = _process_tree(monkeypatch, {
+        42: (40, "claude"),
+        40: (30, "login"),
+        30: (1, "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal"),
+    })
+    assert side.open_side("abc", "/repo", pid=42) == "terminal"
+    assert calls[-1][0] == ["osascript", "-"]
+
+
 def test_open_side_needs_a_known_terminal(monkeypatch):
     monkeypatch.setenv("TERM_PROGRAM", "vscode")
     monkeypatch.delenv("TMUX", raising=False)
+    _process_tree(monkeypatch, {42: (1, "/Applications/Code.app/Contents/MacOS/Electron")})
     with pytest.raises(RuntimeError, match="--terminal"):
-        side.open_side("abc", "/repo")
+        side.open_side("abc", "/repo", pid=42)
