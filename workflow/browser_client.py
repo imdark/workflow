@@ -41,8 +41,10 @@ class BrowserClient:
         except Exception:
             return False
 
-    def open(self, url: str) -> dict:
-        return self._put("/open", {"url": url}, timeout=30)
+    def open(self, url: str, background: bool = False) -> dict:
+        """Open `url` in a new tab and make it current. With `background`,
+        the tab does not come to the front."""
+        return self._put("/open", {"url": url, "background": background}, timeout=90)
 
     def eval(self, script: str, timeout: Optional[int] = None) -> dict:
         """script must be a JS function, e.g. '() => document.title'."""
@@ -54,8 +56,22 @@ class BrowserClient:
     def press(self, key: str) -> dict:
         return self._post("/press", {"key": key})
 
-    def click(self, selector: str) -> dict:
-        return self._post("/click", {"uid": selector})
+    def click(self, selector: str, dom: bool = False) -> dict:
+        """Click by CSS selector. `dom=True` dispatches pointer events from
+        script rather than real mouse input -- the only kind that reaches a
+        tab in the background."""
+        return self._post("/click", {"uid": selector, "mode": "dom" if dom else "mouse"})
+
+    def insert_text(self, text: str) -> dict:
+        """Insert text into whatever has focus, as a single input event."""
+        return self._post("/insert_text", {"text": text})
+
+    def close_page(self) -> dict:
+        """Close the current tab."""
+        return self._post("/close_page")
+
+    def pages(self) -> list:
+        return self._post("/pages", timeout=20).get("pages", [])
 
     def screenshot(self, output_path: str) -> dict:
         return self._post("/screenshot", {"output": output_path}, timeout=20)
@@ -68,8 +84,10 @@ class BrowserClient:
         data = self._post("/cookies", timeout=20)
         return data.get("cookies", [])
 
-    def select_page(self, url_contains: str) -> dict:
-        return self._post("/select_page", {"url_contains": url_contains})
+    def select_page(self, url_contains: str = "", title_contains: str = "", id: str = "") -> dict:
+        """Make an already-open tab the current one."""
+        wanted = {"url_contains": url_contains, "title_contains": title_contains, "id": id}
+        return self._post("/select_page", {k: v for k, v in wanted.items() if v})
 
     def scroll(self, x: int = 640, y: int = 400, delta_y: int = 1000) -> dict:
         return self._post("/scroll", {"x": x, "y": y, "deltaY": delta_y})
@@ -119,9 +137,10 @@ def is_daemon_running(base_url: str = DAEMON_URL) -> bool:
 
 
 def start_daemon(chrome_debug_port: int = 9222, wait_seconds: float = 3.0) -> bool:
-    """Start the daemon if it isn't already running. Requires a Chrome
-    instance already listening on chrome_debug_port (see 'wf browser open'
-    and the Confluence skill docs for how to launch one)."""
+    """Start the daemon if it isn't already running. It connects to Chrome on
+    first use: one listening on chrome_debug_port, or one that has remote
+    debugging switched on at chrome://inspect (found through the profile's
+    DevToolsActivePort file)."""
     if is_daemon_running():
         return True
 
