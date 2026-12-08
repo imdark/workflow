@@ -3537,6 +3537,18 @@ def ai(
     provider = get_ai_provider(session_project)
     say(f"Using AI provider: {provider.name}")
 
+    # The session shows in NotesGraph's Sessions list while it runs. Not a
+    # `-p` run: that is one answer, over before anyone could look.
+    report = None
+    if not prints_once(claude_args):
+        from workflow.ai_sessions import start_report, transcript_title
+        report = start_report(
+            provider.name, os.getcwd(),
+            task_key=issue.key if issue else None,
+            task_title=getattr(issue, "title", None) if issue else None,
+            title=lambda: transcript_title(getattr(provider, "transcript_file", None)),
+            project=session_project)
+
     try:
         transcript = provider.run(context, issue, args=claude_args, project=session_project)
         debug(f"provider.run returned, transcript length: {len(transcript) if transcript else 0}")
@@ -3555,6 +3567,8 @@ def ai(
                 import traceback
                 traceback.print_exc()
     finally:
+        if report:
+            report.stop()
         # Clean up PID file
         if repo_path:
             try:

@@ -31,6 +31,8 @@ from pathlib import Path
 from collections import deque
 from typing import Callable, Optional
 
+from workflow.ai_sessions import SESSION_ENV
+
 # The server refuses output frames over 256 KB; stay well under.
 CHUNK = 32 * 1024
 
@@ -54,6 +56,8 @@ BACKLOG_LIMIT = 512 * 1024
 # A session id names its folder under SESSIONS_DIR, so it may not be a path:
 # no separators, and not "." or "..".
 SESSION_ID = re.compile(r"^(?!\.+$)[A-Za-z0-9._-]{1,128}$")
+# A model as a harness takes it: an alias ("haiku") or a full id.
+MODEL = re.compile(r"^[A-Za-z0-9._\[\]-]{1,64}$")
 
 
 class HarnessRefused(ValueError):
@@ -62,8 +66,12 @@ class HarnessRefused(ValueError):
 
 def harness_argv(harness: str, resume: Optional[str] = None,
                  overrides: Optional[dict] = None,
-                 allow_shell: bool = False) -> list:
-    """Command line for a harness. `overrides` maps harness -> command string."""
+                 allow_shell: bool = False,
+                 model: Optional[str] = None) -> list:
+    """Command line for a harness. `overrides` maps harness -> command string.
+
+    `model` starts wf's own command for the harness on that model; an
+    override is the device owner's command and runs as written."""
     if harness == "shell":
         if not allow_shell:
             raise HarnessRefused(
@@ -74,6 +82,10 @@ def harness_argv(harness: str, resume: Optional[str] = None,
         argv = shlex.split(overrides[harness])
     elif harness in DEFAULT_HARNESSES:
         argv = list(DEFAULT_HARNESSES[harness])
+        if model:
+            if not isinstance(model, str) or not MODEL.match(model):
+                raise HarnessRefused(f"{model!r} is not a model name")
+            argv += ["--model", model]
     else:
         raise HarnessRefused(f"unknown harness {harness!r}")
     if resume:
@@ -197,7 +209,7 @@ class Device:
         """(argv, env, session_dir) for a session; raises if refused."""
         harness = session.get("harness", "shell")
         argv = harness_argv(harness, session.get("resume"), self.overrides,
-                            self.allow_shell)
+                            self.allow_shell, session.get("model"))
         own_claude = harness == "claude" and not self.overrides.get("claude")
         # A shell and wf's own Claude can run `wf notes` on the workspace the
         # session was opened from. Not Codex, Gemini or an owner's override:
@@ -252,6 +264,7 @@ class Device:
                     os.chdir(cwd)
                 os.environ.update(env)
                 os.environ["TERM"] = "xterm-256color"
+                os.environ[SESSION_ENV] = sid
                 os.execvp(argv[0], argv)
             except Exception as err:
                 os.write(2, f"[wf] cannot start {argv[0]}: {err}\r\n".encode())
