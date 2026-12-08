@@ -73,6 +73,20 @@ def test_stdin_reaches_the_harness():
     assert "got:ping" in output(ev)
 
 
+def test_a_session_starts_in_the_folder_it_names(tmp_path):
+    own, named = tmp_path / "own", tmp_path / "named"
+    own.mkdir()
+    named.mkdir()
+    device = {"overrides": {"claude": "pwd"}, "cwd": str(own)}
+    assert str(own.resolve()) in output(run_session(device, {"harness": "claude"}))
+    ev = run_session(device, {"harness": "claude", "cwd": str(named)})
+    assert str(named.resolve()) in output(ev)
+    # A folder that isn't here: refused, not started somewhere else.
+    ev = run_session(device, {"harness": "claude", "cwd": str(tmp_path / "gone")})
+    assert "is not on this machine" in output(ev)
+    assert ev[-1][1]["code"] == 127
+
+
 def test_a_refused_harness_ends_the_session_with_why():
     ev = run_session({}, {"harness": "shell"})
     assert "allow_shell" in output(ev)

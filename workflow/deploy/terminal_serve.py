@@ -212,6 +212,18 @@ class Device:
             return argv, {**notes_env, **env}, session_dir
         return argv, notes_env, None
 
+    def _folder(self, session: dict) -> Optional[str]:
+        """Where a session's harness starts: the folder the session names
+        (one registered on this device, which NotesGraph looked up), else the
+        device's own. Raises when the named folder isn't here: starting
+        somewhere else would run the harness on the wrong project."""
+        named = session.get("cwd")
+        if not named:
+            return self.cwd
+        if not isinstance(named, str) or not os.path.isdir(named):
+            raise HarnessRefused(f"the folder {named} is not on this machine")
+        return named
+
     async def spawn(self, session: dict) -> None:
         sid = str(session.get("id") or "")
         if not SESSION_ID.match(sid):
@@ -223,6 +235,7 @@ class Device:
         rows = int(session.get("rows") or 24)
         session_dir = None
         try:
+            cwd = self._folder(session)
             argv, env, session_dir = self._launch(session, sid)
             pid, fd = pty.fork()
         except Exception as err:  # refused harness, fork failure
@@ -235,8 +248,8 @@ class Device:
             return
         if pid == 0:  # child
             try:
-                if self.cwd:
-                    os.chdir(self.cwd)
+                if cwd:
+                    os.chdir(cwd)
                 os.environ.update(env)
                 os.environ["TERM"] = "xterm-256color"
                 os.execvp(argv[0], argv)
