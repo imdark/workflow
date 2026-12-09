@@ -38,7 +38,7 @@ from collections import deque
 from typing import Callable, Optional
 
 from workflow.ai_sessions import SESSION_ENV
-from workflow.deploy import terminal_direct
+from workflow.deploy import session_direct, terminal_direct
 
 # The server refuses output frames over 256 KB; stay well under.
 CHUNK = 32 * 1024
@@ -452,6 +452,7 @@ async def serve(url: str, token: str, workspace_id: str, device_key: str,
 
     device = Device(workspace_id, device_key, emit, cwd, overrides or {},
                     allow_shell, mcp)
+    pipes = None
     if direct:
         async def signal(session_id: str, viewer: str, data: dict):
             await sio.emit("terminal:device:signal",
@@ -460,6 +461,15 @@ async def serve(url: str, token: str, workspace_id: str, device_key: str,
 
         device.direct = terminal_direct.Direct(
             signal, device.stdin, lambda sid: sid in device.ptys, ice_servers, on_event)
+
+        # The sessions people started on this machine themselves (`wf ai`):
+        # a client elsewhere reaches their sockets through here.
+        async def ai_signal(session_id: str, viewer: str, data: dict):
+            await sio.emit("ai:device:signal",
+                           {"workspaceId": workspace_id, "sessionId": session_id,
+                            "viewer": viewer, "data": data})
+
+        pipes = session_direct.Pipes(ai_signal, ice_servers, on_event=on_event)
     signalling: set = set()
     stopping = False
     notice = None
@@ -518,6 +528,13 @@ async def serve(url: str, token: str, workspace_id: str, device_key: str,
             signalling.add(task)
             task.add_done_callback(signalling.discard)
 
+    @sio.on("ai:signal")
+    async def _ai_signal(body):
+        if pipes and isinstance(body, dict):
+            task = asyncio.create_task(pipes.on_signal(body))
+            signalling.add(task)
+            task.add_done_callback(signalling.discard)
+
     # retry: keep trying when NotesGraph (or the network) isn't there yet,
     # as at login, instead of exiting for the supervisor to give up on.
     await sio.connect(url, headers={"Authorization": f"Bearer {token}"},
@@ -546,4 +563,6 @@ async def serve(url: str, token: str, workspace_id: str, device_key: str,
         await device.kill_all(notice)
         if device.direct:
             await device.direct.close()
+        if pipes:
+            await pipes.close()
         await sio.disconnect()
