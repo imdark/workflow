@@ -25,7 +25,8 @@ def terminal_serve(
     cwd: Optional[Path] = typer.Option(None, "--cwd", help="Folder harnesses start in"),
     exit_on_update: bool = typer.Option(
         False, "--exit-on-update",
-        help="When wf's code changes, exit once no session is running (for a "
+        help="When wf's code changes, exit once no session is running, or once "
+             "those left are idle for 15 minutes, or after 2 hours (for a "
              "supervisor to restart it on the new code; see `wf terminal install`)"),
 ):
     """Let NotesGraph open Claude Code, Codex or Gemini CLI here.
@@ -57,6 +58,9 @@ def terminal_serve(
         elif kind == "stopping":
             console.print(f"♻️  wf was updated: starting no new sessions ({detail} running), "
                           "then exiting to restart on the new code")
+        elif kind == "cutting":
+            console.print(f"♻️  Done waiting: ending {detail} idle or long-running "
+                          "session(s) to restart")
 
     stop_when = None
     if exit_on_update:
@@ -83,7 +87,8 @@ def terminal_install(
     """Run `wf terminal serve` as a service, beside the agent runner.
 
     Same supervisord as `wf agent install`: started at login, and back on the
-    new code after a `git pull` in wf's checkout, once no session is running.
+    new code after a `git pull` in wf's checkout, once no session is running
+    (idle sessions hold the restart up for 15 minutes, busy ones for 2 hours).
     Logs: ~/.wf/logs/wf-terminal.log.
     """
     from workflow.cli_agent import _client_and_device
