@@ -3381,6 +3381,7 @@ def ai(
     prompt: str = typer.Option(None, "--prompt", help="Custom prompt to use instead of current task context"),
     here: bool = typer.Option(False, "--here", help="Use the project whose repository contains the current folder (its Claude account, provider and skills) without switching the current project"),
     project: str = typer.Option(None, "--project", help="Use this project for the session instead of the current one"),
+    headless: bool = typer.Option(False, "--headless", help="No terminal UI: run the session behind the Agent Client Protocol, for an editor and a phone to show at once, each in its own layout"),
 ):
     """Start an AI session (Claude by default) on the current task.
 
@@ -3396,6 +3397,10 @@ def ai(
 
     --here infers the project from the folder you run in; --project names
     one. A current task from another project is then left out.
+
+    --headless starts the session with no terminal UI. It prints where it
+    listens (a line of JSON: id, socket) and serves the session there to any
+    number of ACP clients until it is stopped. See workflow/acp_host.py.
     """
     # Use configurable AI provider
     from workflow.ai import get_ai_provider
@@ -3446,6 +3451,17 @@ def ai(
     if sys.platform == "darwin" and (load_effective_config(session_project).get("ai") or {}).get("caffeinate", True):
         from workflow.deploy.job_exec import keep_awake
         keep_awake(os.getpid())
+
+    if headless:
+        from workflow import acp_host
+        from workflow.ai_providers.base import apply_proxy_env
+        from workflow.session import apply_claude_env
+        apply_claude_env(project=session_project)
+        apply_proxy_env()
+        host_args = ["--cwd", os.getcwd()]
+        if session_project:
+            host_args += ["--project", session_project]
+        raise typer.Exit(acp_host.main(host_args))
 
     if runs_command(claude_args):
         # `wf ai -- remote-control`, `-- mcp list`, `-- doctor`: a claude verb,
