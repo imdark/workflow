@@ -13,7 +13,8 @@ terminal_app = typer.Typer(help="Serve remote terminals to NotesGraph", no_args_
 
 
 def _settings() -> dict:
-    """The device's terminal settings: terminal.harnesses, terminal.allow_shell."""
+    """The device's terminal settings: terminal.harnesses, terminal.allow_shell,
+    terminal.direct, terminal.ice_servers."""
     from workflow.config import load_effective_config
 
     return load_effective_config().get("terminal") or {}
@@ -35,6 +36,15 @@ def terminal_serve(
     Claude starts with the project's Claude account and NotesGraph's MCP
     tools. Closing the browser leaves the harness running. A plain shell is
     refused unless terminal.allow_shell is true in ~/.wf/config.yaml.
+
+    Viewers can also reach a session directly, so typing doesn't wait on
+    the round trip to NotesGraph: one on this machine through a Unix socket
+    (~/.wf/terminal.sock, owner-only), and, with aiortc installed (pip
+    install aiortc), a browser over a WebRTC channel. NotesGraph still gets
+    all output. terminal.direct: false turns both off;
+    terminal.ice_servers lists the STUN/TURN servers used to reach a browser
+    on another network (default: Google's public STUN server; an empty list
+    keeps it to the same machine or network).
     """
     from workflow.cli_agent import _client_and_device
     from workflow.deploy.terminal_serve import NotesGraphMcp, serve
@@ -47,12 +57,21 @@ def terminal_serve(
     allow_shell = bool(settings.get("allow_shell"))
     overrides = settings.get("harnesses") or {}
     mcp = NotesGraphMcp(client.url, client.workspace, client.token)
+    direct = settings.get("direct", True) is not False
     console.print(f"🖥️  Serving terminals for [bold]{target.id}[/bold]"
                   f"{' (shell allowed)' if allow_shell else ''} (Ctrl-C to stop)")
+    from workflow.deploy import terminal_direct
+    if direct:
+        if not terminal_direct.available():
+            console.print("   [dim]no direct channels to browsers: aiortc is not "
+                          "installed (pip install aiortc)[/dim]")
 
     def on_event(kind, detail=None):
         if kind == "spawn":
             console.print(f"   ▶ {detail.get('harness')} [dim]{str(detail.get('id'))[:8]}[/dim]")
+        elif kind == "direct":
+            how = "local viewer" if detail.get("local") else "direct channel"
+            console.print(f"   ⚡ {how} [dim]{str(detail.get('id'))[:8]}[/dim]")
         elif kind == "attached":
             console.print(f"   [green]✓[/green] connected to {client.url}")
         elif kind == "stopping":
@@ -71,7 +90,9 @@ def terminal_serve(
         asyncio.run(serve(client.url, client.token, client.workspace, target.id,
                           cwd=str(cwd.resolve()) if cwd else None, overrides=overrides,
                           allow_shell=allow_shell, mcp=mcp, stop_when=stop_when,
-                          on_event=on_event))
+                          on_event=on_event, direct=direct,
+                          ice_servers=settings.get("ice_servers"),
+                          local_socket=terminal_direct.LOCAL_SOCKET if direct else None))
     except KeyboardInterrupt:
         console.print("\n🛑 Stopped")
         return
