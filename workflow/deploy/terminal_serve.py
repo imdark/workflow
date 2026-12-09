@@ -12,6 +12,11 @@ runner's own user. A plain shell is a login shell on this machine for anyone
 with settings access to the workspace, so it is refused unless the device's
 config allows it (terminal.allow_shell).
 
+Output and keystrokes also go straight between a viewer and this machine
+when a direct line can be made (terminal_direct.py): a Unix socket for a
+viewer on this machine, a WebRTC data channel for a browser. The gateway
+still gets its own copy of the output either way.
+
 POSIX only (pty).
 """
 
@@ -33,6 +38,7 @@ from collections import deque
 from typing import Callable, Optional
 
 from workflow.ai_sessions import SESSION_ENV
+from workflow.deploy import terminal_direct
 
 # The server refuses output frames over 256 KB; stay well under.
 CHUNK = 32 * 1024
@@ -173,6 +179,12 @@ class Device:
     # Output and exits that couldn't be sent while the socket was down, by
     # session, in order; `flush` sends them on reconnect.
     backlog: dict = field(default_factory=dict)
+    # Direct channels to browsers (terminal_direct.Direct), when there are any.
+    direct: Optional[object] = None
+    # How much each session has printed, in UTF-16 units: where its next
+    # output starts. Sent with the output so the gateway and a direct channel
+    # number it alike.
+    printed: dict = field(default_factory=dict)
 
     def _ref(self, session_id: str) -> dict:
         return {"workspaceId": self.workspace_id, "sessionId": session_id}
@@ -196,6 +208,21 @@ class Device:
         # Drop the oldest output past the limit; never an exit.
         while size > BACKLOG_LIMIT and queue[0][0] == "terminal:device:output":
             size -= len(queue.popleft()[1].get("data", ""))
+
+    async def _output(self, sid: str, text: str) -> None:
+        """Something a session printed: to its direct channels at once, and
+        to the gateway."""
+        offset = self.printed.get(sid, 0)
+        self.printed[sid] = offset + terminal_direct.units(text)
+        if self.direct:
+            self.direct.output(sid, offset, text)
+        await self._send("terminal:device:output",
+                         {**self._ref(sid), "data": text, "offset": offset})
+
+    def _ended(self, sid: str) -> None:
+        self.printed.pop(sid, None)
+        if self.direct:
+            self.direct.end(sid)
 
     async def flush(self) -> set:
         """Send what waited while disconnected. Returns the sessions whose
@@ -264,8 +291,8 @@ class Device:
             if session_dir:
                 shutil.rmtree(session_dir, ignore_errors=True)
             await self._send("terminal:device:started", self._ref(sid))
-            await self._send("terminal:device:output",
-                             {**self._ref(sid), "data": f"\r\n[wf] cannot start: {err}\r\n"})
+            await self._output(sid, f"\r\n[wf] cannot start: {err}\r\n")
+            self._ended(sid)
             await self._send("terminal:device:exit", {**self._ref(sid), "code": 127})
             return
         if pid == 0:  # child
@@ -319,8 +346,7 @@ class Device:
                     else:
                         decoder_tail = b""
                 if text:
-                    await self._send("terminal:device:output",
-                                     {**self._ref(p.id), "data": text})
+                    await self._output(p.id, text)
         finally:
             code = await self._reap(p)
             self.ptys.pop(p.id, None)
@@ -330,6 +356,7 @@ class Device:
                 pass
             if p.session_dir:
                 shutil.rmtree(p.session_dir, ignore_errors=True)
+            self._ended(p.id)
             await self._send("terminal:device:exit", {**self._ref(p.id), "code": code})
 
     async def _reap(self, p: Pty) -> int:
@@ -383,8 +410,7 @@ class Device:
     async def kill_all(self, notice: Optional[str] = None) -> None:
         for p in list(self.ptys.values()):
             if notice:
-                await self._send("terminal:device:output",
-                                 {**self._ref(p.id), "data": f"\r\n[wf] {notice}\r\n"})
+                await self._output(p.id, f"\r\n[wf] {notice}\r\n")
             self._signal(p, signal.SIGHUP)
         tasks = [p.reader for p in self.ptys.values() if p.reader]
         if tasks:
@@ -397,7 +423,10 @@ async def serve(url: str, token: str, workspace_id: str, device_key: str,
                 stop_when: Optional[Callable[[], bool]] = None,
                 on_event: Callable = lambda *a: None,
                 drain_idle: Optional[float] = None,
-                drain_max: Optional[float] = None) -> None:
+                drain_max: Optional[float] = None,
+                direct: bool = True,
+                ice_servers: Optional[list] = None,
+                local_socket: Optional[Path] = None) -> None:
     """Stay connected and run sessions until cancelled.
 
     With `stop_when` (an UpdateWatch), returns once it says so and no session
@@ -406,6 +435,12 @@ async def serve(url: str, token: str, workspace_id: str, device_key: str,
     the wait is bounded: sessions all idle for `drain_idle` seconds (default
     DRAIN_IDLE_SECONDS), or still running `drain_max` seconds after the update
     (default DRAIN_MAX_SECONDS), are ended for the restart.
+
+    With `direct`, viewers on this machine are taken at `local_socket` (a
+    Unix socket; None: nowhere), and (with aiortc installed) a browser that
+    asks gets a data channel straight to this machine; `ice_servers` are the STUN/TURN servers
+    both ends use to find a path across networks (None: a public STUN
+    server; an empty list: none, so same machine or network only).
     """
     import socketio
 
@@ -417,6 +452,15 @@ async def serve(url: str, token: str, workspace_id: str, device_key: str,
 
     device = Device(workspace_id, device_key, emit, cwd, overrides or {},
                     allow_shell, mcp)
+    if direct:
+        async def signal(session_id: str, viewer: str, data: dict):
+            await sio.emit("terminal:device:signal",
+                           {"workspaceId": workspace_id, "sessionId": session_id,
+                            "viewer": viewer, "data": data})
+
+        device.direct = terminal_direct.Direct(
+            signal, device.stdin, lambda sid: sid in device.ptys, ice_servers, on_event)
+    signalling: set = set()
     stopping = False
     notice = None
     drain_idle = DRAIN_IDLE_SECONDS if drain_idle is None else drain_idle
@@ -465,11 +509,22 @@ async def serve(url: str, token: str, workspace_id: str, device_key: str,
     async def _kill(body):
         device.kill(body["sessionId"])
 
+    @sio.on("terminal:signal")
+    async def _signal(body):
+        # Its own task: gathering candidates can take seconds, and must not
+        # hold up the keystrokes that arrive on this socket meanwhile.
+        if device.direct and isinstance(body, dict):
+            task = asyncio.create_task(device.direct.on_signal(body))
+            signalling.add(task)
+            task.add_done_callback(signalling.discard)
+
     # retry: keep trying when NotesGraph (or the network) isn't there yet,
     # as at login, instead of exiting for the supervisor to give up on.
     await sio.connect(url, headers={"Authorization": f"Bearer {token}"},
                       transports=["websocket"], wait_timeout=20, retry=True)
     try:
+        if device.direct and local_socket:
+            await device.direct.listen(local_socket)
         if stop_when is None:
             await sio.wait()
         else:
@@ -489,4 +544,6 @@ async def serve(url: str, token: str, workspace_id: str, device_key: str,
                 await asyncio.sleep(UPDATE_POLL_SECONDS)
     finally:
         await device.kill_all(notice)
+        if device.direct:
+            await device.direct.close()
         await sio.disconnect()

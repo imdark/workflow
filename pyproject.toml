@@ -35,6 +35,10 @@ dependencies = [
 [project.optional-dependencies]
 # Browser automation: not needed to run agent jobs on a server.
 browser = ["playwright>=1.40"]
+# `wf terminal serve`'s direct WebRTC channel to a browser. Has native parts
+# (PyAV), so it is not asked of every install; without it terminals go
+# through NotesGraph's gateway only.
+direct = ["aiortc>=1.9"]
 
 # Every subpackage (some are namespace packages, without __init__.py) and the
 # top-level `commands` the CLI imports, so a plain `pip install` works, not
