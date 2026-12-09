@@ -118,11 +118,15 @@ def prints_once(args) -> bool:
     return any(a in ("-p", "--print") or a.startswith("--print=") for a in args or ())
 
 
-def claude_command(transcript_file: Path, prompt_file=None, args=None) -> str:
-    """The shell line that runs claude under `script` for the transcript.
+def claude_command(transcript_file: Path, prompt_file=None, args=None,
+                   attach_socket=None) -> str:
+    """The shell line that runs claude on a terminal of its own, for the
+    transcript.
 
     `args` go to the claude CLI verbatim (after wf's own --plugin-dir).
     With a `prompt_file` its content is piped in as the first message.
+    With an `attach_socket` the session can also be seen and typed into from
+    this machine (see workflow.ai_attach); without one it runs under `script`.
     """
     import shlex
     claude = shlex.join(["claude", *(args or [])])
@@ -130,7 +134,29 @@ def claude_command(transcript_file: Path, prompt_file=None, args=None) -> str:
         inner = f"cat {shlex.quote(str(prompt_file))} | {claude}"
     else:
         inner = claude
+    if attach_socket is not None:
+        return (f"{shlex.quote(sys.executable)} -m workflow.ai_attach"
+                f" --transcript {shlex.quote(str(transcript_file))}"
+                f" --socket {shlex.quote(str(attach_socket))}"
+                f" -- bash -c {shlex.quote(inner)}")
     return f"script -q {shlex.quote(str(transcript_file))} bash -c {shlex.quote(inner)}"
+
+
+def attach_socket_for(project=None):
+    """Where this session's viewers connect, when it is one NotesGraph lists
+    (so there is something to click) and `ai.attach` is not turned off."""
+    from workflow.ai_sessions import ID_ENV
+    session_id = os.environ.get(ID_ENV)
+    if not session_id or not sys.stdin.isatty():
+        return None
+    try:
+        from workflow.config import load_effective_config
+        if (load_effective_config(project).get("ai") or {}).get("attach", True) is False:
+            return None
+        from workflow.ai_attach import socket_path
+        return socket_path(session_id)
+    except Exception:
+        return None
 
 
 class ClaudeProvider(AIProvider):
@@ -230,6 +256,7 @@ class ClaudeProvider(AIProvider):
                 transcript_file,
                 prompt_file if context is not None else None,
                 args,
+                attach_socket=attach_socket_for(project),
             )
             print(f"DEBUG: Running: {script_cmd}", file=sys.stderr)
             os.system(script_cmd)
