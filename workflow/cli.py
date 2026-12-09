@@ -2800,6 +2800,7 @@ def start(
 
     # Move task to in progress with custom fields
     backend.move_to_in_progress(issue, custom_fields=custom_fields)
+    _journal_follow(issue.key, "In Progress")
 
     # Remember current task locally
     set_current_task(issue)
@@ -3276,6 +3277,7 @@ def done(reviewers: str = typer.Option(None, help="Comma-separated list of revie
         if ship.advance(backend, issue, ship.COMMITTED):
             typer.echo(f"📋 Task {issue.key} → {ship.COMMITTED} (PR open). It becomes "
                        f"{ship.DONE} once merged and deployed with 'wf deploy cloud'.")
+            _journal_follow(issue.key, ship.COMMITTED)
         # Not removed here: `wf done` usually runs from inside the worktree, with a session still in it.
         typer.echo("🧹 Its worktree goes once the session ends (agent jobs) or with 'wf prune'; the branch stays.")
     else:
@@ -6312,6 +6314,19 @@ def _journal_task(journal: Optional[bool], project: Optional[str], backend, issu
     typer.echo(f"   Journal: under '{done['heading']}' in {done['title']}")
 
 
+def _journal_follow(key: str, status: str) -> None:
+    """Move `key`'s journal to-do to match its new wf `status`, if wf filed one.
+
+    The task has moved either way, so a NotesGraph that can't be reached is a warning, not a failure."""
+    from workflow import journal as journal_notes
+
+    try:
+        journal_notes.follow_status(key, status)
+    except Exception as e:                                  # noqa: BLE001
+        typer.echo(f"⚠️  Journal to-do for {key} not set to {journal_notes.todo_status(status)}: {e}",
+                   err=True)
+
+
 @task_app.command("list")
 def task_list(
     status: str = typer.Option(None, "--status", "-s", help="Filter by status"),
@@ -6581,6 +6596,7 @@ def task_transition(
         raise typer.Exit(1)
     if moved:
         typer.echo(f"✅ Transitioned {key} to: {status}")
+        _journal_follow(key, status)
     else:
         typer.echo(f"❌ Task '{key}' not found in {_where(target, backend_type)}")
         raise typer.Exit(1)
