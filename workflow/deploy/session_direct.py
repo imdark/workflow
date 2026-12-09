@@ -1,27 +1,26 @@
 """A session on this machine, reached from another one over a WebRTC data channel.
 
-A session someone started here (`wf ai`, in a terminal or `--headless`)
-serves itself at a Unix socket in ~/.wf/ai-sessions: its terminal at
-<id>.sock (workflow/ai_attach.py), or its conversation, as the Agent Client
-Protocol, at <id>.acp.sock (workflow/acp_host.py). A client on this machine
-connects to the socket. One elsewhere (an editor on another computer, a
-phone) cannot, so `wf terminal serve`, which is already connected to
-NotesGraph for this device, makes it a data channel that is a pipe to that
-socket: the bytes a client would write to the socket it sends on the
-channel, and what the socket says comes back on it. Both protocols are
-unchanged, and the session does not know which kind of client it has.
+A session someone started here in a terminal of their own (`wf ai`) shares
+that terminal at a Unix socket, ~/.wf/ai-sessions/<id>.sock
+(workflow/ai_attach.py). A client on this machine connects to the socket.
+One elsewhere (an editor on another computer, a phone) cannot, so
+`wf terminal serve`, which is already connected to NotesGraph for this
+device, makes it a data channel that is a pipe to that socket: the bytes a
+client would write to the socket it sends on the channel, and what the
+socket says comes back on it. The socket's protocol is unchanged, and the
+session does not know which kind of client it has.
 
 The handshake is relayed by NotesGraph's gateway as `ai:signal`, and is the
 terminal channel's (workflow/deploy/terminal_direct.py) with one more field:
 
-    client -> device   {type: "want", kind: "acp" | "terminal"}
+    client -> device   {type: "want", kind: "terminal"}
     device -> client   {type: "offer", sdp, iceServers}
                        {type: "gone"}        no such session here
     client -> device   {type: "answer", sdp}
     client -> device   {type: "bye"}         (optional)
 
 The channel is ordered and reliable, and is a stream: a message is a piece
-of the bytes, cut wherever (at most CHUNK), not a unit of either protocol.
+of the bytes, cut wherever (at most CHUNK), not a unit of the protocol.
 """
 import asyncio
 import re
@@ -33,7 +32,7 @@ from workflow.deploy.terminal_direct import (CONNECT_SECONDS, MAX_BUFFERED, _ice
                                              available)
 
 # What a session's socket is called, by what is asked for.
-KINDS = {"acp": ".acp.sock", "terminal": ".sock"}
+KINDS = {"terminal": ".sock"}
 # A data channel message any browser takes is at most 64 KB; smaller pieces
 # also let keystrokes in between a long replay's.
 CHUNK = 16 * 1024
@@ -71,7 +70,7 @@ class Pipes:
             return
         kind = data.get("type")
         if kind == "want":
-            await self._offer(sid, viewer, str(data.get("kind") or "acp"))
+            await self._offer(sid, viewer, str(data.get("kind") or "terminal"))
         elif kind == "answer":
             await self._answer(sid, viewer, data.get("sdp"))
         elif kind == "bye":
