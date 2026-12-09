@@ -26,6 +26,7 @@ import shutil
 import signal
 import struct
 import termios
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from collections import deque
@@ -50,6 +51,12 @@ RESUME_ARGS = {
 SESSIONS_DIR = Path.home() / ".wf" / "terminal"
 # How often an --exit-on-update runner checks for new code.
 UPDATE_POLL_SECONDS = 10.0
+# Restarting for an update waits for sessions to end, but not for ever: while
+# it waits no new session can start. One that has neither printed nor been
+# typed into for this long counts as left behind and no longer holds it up...
+DRAIN_IDLE_SECONDS = 15 * 60.0
+# ...and after this long the restart goes ahead whatever is still running.
+DRAIN_MAX_SECONDS = 2 * 60 * 60.0
 # Output kept per session while the socket is down, sent on reconnect.
 BACKLOG_LIMIT = 512 * 1024
 
@@ -146,6 +153,8 @@ class Pty:
     reader: Optional[asyncio.Task] = None
     killed: bool = False
     session_dir: Optional[Path] = None
+    # When it last printed or was typed into (Device.clock).
+    active: float = 0.0
 
 
 @dataclass
@@ -159,6 +168,7 @@ class Device:
     allow_shell: bool = False
     mcp: Optional[NotesGraphMcp] = None
     sessions_dir: Path = SESSIONS_DIR
+    clock: Callable[[], float] = time.monotonic
     ptys: dict = field(default_factory=dict)
     # Output and exits that couldn't be sent while the socket was down, by
     # session, in order; `flush` sends them on reconnect.
@@ -270,7 +280,7 @@ class Device:
                 os.write(2, f"[wf] cannot start {argv[0]}: {err}\r\n".encode())
             os._exit(127)
         set_winsize(fd, cols, rows)
-        p = Pty(id=sid, pid=pid, fd=fd, session_dir=session_dir)
+        p = Pty(id=sid, pid=pid, fd=fd, session_dir=session_dir, active=self.clock())
         self.ptys[sid] = p
         await self._send("terminal:device:started", self._ref(sid))
         p.reader = asyncio.create_task(self._pump(p))
@@ -295,6 +305,7 @@ class Device:
                 data = await queue.get()
                 if not data:
                     break
+                p.active = self.clock()
                 data = decoder_tail + data
                 text = data.decode("utf-8", errors="ignore")
                 # Keep an incomplete trailing multi-byte sequence for next read.
@@ -350,6 +361,7 @@ class Device:
     def stdin(self, session_id: str, data: str) -> None:
         p = self.ptys.get(str(session_id))
         if p:
+            p.active = self.clock()
             os.write(p.fd, data.encode("utf-8"))
 
     def resize(self, session_id: str, cols: int, rows: int) -> None:
@@ -363,8 +375,16 @@ class Device:
             p.killed = True
             self._signal(p, signal.SIGHUP)
 
-    async def kill_all(self) -> None:
+    def idle_seconds(self) -> float:
+        """How long since any session printed or was typed into."""
+        now = self.clock()
+        return min((now - p.active for p in self.ptys.values()), default=0.0)
+
+    async def kill_all(self, notice: Optional[str] = None) -> None:
         for p in list(self.ptys.values()):
+            if notice:
+                await self._send("terminal:device:output",
+                                 {**self._ref(p.id), "data": f"\r\n[wf] {notice}\r\n"})
             self._signal(p, signal.SIGHUP)
         tasks = [p.reader for p in self.ptys.values() if p.reader]
         if tasks:
@@ -375,12 +395,17 @@ async def serve(url: str, token: str, workspace_id: str, device_key: str,
                 cwd: Optional[str] = None, overrides: Optional[dict] = None,
                 allow_shell: bool = False, mcp: Optional[NotesGraphMcp] = None,
                 stop_when: Optional[Callable[[], bool]] = None,
-                on_event: Callable = lambda *a: None) -> None:
+                on_event: Callable = lambda *a: None,
+                drain_idle: Optional[float] = None,
+                drain_max: Optional[float] = None) -> None:
     """Stay connected and run sessions until cancelled.
 
     With `stop_when` (an UpdateWatch), returns once it says so and no session
     is running, so a supervisor can restart this on new code without cutting
-    anyone's session off.
+    off a session someone is using. It starts no session while it waits, so
+    the wait is bounded: sessions all idle for `drain_idle` seconds (default
+    DRAIN_IDLE_SECONDS), or still running `drain_max` seconds after the update
+    (default DRAIN_MAX_SECONDS), are ended for the restart.
     """
     import socketio
 
@@ -393,6 +418,9 @@ async def serve(url: str, token: str, workspace_id: str, device_key: str,
     device = Device(workspace_id, device_key, emit, cwd, overrides or {},
                     allow_shell, mcp)
     stopping = False
+    notice = None
+    drain_idle = DRAIN_IDLE_SECONDS if drain_idle is None else drain_idle
+    drain_max = DRAIN_MAX_SECONDS if drain_max is None else drain_max
 
     async def announce():
         ack = await sio.call("terminal:device:attach",
@@ -449,10 +477,16 @@ async def serve(url: str, token: str, workspace_id: str, device_key: str,
                 if stop_when():
                     if not stopping:
                         stopping = True
+                        since = device.clock()
                         on_event("stopping", len(device.ptys))
                     if not device.ptys:
                         break
+                    if (device.idle_seconds() >= drain_idle
+                            or device.clock() - since >= drain_max):
+                        on_event("cutting", len(device.ptys))
+                        notice = "wf was updated and is restarting: session ended"
+                        break
                 await asyncio.sleep(UPDATE_POLL_SECONDS)
     finally:
-        await device.kill_all()
+        await device.kill_all(notice)
         await sio.disconnect()

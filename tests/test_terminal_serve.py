@@ -264,6 +264,57 @@ def test_an_update_waits_for_a_running_session(monkeypatch):
     assert exits and exits[0][1] == 0 and exits[0][0] <= returned
 
 
+def drain(monkeypatch, harness, **limits):
+    """Serve one pending session through an update; (events, exit codes, output)."""
+    monkeypatch.setattr("workflow.deploy.terminal_serve.UPDATE_POLL_SECONDS", 0.05)
+    events, exits, out = [], [], []
+
+    async def go():
+        def attach(sio):
+            async def handler(sid, body):
+                return {"data": {"pending": [{"id": "s", "harness": "claude"}], "live": []}}
+            return handler
+
+        def exited(sio):
+            async def handler(sid, body):
+                exits.append(body["code"])
+            return handler
+
+        def got_output(sio):
+            async def handler(sid, body):
+                out.append(body["data"])
+            return handler
+
+        runner, url = await start(fake_gateway(attach, {
+            "terminal:device:exit": exited, "terminal:device:output": got_output}))
+        await asyncio.wait_for(
+            serve(url, "tok", "w", "dev", overrides={"claude": harness},
+                  stop_when=lambda: True,
+                  on_event=lambda kind, detail=None: events.append(kind), **limits),
+            15)
+        await asyncio.sleep(0.2)
+        await runner.cleanup()
+
+    asyncio.run(go())
+    return events, exits, "".join(out)
+
+
+def test_an_update_does_not_wait_for_ever_on_an_idle_session(monkeypatch):
+    """A forgotten session must not keep new ones from starting."""
+    events, exits, out = drain(monkeypatch, "sleep 30", drain_idle=0.3)
+    assert "cutting" in events
+    assert exits and exits[0] != 0
+    assert "wf was updated" in out
+
+
+def test_an_update_waits_on_a_session_in_use_but_only_so_long(monkeypatch):
+    busy = "sh -c 'while :; do echo tick; sleep 0.05; done'"
+    events, exits, out = drain(monkeypatch, busy, drain_idle=0.5, drain_max=1.5)
+    # It kept printing, so idleness never ended it: the cap did.
+    assert "cutting" in events and out.count("tick") > 15
+    assert exits and exits[0] != 0
+
+
 # --- the service -----------------------------------------------------------------
 
 def test_the_terminal_service_runs_beside_the_agent_runner(tmp_path, monkeypatch):
