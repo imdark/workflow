@@ -34,6 +34,10 @@ MAX_TITLE = 80
 # deploy.terminal_serve), so a `claude` there that is really `wf ai` knows
 # the session is already listed and doesn't report itself as well.
 SESSION_ENV = "WF_TERMINAL_SESSION"
+# The id this session is reported under, for what runs the harness: the
+# session's socket (see ai_attach) is named by it, so that a viewer of the
+# Sessions list finds the one it clicked.
+ID_ENV = "WF_AI_SESSION_ID"
 
 # OSC 0 (icon and title) and OSC 2 (title), ended by BEL or ESC \.
 _TITLE = re.compile(rb"\x1b\](?:0|2);([^\x07\x1b]*)(?:\x07|\x1b\\)")
@@ -173,8 +177,10 @@ def start_report(harness: str, cwd: str, task_key: Optional[str] = None,
             return None
     except Exception:
         return None
+    session_id = uuid.uuid4().hex
+    os.environ[ID_ENV] = session_id
     session = {
-        "id": uuid.uuid4().hex,
+        "id": session_id,
         "harness": harness,
         "cwd": str(Path(cwd)),
         "startedAt": int(time.time() * 1000),
