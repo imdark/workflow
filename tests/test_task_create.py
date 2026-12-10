@@ -36,6 +36,22 @@ class FakeBackend:
         self.updated.append((key, updates))
         return True
 
+    # What `wf start`, `wf done` and `wf task transition` ask of it.
+    def get(self, key):
+        return Issue(key, "E2E harness", "")
+
+    get_or_create = get
+
+    def move_to_in_progress(self, issue, custom_fields=None):
+        self.updated.append((issue.key, {"status": "In Progress"}))
+
+    def get_available_transitions(self, key):
+        return []
+
+    def transition_task(self, key, status):
+        self.updated.append((key, {"status": status}))
+        return True
+
 
 @pytest.fixture
 def world(tmp_path, monkeypatch):
@@ -126,13 +142,19 @@ class FakeNotes:
     append_to_section, applied here to the note's markdown the way the server
     adds blocks. Rewriting an existing note with update_document fails the
     test: that is what lost content on real journal pages.
+
+    With `block_ids`, append_to_section answers with the id of the block each
+    line went into, as a server with notes-graph PERSONAL-440 does; without it,
+    with {"success": true} alone, as one from before. update_task records the
+    status each block was set to in `statuses`.
     """
 
     def __init__(self, notes=None, journals=False, outline="## Work\n\n- [ ] \n\n## Inbox\n\n- [ ] \n",
-                 append=True):
+                 append=True, block_ids=False):
         self.notes = dict(notes or {})
         self.calls = []
-        self.journals, self.outline, self.append = journals, outline, append
+        self.statuses = []
+        self.journals, self.outline, self.append, self.block_ids = journals, outline, append, block_ids
 
     def find(self, title):
         return {"docId": title, "title": title} if title in self.notes else None
@@ -161,7 +183,13 @@ class FakeNotes:
             for line in args["lines"]:
                 self.notes[args["docId"]] = insert_task(
                     self.notes[args["docId"]], args["heading"], f"- [ ] {line}")
+            if self.block_ids:
+                return json.dumps({"success": True,
+                                   "blockIds": [f"blk{i}" for i, _ in enumerate(args["lines"], 1)]})
             return json.dumps({"success": True})
+        if tool == "update_task":
+            self.statuses.append((args["docId"], args["blockId"], args["status"]))
+            return json.dumps({"success": True, "status": args["status"]})
         raise AssertionError(f"{tool} would rewrite note {args.get('docId')!r}")
 
 
@@ -296,3 +324,94 @@ def test_with_no_journal_tool_and_no_page_the_day_is_made_with_the_line(world, m
     assert r.exit_code == 0, r.output
     assert "create_document" in fake.calls and "append_to_section" not in fake.calls
     assert "- [ ] PERSONAL-7 E2E harness" in fake.notes[date.today().isoformat()]
+
+
+# The journal to-do follows the task: wf start, wf done and a Blocked transition set its status.
+
+@pytest.fixture
+def lifecycle(world, monkeypatch):
+    """`wf start` without git, and `wf done` on a branch whose PR is already up."""
+    repo = world.root / "elsewhere"
+    monkeypatch.setattr(cli, "set_current_task", lambda issue: None)
+    monkeypatch.setattr(cli, "get_repositories", lambda: {str(repo): {}})
+    monkeypatch.setattr("workflow.projects.get_project_repositories", lambda *a, **k: {})
+    monkeypatch.setattr("workflow.git_utils.check_existing_prs_for_issue",
+                        lambda issue, paths: {paths[0]: {"url": "https://github.com/o/r/pull/1"}})
+    monkeypatch.setattr("workflow.git_utils.current_branch", lambda path: "personal-7-e2e")
+    monkeypatch.setattr("workflow.git_utils.unpushed_commits", lambda *a: 0)
+
+    def start():
+        monkeypatch.setattr(cli, "is_git_enabled", lambda: False)
+        return runner.invoke(cli.app, ["start", "PERSONAL-7"])
+
+    def done():
+        monkeypatch.setattr(cli, "is_git_enabled", lambda: True)
+        return runner.invoke(cli.app, ["done", "--task", "PERSONAL-7", "--repo-path", str(repo)])
+
+    def block():
+        return runner.invoke(cli.task_app, ["transition", "PERSONAL-7", "Blocked", "--project", "personal"])
+
+    return type("L", (), {"start": staticmethod(start), "done": staticmethod(done),
+                          "block": staticmethod(block)})()
+
+
+def _journal_with_block_ids(monkeypatch):
+    fake = FakeNotes({date.today().isoformat(): "## Work\n\n- [ ] \n\n## Inbox\n"}, journals=True,
+                     block_ids=True)
+    monkeypatch.setattr("workflow.cli_notes.reader_from_env", lambda: fake)
+    return fake
+
+
+def test_start_done_and_blocked_set_the_status_of_the_tasks_journal_todo(world, lifecycle, monkeypatch):
+    fake = _journal_with_block_ids(monkeypatch)
+    day = date.today().isoformat()
+    assert _create("--project", "personal", "--journal").exit_code == 0
+
+    r = lifecycle.start()
+    assert r.exit_code == 0, r.output
+    assert fake.statuses == [(day, "blk1", "in-progress")]
+
+    r = lifecycle.done()
+    assert r.exit_code == 0, r.output
+    assert fake.statuses[-1] == (day, "blk1", "committed")
+
+    r = lifecycle.block()
+    assert r.exit_code == 0, r.output
+    assert fake.statuses[-1] == (day, "blk1", "blocked")
+
+
+def test_a_server_without_block_ids_gets_no_status_updates(world, lifecycle, monkeypatch):
+    fake = FakeNotes({date.today().isoformat(): "## Work\n\n- [ ] \n\n## Inbox\n"}, journals=True)
+    monkeypatch.setattr("workflow.cli_notes.reader_from_env", lambda: fake)
+    assert _create("--project", "personal", "--journal").exit_code == 0
+
+    r = lifecycle.start()
+
+    assert r.exit_code == 0, r.output
+    assert "update_task" not in fake.calls and "journal" not in r.output.lower()
+
+
+def test_a_task_never_journaled_leaves_notesgraph_alone(world, lifecycle, monkeypatch):
+    def unreachable():
+        raise AssertionError("NotesGraph was asked about a task it has no block for")
+    monkeypatch.setattr("workflow.cli_notes.reader_from_env", unreachable)
+
+    assert lifecycle.start().exit_code == 0
+    assert lifecycle.block().exit_code == 0
+
+
+def test_a_notesgraph_that_cant_be_reached_only_warns(world, lifecycle, monkeypatch):
+    _journal_with_block_ids(monkeypatch)
+    assert _create("--project", "personal", "--journal").exit_code == 0
+
+    from workflow.deploy.notes import NotesGraphError
+
+    def unreachable():
+        raise NotesGraphError("connection refused")
+    monkeypatch.setattr("workflow.cli_notes.reader_from_env", unreachable)
+
+    r = lifecycle.start()
+    assert r.exit_code == 0 and "Now working on task PERSONAL-7" in r.output
+    assert "Journal to-do for PERSONAL-7 not set to in-progress: connection refused" in r.output
+    r = lifecycle.block()
+    assert r.exit_code == 0 and "Transitioned PERSONAL-7 to: Blocked" in r.output

@@ -13,6 +13,13 @@ block as it was. It is never read and written back whole with
 update_document: that rewrote the page on every task, and can't round-trip
 databases or images. A server without append_to_section leaves the page
 alone (the task is still made; `wf task create` warns).
+
+The to-do then follows the task: append_to_section answers with the id of
+the block the line went into, kept in BLOCKS by task key, and `wf start`
+(in-progress), `wf done` (committed) and `wf task transition` (to Blocked,
+or either of those) set that block's status with the server's update_task
+(follow_status). A server from before it answers without block ids, and
+those tasks' to-dos are left as they are.
 """
 
 import json
@@ -24,6 +31,12 @@ from pathlib import Path
 from typing import Optional
 
 AGENT = "wf task create"
+
+# Task key -> {"docId", "blockId"} of the journal to-do wf filed it as.
+BLOCKS = Path.home() / ".wf" / "journal_blocks.json"
+
+# The NotesGraph status a task's journal to-do takes for each wf status.
+_STATUSES = {"in progress": "in-progress", "committed": "committed", "blocked": "blocked"}
 
 _HEADING = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
 # The unchecked, empty item a daily note's template leaves under each heading.
@@ -134,7 +147,9 @@ def record_task(reader, heading: str, line: str, day: Optional[date] = None) -> 
     The line goes in with append_to_section, never by rewriting the page; a
     server without it raises NotesGraphError and the page is left alone.
 
-    Returns {"docId", "title", "created"}.
+    Returns {"docId", "title", "created", "blockId"}; blockId is the to-do
+    the line went into, None when the server doesn't say (one from before
+    notes-graph PERSONAL-440, or a page made holding the line).
     """
     from workflow.deploy.notes import NotesGraphError, upsert_note
 
@@ -151,13 +166,70 @@ def record_task(reader, heading: str, line: str, day: Optional[date] = None) -> 
         if not page:
             # A new page: nothing on it to lose.
             result = upsert_note(reader, title, insert_task(None, heading, line), AGENT)
-            return {"docId": result.get("docId"), "title": title, "created": result.get("created")}
+            return {"docId": result.get("docId"), "title": title, "created": result.get("created"),
+                    "blockId": None}
         doc_id = page["docId"]
 
     text = _LINE_MARKER.sub("", line, count=1)
-    reader.call("append_to_section",
-                {"docId": doc_id, "heading": heading, "lines": [text], "agent": AGENT})
-    return {"docId": doc_id, "title": title, "created": created}
+    answer = reader.call("append_to_section",
+                         {"docId": doc_id, "heading": heading, "lines": [text], "agent": AGENT})
+    return {"docId": doc_id, "title": title, "created": created, "blockId": _first_block_id(answer)}
+
+
+def _first_block_id(answer) -> Optional[str]:
+    try:
+        ids = json.loads(answer).get("blockIds")
+    except (ValueError, TypeError, AttributeError):
+        return None
+    return str(ids[0]) if isinstance(ids, list) and ids and ids[0] else None
+
+
+def _read_blocks() -> dict:
+    try:
+        blocks = json.loads(BLOCKS.read_text())
+    except (OSError, ValueError):
+        return {}
+    return blocks if isinstance(blocks, dict) else {}
+
+
+def remember_block(key: str, doc_id: str, block_id: str) -> None:
+    """Keep the journal to-do `key` was filed as, for follow_status."""
+    blocks = _read_blocks()
+    blocks[key.upper()] = {"docId": doc_id, "blockId": block_id}
+    BLOCKS.parent.mkdir(parents=True, exist_ok=True)
+    BLOCKS.write_text(json.dumps(blocks, indent=1, sort_keys=True))
+
+
+def journal_block(key: str) -> Optional[dict]:
+    """{"docId", "blockId"} of the journal to-do `key` was filed as, if wf knows it."""
+    block = _read_blocks().get((key or "").upper())
+    return block if isinstance(block, dict) and block.get("docId") and block.get("blockId") else None
+
+
+def todo_status(status: str) -> Optional[str]:
+    """The NotesGraph status a journal to-do takes for the wf `status`; None for one it doesn't follow."""
+    return _STATUSES.get(" ".join((status or "").lower().replace("-", " ").split()))
+
+
+def follow_status(key: str, status: str, reader=None) -> Optional[str]:
+    """Set the status of `key`'s journal to-do to match the wf `status` it moved to.
+
+    Returns the NotesGraph status set, or None when there was nothing to do:
+    a status the to-do doesn't follow, or a task with no known block (never
+    journaled, or journaled by a server that gave no block ids). A
+    NotesGraph that can't be reached raises; callers warn and go on.
+    """
+    target = todo_status(status)
+    block = journal_block(key) if target else None
+    if not block:
+        return None
+    if reader is None:
+        from workflow.cli_notes import reader_from_env
+
+        reader = reader_from_env()
+    reader.call("update_task", {"docId": block["docId"], "blockId": block["blockId"],
+                                "status": target, "agent": "wf"})
+    return target
 
 
 def record_created_task(project: Optional[str], key: str, title: str, url: Optional[str] = None,
@@ -176,4 +248,9 @@ def record_created_task(project: Optional[str], key: str, title: str, url: Optio
     if repo_tag:
         line = f"{line} #repo:{repo_tag}"
     result = record_task(reader, heading, line)
+    if result.get("docId") and result.get("blockId"):
+        try:
+            remember_block(key, result["docId"], result["blockId"])
+        except OSError:
+            pass                      # the line is in the journal; its status just won't follow
     return {**result, "heading": heading}
