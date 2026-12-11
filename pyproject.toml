@@ -30,15 +30,18 @@ dependencies = [
     "desktop-notifier>=5.0",
     # `wf agent install` runs the agent runner under it; pure Python.
     "supervisor>=4.2",
+    # `wf terminal serve`'s direct WebRTC channel to a viewer on another
+    # machine. Has native parts (PyAV); without it a viewer elsewhere that
+    # asks for a channel gets no answer.
+    "aiortc>=1.9",
 ]
 
 [project.optional-dependencies]
 # Browser automation: not needed to run agent jobs on a server.
 browser = ["playwright>=1.40"]
-# `wf terminal serve`'s direct WebRTC channel to a browser. Has native parts
-# (PyAV), so it is not asked of every install; without it terminals go
-# through NotesGraph's gateway only.
-direct = ["aiortc>=1.9"]
+# Kept so that `pip install work-flow[direct]` still works: aiortc is now
+# asked of every install.
+direct = []
 
 # Every subpackage (some are namespace packages, without __init__.py) and the
 # top-level `commands` the CLI imports, so a plain `pip install` works, not
