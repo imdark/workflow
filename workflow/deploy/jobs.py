@@ -85,6 +85,9 @@ class Job:
     # chat): it resumes that run's session in that run's working directory,
     # with this job's instructions as the request. See follow_up.
     continues: Optional[str] = None
+    # For a plan step that works on code: its branch, the branches to merge
+    # first and the paths it may change (see plan_work).
+    work: Optional[dict] = None
 
     @classmethod
     def from_payload(cls, payload: dict) -> "Job":
@@ -104,6 +107,7 @@ class Job:
             payload=payload.get("payload") or None,
             secrets=payload.get("secrets") or None,
             continues=payload.get("continues") or None,
+            work=payload.get("work") if isinstance(payload.get("work"), dict) else None,
         )
 
 
@@ -694,7 +698,8 @@ def _context_hook(job_dir: Path, event: str, context: str) -> list:
     return [{"hooks": [{"type": "command", "command": command, "timeout": 10}]}]
 
 
-def run_settings(mcp_path: Path, rules: str = "", session_context: str = "") -> str:
+def run_settings(mcp_path: Path, rules: str = "", session_context: str = "",
+                 work: Optional[dict] = None) -> str:
     """Claude Code settings (for --settings) for a run's hooks.
 
     Steering, always: hooks that hand the agent what the person sends the run
@@ -704,7 +709,8 @@ def run_settings(mcp_path: Path, rules: str = "", session_context: str = "") -> 
     Always, a SubagentStart hook tells every subagent to commit as it goes,
     and with `rules` gives it them too (see subagent_prompt). With
     `session_context` (a task run's code map), a SessionStart hook adds it
-    to the conversation.
+    to the conversation. With `work` (a plan step's, see plan_work), a
+    PreToolUse hook refuses an edit outside the paths the step may change.
     """
     command = " ".join(shlex.quote(part) for part in
                        (sys.executable, "-m", "workflow.deploy.steer_hook", str(mcp_path)))
@@ -715,6 +721,11 @@ def run_settings(mcp_path: Path, rules: str = "", session_context: str = "") -> 
              "PreToolUse": [{"matcher": "WebFetch",
                              "hooks": [{"type": "command", "command": guard, "timeout": 10}]}]}
     job_dir = mcp_path.parent
+    if work is not None:
+        from workflow.deploy.plan_work import hook_settings
+        work_file = job_dir / "work.json"
+        work_file.write_text(json.dumps(work))
+        hooks["PreToolUse"] += hook_settings(work_file)
     hooks["SubagentStart"] = _context_hook(job_dir, "SubagentStart", subagent_prompt(rules))
     if session_context.strip():
         hooks["SessionStart"] = _context_hook(job_dir, "SessionStart", session_context)
@@ -857,7 +868,7 @@ def claude_code_argv(job: Job, prompt: str, job_dir: Path,
         # the prompt that follows it.
         f"--allowedTools={','.join(allowed)}",
         "--permission-prompt-tool", "mcp__run__approve",
-        "--settings", run_settings(mcp_path, rules, session_context),
+        "--settings", run_settings(mcp_path, rules, session_context, job.work),
         *(["--plugin-dir", str(plugin_dir)] if plugin_dir else []),
         *(["--plugin-dir", str(skills_dir)] if skills_dir else []),
         *(["--max-budget-usd", f"{job.max_cost_usd:g}"] if job.max_cost_usd else []),
@@ -1387,6 +1398,7 @@ def run_job(job: Job, config: Optional[dict] = None, timeout: Optional[int] = No
              **({"automation": automation} if automation else {}),
              **({"resumed": True} if resume else {}),
              **({"followsUp": job.continues} if followed else {}),
+             **({"work": job.work} if job.work is not None else {}),
              **({"route": route_line(model_route(job))}
                 if "--model" in argv and model_route(job) else {}),
              **({"caffeinate": True} if keep_awake(config, job_dir) else {}),
