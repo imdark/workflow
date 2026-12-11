@@ -7078,6 +7078,9 @@ app.add_typer(backup_app, name="backup")
 from workflow.cli_agent import agent_app
 app.add_typer(agent_app, name="agent")
 
+from workflow.cli_plan import plan_app
+app.add_typer(plan_app, name="plan")
+
 # Remote terminals: a harness on this device, driven from NotesGraph.
 from workflow.cli_terminal import terminal_app
 app.add_typer(terminal_app, name="terminal")

@@ -41,6 +41,7 @@ from workflow.deploy.checkpoint import Checkpointer, run_base
 from workflow.deploy.profile_automation import (SECRET_ENV, TOOLS_FILE, handed_over,
                                                 kill_running, retarget_tools, run_steps,
                                                 write_private)
+from workflow.deploy import plan_work
 from workflow.deploy.run_changes import ChangeRecorder, git_changes
 
 # How long a finished session stays open for someone to read. The runner
@@ -337,6 +338,19 @@ def run(job_dir: Path, out: TextIO = sys.stdout) -> int:
             cwd = moved or cwd
             Path(cwd).mkdir(parents=True, exist_ok=True)
             narrator.recorder = ChangeRecorder(cwd)
+        # A plan step's code: its own branch, the earlier steps' work merged.
+        # Before the base is taken, so the run's changes are its own alone.
+        # Not when resuming: the interrupted attempt already stands there.
+        work = None
+        if prepared:
+            try:
+                work = plan_work.work_of(spec.get("work"))
+                if work and not spec.get("resumed"):
+                    plan_work.prepare(cwd or os.getcwd(), work, narrator.say)
+            except plan_work.WorkError as e:
+                narrator.error = str(e)
+                narrator.say(f"✗ {narrator.error}")
+                prepared, work = False, None
         # No cwd: the runner's own checkout, not the job's.
         start = run_base(job_dir, cwd)
         extra_env = spec.get("env") or {}
@@ -373,6 +387,8 @@ def run(job_dir: Path, out: TextIO = sys.stdout) -> int:
             stop.armed = False
             # Teardown must not run under an agent still writing there.
             _end_agent(proc)
+            if work and not stop.requested:
+                _hand_on(work, cwd or os.getcwd(), narrator, code)
             if automation.get("teardown"):
                 # However the run ended; a failing teardown is said, not fatal.
                 try:
@@ -419,6 +435,22 @@ def run(job_dir: Path, out: TextIO = sys.stdout) -> int:
     tmp.write_text(str(code))
     os.replace(tmp, job_dir / "exit_code")
     return code
+
+
+def _hand_on(work, cwd: str, narrator, code: int) -> None:
+    """A plan step's work, left where the next step finds it: what the agent
+    left uncommitted is committed (the run's changes count commits), and the
+    branch of a run that ended well is pushed. A push that fails fails the
+    run: the step would be marked done with work nobody else can get."""
+    try:
+        plan_work.commit_leftovers(cwd, work, narrator.say)
+        if code == 0 and not narrator.error:
+            plan_work.push(cwd, work, narrator.say)
+    except plan_work.WorkError as e:
+        narrator.error = str(e)
+        narrator.say(f"✗ {narrator.error}")
+    except Exception as e:  # noqa: BLE001 - never lose the run's result to this
+        narrator.say(f"⚙ couldn't hand on the step's work: {e or type(e).__name__}")
 
 
 def _record_crash(job_dir: Path, error: str) -> None:
