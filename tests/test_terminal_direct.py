@@ -207,6 +207,20 @@ def test_nobody_gets_a_channel_to_a_session_that_is_not_running():
     assert sent == [] and direct.peers == {}
 
 
+def test_an_interface_that_never_answers_is_not_waited_five_seconds_for():
+    pytest.importorskip("aiortc")
+    import inspect
+
+    from aioice import ice
+
+    terminal_direct.gather_briefly()
+    waits = ice.Connection.get_component_candidates
+    assert inspect.signature(waits).parameters["timeout"].default == terminal_direct.GATHER_SECONDS
+    # Asked for again, it is not wrapped again.
+    terminal_direct.gather_briefly()
+    assert ice.Connection.get_component_candidates is waits
+
+
 def test_a_public_stun_server_unless_the_device_names_its_own():
     pytest.importorskip("aiortc")
     servers = terminal_direct._ice_servers
