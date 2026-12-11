@@ -29,7 +29,7 @@ from typing import Callable, Optional
 
 from workflow.ai_attach import SOCKET_DIR
 from workflow.deploy.terminal_direct import (CONNECT_SECONDS, MAX_BUFFERED, _ice_servers,
-                                             available)
+                                             available, gather_briefly)
 
 # What a session's socket is called, by what is asked for.
 KINDS = {"terminal": ".sock"}
@@ -86,6 +86,7 @@ class Pipes:
 
         await self._drop(sid, viewer)  # a client asking again starts over
         ours, theirs = _ice_servers(self._configured)
+        gather_briefly()
         pc = RTCPeerConnection(RTCConfiguration(iceServers=ours))
         channel = pc.createDataChannel(kind)
         entry = {"pc": pc, "tasks": [], "open": False}

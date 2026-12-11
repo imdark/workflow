@@ -68,6 +68,10 @@ MAX_BUFFERED = 4 * 1024 * 1024
 MAX_PEERS_PER_SESSION = 8
 # How long a handshake may take before it is given up.
 CONNECT_SECONDS = 30.0
+# How long an interface may take to learn what address the internet sees it
+# at. One that reaches nothing (a VPN's) never learns, and aioice waits five
+# seconds for it before any offer is made.
+GATHER_SECONDS = 2.0
 # Keystrokes and pastes; a channel message is at most 64 KB.
 MAX_INPUT = 48 * 1024
 
@@ -78,6 +82,25 @@ def available() -> bool:
     except Exception:  # not installed, or its native parts don't load here
         return False
     return True
+
+
+def gather_briefly() -> None:
+    """Have aioice wait GATHER_SECONDS, not its own five, for the addresses.
+
+    It returns as soon as every interface has answered; the wait is only
+    ever run out by one that never will, and the offer is held until then.
+    """
+    from aioice import ice
+
+    waits = ice.Connection.get_component_candidates
+    if getattr(waits, "brief", False):
+        return
+
+    async def gather(self, component, addresses, timeout=GATHER_SECONDS):
+        return await waits(self, component, addresses, timeout)
+
+    gather.brief = True
+    ice.Connection.get_component_candidates = gather
 
 
 def units(text: str) -> int:
@@ -264,6 +287,7 @@ class Direct:
         if not self._room(sid):
             return
         ours, theirs = _ice_servers(self._configured)
+        gather_briefly()
         pc = RTCPeerConnection(RTCConfiguration(iceServers=ours))
         channel = pc.createDataChannel("terminal")
 
