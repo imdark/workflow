@@ -350,11 +350,14 @@ def keep_awake(config: dict, job_dir: Path) -> bool:
 # Lint failures a run commits come back as a red CI check on its pull request
 # (an unsorted import once failed notes-graph's Lint job on every PR). The
 # repo's own checks run on just the changed files, so this is cheap.
-LINT_BEFORE_COMMIT = """\
+# `git add -A` also takes in whatever else sits in the checkout: a scratch
+# script, a link made by hand to run the tests.
+BEFORE_COMMIT = """\
 Before each commit in a git checkout, run `wf lint --fix` there (the
 wf-tools `lint` tool does the same) and fix whatever it still reports. It runs
 the repository's own lint on the files you changed; when it says no lint is
-configured, there is nothing to run.
+configured, there is nothing to run. Stage the files you changed by name
+(`git add <files>`), never `git add -A` or `git add .`.
 """
 
 CLAUDE_CODE_SYSTEM_PROMPT = """\
@@ -390,7 +393,7 @@ mcp__run__ask_user so the user can pick one with a click.
 Tools that need permission are put to the user for
 you; if they deny one, find another way or explain what you could not do.
 
-""" + LINT_BEFORE_COMMIT + """
+""" + BEFORE_COMMIT + """
 Finish with your answer to the task itself.
 """
 
@@ -453,10 +456,13 @@ AGENT_RULES_TITLE = "Agent rules"
 # A rulebook that long is a mistake, not rules; the rest is cut rather than
 # crowding out the task.
 AGENT_RULES_MAX_CHARS = 20_000
+# Naming the rule that changed a choice shows which rules runs use, which
+# is what wf learn needs to judge a rule it added.
 AGENT_RULES_PROMPT = """\
 The user keeps their own rules for agent runs in a note titled "{title}" in
-NotesGraph. Follow them. Where they disagree with the conventions above, the
-note wins.{scoped} The note, as it is now:
+NotesGraph. Follow them. When one of them changes a choice you make, say in
+your answer which rule and what it changed. Where they disagree with the
+conventions above, the note wins.{scoped} The note, as it is now:
 
 {rules}
 """
@@ -665,6 +671,20 @@ they apply to your part of the work.{scoped} The note, as it is now:
 {rules}
 """
 
+# The run that starts a subagent owns the user and everything outside the
+# checkout; a subagent that widens its brief, asks the user or writes a note
+# on its own leaves the run out of step with what was done.
+SUBAGENT_CONTRACT_PROMPT = """\
+The agent that started you wrote your brief, and the brief is the whole
+bar: do what it asks and don't lower the bar to finish. Don't ask the user;
+put what blocks you in your result. Back each finding with the command you
+ran or the file and line that shows it, and leave out what you didn't
+check. Unless the brief says otherwise, return what you found and leave
+writing outside the checkout (notes, tasks, pull requests, messages) to the
+agent that started you.
+
+"""
+
 # Every subagent gets this, rules or not: two build subagents lost all their
 # uncommitted work when a usage limit cut them off mid-build.
 SUBAGENT_COMMIT_PROMPT = """\
@@ -673,15 +693,17 @@ commit after each step that builds and passes its tests, so the work
 survives if you are interrupted (a usage limit, a crash). Don't push, and
 don't leave a long build uncommitted until the end.
 
-""" + LINT_BEFORE_COMMIT
+""" + BEFORE_COMMIT
 
 
 def subagent_prompt(rules: str) -> str:
-    """What the SubagentStart hook hands every subagent: the commit-as-you-go
-    brief, then the user's rules when there are any."""
+    """What the SubagentStart hook hands every subagent: the contract with
+    the run that started it, the commit-as-you-go brief, then the user's
+    rules when there are any."""
+    brief = SUBAGENT_CONTRACT_PROMPT + SUBAGENT_COMMIT_PROMPT
     if not rules.strip():
-        return SUBAGENT_COMMIT_PROMPT
-    return SUBAGENT_COMMIT_PROMPT + "\n" + rules_prompt(rules, SUBAGENT_RULES_PROMPT)
+        return brief
+    return brief + "\n" + rules_prompt(rules, SUBAGENT_RULES_PROMPT)
 
 
 def _context_hook(job_dir: Path, event: str, context: str) -> list:
