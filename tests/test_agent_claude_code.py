@@ -640,6 +640,33 @@ def test_the_run_and_its_subagents_are_told_to_lint_before_committing(tmp_path):
     assert "wf lint --fix" in subagent_context(argv)
 
 
+def test_the_run_and_its_subagents_stage_files_by_name(tmp_path):
+    """`git add -A` also commits whatever else sits in the checkout."""
+    argv = claude_code_argv(job(), "Do it", tmp_path, client())[0]
+    system_prompt = argv[argv.index("--append-system-prompt") + 1]
+
+    for prompt in (system_prompt, subagent_context(argv)):
+        assert "(`git add <files>`), never `git add -A` or `git add .`" in " ".join(prompt.split())
+
+
+def test_subagents_get_a_contract_with_the_run_that_started_them(tmp_path):
+    """The run owns the user and the notes: a subagent keeps to its brief,
+    proves its findings, doesn't ask the user and doesn't write outside."""
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    bare = subagent_context(claude_code_argv(job(), "Do it", tmp_path / "a", client())[0])
+    ruled = subagent_context(claude_code_argv(job(), "Do it", tmp_path / "b", client(),
+                                              rules="Tag tasks #work.")[0])
+
+    for context in (bare, ruled):
+        flat = " ".join(context.split())
+        assert flat.startswith("The agent that started you wrote your brief")
+        assert "Don't ask the user" in flat
+        assert "leave out what you didn't check" in flat
+        assert "writing outside the checkout (notes, tasks, pull requests, messages)" in flat
+        assert "commit as you go" in flat
+
+
 class FakeOmniSeek:
     """OmniSeek's open liveness route, on a real local port."""
 
