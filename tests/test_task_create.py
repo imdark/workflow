@@ -296,3 +296,37 @@ def test_with_no_journal_tool_and_no_page_the_day_is_made_with_the_line(world, m
     assert r.exit_code == 0, r.output
     assert "create_document" in fake.calls and "append_to_section" not in fake.calls
     assert "- [ ] PERSONAL-7 E2E harness" in fake.notes[date.today().isoformat()]
+
+
+# THE KEY IS THE LAST LINE (2026-12-11): an agent ran `wf task create ... | tail -3`, the key was on the first line of
+# the output, and it had to find its own task again by title. The key now closes the output, and --quiet prints it alone.
+
+def test_the_key_is_the_last_line_after_the_journal_line(world, notes, monkeypatch):
+    monkeypatch.setenv(projects.PROJECT_ENV, "personal")
+    r = _create()
+    assert r.exit_code == 0, r.output
+    lines = r.stdout.strip().splitlines()
+    assert any(l.strip().startswith("Journal:") for l in lines[:-1])
+    assert lines[-1] == "Key: PERSONAL-7"
+
+
+def test_quiet_prints_only_the_key_and_still_journals(world, notes, monkeypatch):
+    monkeypatch.setenv(projects.PROJECT_ENV, "personal")
+    r = _create("-q")
+    assert r.exit_code == 0, r.output
+    assert r.stdout == "PERSONAL-7\n"
+    assert "- [ ] PERSONAL-7 E2E harness" in notes.notes[date.today().isoformat()]
+
+
+def test_quiet_keeps_stdout_to_the_key_when_the_journal_is_unreachable(world, monkeypatch):
+    monkeypatch.setenv(projects.PROJECT_ENV, "personal")
+    r = _create("--quiet")
+    assert r.exit_code == 0, r.output
+    assert r.stdout == "PERSONAL-7\n"
+    assert "Not added to today's journal" in r.stderr
+
+
+def test_quiet_from_a_template_prints_only_the_key(world):
+    r = _create("--project", "personal", "--template", "bug", "-q")
+    assert r.exit_code == 0, r.output
+    assert r.stdout == "personal-T\n"
