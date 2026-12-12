@@ -90,13 +90,17 @@ def terminal_script(command: str, tty: Optional[str]) -> str:
     lines = ['tell application "Terminal"', "  activate"]
     if tty:
         lines += [
+            # A window with no tabs (Settings, an inspector) errors on "tabs of":
+            # skip it and go on to the next.
             "  repeat with w in windows",
-            "    repeat with t in tabs of w",
-            f"      if tty of t is {_quote(tty)} then",
-            "        set index of w to 1",
-            "        set selected of t to true",
-            "      end if",
-            "    end repeat",
+            "    try",
+            "      repeat with t in tabs of w",
+            f"        if tty of t is {_quote(tty)} then",
+            "          set index of w to 1",
+            "          set selected of t to true",
+            "        end if",
+            "      end repeat",
+            "    end try",
             "  end repeat",
         ]
     lines += [

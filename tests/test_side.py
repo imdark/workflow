@@ -133,3 +133,12 @@ def test_open_side_needs_a_known_terminal(monkeypatch):
     _process_tree(monkeypatch, {42: (1, "/Applications/Code.app/Contents/MacOS/Electron")})
     with pytest.raises(RuntimeError, match="--terminal"):
         side.open_side("abc", "/repo", pid=42)
+
+
+def test_terminal_script_skips_a_window_that_has_no_tabs():
+    # Settings and inspector windows have none, and "tabs of" errors on them.
+    lines = side.terminal_script("claude", "/dev/ttys001").splitlines()
+    loop = lines.index("    repeat with w in windows".replace("    ", "  ", 1))
+    assert lines[loop + 1].strip() == "try"
+    assert "tabs of w" in lines[loop + 2]
+    assert "    end try" in lines
