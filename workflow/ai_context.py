@@ -340,8 +340,11 @@ def no_task_context(project=None, dropped_task=None) -> str:
 
 Work here is tracked as wf tasks, one per piece of work. When the user gives
 you something to build or fix (not a question or a quick answer):
-1. Create a task for it: `wf task create "<title>" -d "<what and why>"{project_opt}`
-   prints its key.
+1. Create a task for it and keep its key:
+   `KEY=$(wf task create "<title>" -d "<what and why>"{project_opt} -q)`
+   (--quiet prints only the key; without it the key is the last line, `Key: <KEY>`).
+   Never trim its output with head/tail before you have the key; say the key in
+   your next message so it is in the conversation.
 2. Start it: `wf start <KEY>` moves it to In Progress and creates the branch.
 3. When the work is done and verified, commit on that branch and run
    `wf done --task <KEY> --title "<title>" --body "<description>"`: that

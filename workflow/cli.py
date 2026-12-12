@@ -6213,8 +6213,14 @@ def task_create(
                                                   "project name), when it isn't this session's: picks the project "
                                                   "that owns it and the journal heading, and tags the task "
                                                   "#repo:<name> so starting it goes there"),
+    quiet: bool = typer.Option(False, "--quiet", "-q",
+                               help="Print only the new task's key (for KEY=$(wf task create ... -q)); errors and "
+                                    "journal warnings still go to stderr"),
 ):
     """Create a task in the project's own backend (Linear, Jira or Markdown).
+
+    The last line printed is always `Key: <KEY>`, so the key survives any trimming of the output (`| tail -1`);
+    with --quiet the key is the only thing printed.
 
     The project is --project, else the one that owns --repo, else the one this session was started for (`wf ai` /
     `claude` set WF_PROJECT), else the one whose repositories contain the current folder, else the current project.
@@ -6226,6 +6232,13 @@ def task_create(
     heading of its repo (--repo, else the session's), so the day's note shows the tasks agents filed.
     """
     from workflow.projects import get_project_key
+
+    def say(line: str) -> None:            # informational lines; --quiet keeps stdout to the bare key
+        if not quiet:
+            typer.echo(line)
+
+    def finish(key: str) -> None:          # the key last, where `| tail -1` or a capture can't lose it
+        typer.echo(key if quiet else f"Key: {key}")
 
     repo_path = None
     if repo:
@@ -6255,9 +6268,10 @@ def task_create(
             raise typer.Exit(1)
         issue = backend.create_from_template(template, title, target)
         if issue:
-            typer.echo(f"✅ Created task: {issue.key} (from template: {template})")
-            typer.echo(f"   Title: {title}")
-            _journal_task(journal, target, backend, issue, title, repo_path, repo)
+            say(f"✅ Created task: {issue.key} (from template: {template})")
+            say(f"   Title: {title}")
+            _journal_task(journal, target, backend, issue, title, repo_path, repo, quiet=quiet)
+            finish(issue.key)
             return
         typer.echo(f"❌ Template '{template}' not found")
         raise typer.Exit(1)
@@ -6283,18 +6297,19 @@ def task_create(
             backend.update_task(issue.key, extras)
         else:
             typer.echo(f"ℹ️  labels and priority are set on markdown tasks only; set them on {issue.key} in "
-                       f"{backend_type} by hand")
+                       f"{backend_type} by hand", err=quiet)
 
-    typer.echo(f"✅ Created task: {issue.key}")
-    typer.echo(f"   Project: {target or '(none)'} ({backend_type})")
-    typer.echo(f"   Title: {title}")
-    typer.echo(f"   Type: {task_type}")
-    typer.echo(f"   Priority: {priority}")
-    _journal_task(journal, target, backend, issue, title, repo_path, repo)
+    say(f"✅ Created task: {issue.key}")
+    say(f"   Project: {target or '(none)'} ({backend_type})")
+    say(f"   Title: {title}")
+    say(f"   Type: {task_type}")
+    say(f"   Priority: {priority}")
+    _journal_task(journal, target, backend, issue, title, repo_path, repo, quiet=quiet)
+    finish(issue.key)
 
 
 def _journal_task(journal: Optional[bool], project: Optional[str], backend, issue, title: str,
-                  repo_path: Optional[str] = None, repo_tag: Optional[str] = None) -> None:
+                  repo_path: Optional[str] = None, repo_tag: Optional[str] = None, quiet: bool = False) -> None:
     """List a task just created in today's NotesGraph journal, when asked or inside a wf ai session.
 
     The task exists either way, so a NotesGraph that can't be reached is a warning, not a failure."""
@@ -6309,7 +6324,8 @@ def _journal_task(journal: Optional[bool], project: Optional[str], backend, issu
     except Exception as e:
         typer.echo(f"⚠️  Not added to today's journal: {e}", err=True)
         return
-    typer.echo(f"   Journal: under '{done['heading']}' in {done['title']}")
+    if not quiet:
+        typer.echo(f"   Journal: under '{done['heading']}' in {done['title']}")
 
 
 @task_app.command("list")
