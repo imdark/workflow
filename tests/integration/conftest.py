@@ -9,6 +9,33 @@ from pathlib import Path
 DAEMON_PORT = 18765
 CHROME_PORT = 9222
 TEST_STATE_DIR = Path.home() / ".wf" / "browser" / "test"
+HERE = Path(__file__).resolve().parent
+
+
+def asked_for(args, here=HERE, cwd=None):
+    """Whether the pytest command names this folder or something inside it.
+
+    These tests drive a real Chrome, and some of them change what is in it.
+    A run of the whole suite (`pytest`, `pytest tests`) must not start them:
+    they run only when the command points at them.
+    """
+    cwd = Path(cwd) if cwd else Path.cwd()
+    for arg in args:
+        path = (cwd / str(arg).split("::")[0]).resolve()
+        if path == here or here in path.parents:
+            return True
+    return False
+
+
+def pytest_collection_modifyitems(config, items):
+    if asked_for(config.args, cwd=config.invocation_params.dir):
+        return
+    skip = pytest.mark.skip(
+        reason="browser integration tests run only when named: pytest tests/integration"
+    )
+    for item in items:
+        if HERE in Path(str(item.fspath)).resolve().parents:
+            item.add_marker(skip)
 
 
 @pytest.fixture(scope="function")
