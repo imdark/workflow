@@ -2941,6 +2941,7 @@ def start(
         typer.echo("Git integration is disabled. Skipping branch creation and commit prefix setup.")
 
     typer.echo(f"✅ Now working on task {issue.key}")
+    _journal_follow(issue.key, "in-progress", tries=3)       # its line may have been added a moment ago
 
     # Change to default repo directory if available and running in a terminal
     if is_git_enabled() and repo_path and sys.stdin.isatty():
@@ -3276,6 +3277,8 @@ def done(reviewers: str = typer.Option(None, help="Comma-separated list of revie
         if ship.advance(backend, issue, ship.COMMITTED):
             typer.echo(f"📋 Task {issue.key} → {ship.COMMITTED} (PR open). It becomes "
                        f"{ship.DONE} once merged and deployed with 'wf deploy cloud'.")
+        pr_url = (pr or {}).get("url") or ""
+        _journal_follow(issue.key, "committed", f"PR open: {pr_url}" if pr_url.startswith("http") else None)
         # Not removed here: `wf done` usually runs from inside the worktree, with a session still in it.
         typer.echo("🧹 Its worktree goes once the session ends (agent jobs) or with 'wf prune'; the branch stays.")
     else:
@@ -6332,6 +6335,14 @@ def _journal_task(journal: Optional[bool], project: Optional[str], backend, issu
         return
     if not quiet:
         typer.echo(f"   Journal: under '{done['heading']}' in {done['title']}")
+
+
+def _journal_follow(key: str, status: str, note: Optional[str] = None, tries: int = 1) -> None:
+    """Move the task's line in the NotesGraph journal to `status`, inside a wf ai session; a warning at worst."""
+    from workflow import journal as journal_notes
+
+    for line in journal_notes.follow(key, status, note, warn=lambda text: typer.echo(text, err=True), tries=tries):
+        typer.echo(f"📓 Journal: {key} marked {status}")
 
 
 @task_app.command("list")

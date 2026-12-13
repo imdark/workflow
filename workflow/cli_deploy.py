@@ -873,6 +873,7 @@ def deploy_cloud(
             backend, _project_tasks(backend),
             lambda t: ship.is_merged(target.repo, task_branch_name(t), target.branch)):
         console.print(f"   🔀 {task.key} merged → {ship.MERGED}")
+        _follow_journal(task.key, "merged")
     shipping = [t for t in _project_tasks(backend) if t.status == ship.MERGED]
 
     console.print(f"\n[bold]{target.repo}[/bold] @ origin/{target.branch} → [dim]{target.command}[/dim]")
@@ -901,6 +902,7 @@ def deploy_cloud(
     console.print(f"✅ Deployed {revision}")
     for task in ship.promote(backend, shipping, ship.MERGED, ship.DEPLOYED):
         console.print(f"   🚀 {task.key} → {ship.DEPLOYED}")
+        _follow_journal(task.key, "deployed")
 
     if not target.verify_url:
         console.print("   [dim]no verify URL; tasks stay Deployed until checked[/dim]")
@@ -914,7 +916,14 @@ def deploy_cloud(
     deployed = [t for t in _project_tasks(backend) if t.key in shipped]
     for task in ship.promote(backend, deployed, ship.DEPLOYED, ship.DONE):
         console.print(f"   ✔ {task.key} → {ship.DONE}")
+        _follow_journal(task.key, "done")
 
+
+def _follow_journal(key: str, status: str) -> None:
+    """Move the task's line in the NotesGraph journal along with it (inside a wf ai session; a warning at worst)."""
+    from workflow import journal
+
+    journal.follow(key, status, warn=lambda text: console.print(text), tries=1)
 
 def _project_tasks(backend) -> list:
     """The current project's tasks, when the backend can hold shipping stages.
