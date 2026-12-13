@@ -177,3 +177,101 @@ def record_created_task(project: Optional[str], key: str, title: str, url: Optio
         line = f"{line} #repo:{repo_tag}"
     result = record_task(reader, heading, line)
     return {**result, "heading": heading}
+
+
+# ---------------------------------------------------------------------------
+# The line follows the task.
+#
+# The line `wf task create` adds stays `[ ]` unless something moves it, so a
+# day's note showed a task as untouched while its PR was already open
+# (PERSONAL-485, 2026-12-12). `wf start` now marks the line in progress, and
+# every shipping stage a task reaches (workflow.ship) marks it too, with the
+# statuses NotesGraph's boards group by.
+# ---------------------------------------------------------------------------
+
+IN_PROGRESS = "in-progress"
+# In the order a task goes through them; a line only ever moves forward.
+LINE_STATUSES = ("todo", IN_PROGRESS, "committed", "merged", "deployed", "done")
+# How often the block search is asked again for a line added a moment ago.
+_FIND_TRIES = 3
+_FIND_WAIT = 2.0
+
+
+def _status_rank(status: Optional[str]) -> int:
+    """Where `status` sits in LINE_STATUSES; -1 for a keyword of the user's own (BLOCKED, WAITING)."""
+    lowered = (status or "").strip().lower().replace("_", "-").replace(" ", "-")
+    return LINE_STATUSES.index(lowered) if lowered in LINE_STATUSES else -1
+
+
+def _is_task_line(block: dict, key: str) -> bool:
+    """A to-do item that opens with the key: `PERSONAL-48 …` is not PERSONAL-485's line, nor is a note naming it."""
+    if not str(block.get("flavour") or "").endswith(":list"):
+        return False
+    return bool(re.match(rf"\[?{re.escape(key)}(?![\w-])", str(block.get("text") or "").strip(), re.IGNORECASE))
+
+
+def find_task_lines(reader, key: str) -> list:
+    """The to-do items across the workspace that are `key`'s line, as the block search gives them."""
+    from workflow.deploy.notes import _json_objects
+
+    found = _json_objects(reader.call("search_blocks", {"query": key, "limit": 20}))
+    blocks = found[0].get("blocks") if len(found) == 1 and isinstance(found[0], dict) else None
+    return [b for b in (blocks or []) if isinstance(b, dict) and _is_task_line(b, key)]
+
+
+def mark_task(reader, key: str, status: str, note: Optional[str] = None, agent: Optional[str] = None,
+              tries: int = _FIND_TRIES, wait: float = _FIND_WAIT) -> list:
+    """Move `key`'s journal line(s) up to `status`; returns the lines that moved.
+
+    A line already at that status or past it is left alone, so starting a
+    task again never takes a committed line back to in progress. The search
+    index can be a moment behind a line just added, so an empty answer is
+    asked again a couple of times.
+    """
+    import time
+
+    if _status_rank(status) < 0:
+        raise ValueError(f"'{status}' is not a journal status: {', '.join(LINE_STATUSES)}")
+    lines = []
+    for attempt in range(max(1, tries)):
+        lines = find_task_lines(reader, key)
+        if lines or attempt + 1 >= tries:
+            break
+        time.sleep(wait)
+    moved = []
+    for line in lines:
+        if _status_rank(line.get("status")) >= _status_rank(status):
+            continue
+        arguments = {"docId": line["docId"], "blockId": line["blockId"], "status": status,
+                     "agent": agent or line_agent()}
+        if note:
+            arguments["note"] = note
+        reader.call("update_task", arguments)
+        moved.append(line)
+    return moved
+
+
+def line_agent() -> str:
+    """Who a line says picked it up: the agent of a `wf ai` session, else wf itself."""
+    return "Claude" if in_wf_session() else "wf"
+
+
+def follow(key: str, status: str, note: Optional[str] = None, reader=None, warn=None, **find) -> list:
+    """mark_task for a wf command: inside a `wf ai` session only, and never a failure.
+
+    The task has already moved in its backend, so a NotesGraph that can't be
+    reached, or a journal with no line for the task, costs a warning at most
+    (`warn` gets it; a missing line is not worth one).
+    """
+    if reader is None and not in_wf_session():
+        return []
+    try:
+        if reader is None:
+            from workflow.cli_notes import reader_from_env
+
+            reader = reader_from_env()
+        return mark_task(reader, key, status, note, **find)
+    except Exception as e:
+        if warn:
+            warn(f"⚠️  {key}'s journal line was not marked {status}: {e}")
+        return []
