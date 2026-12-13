@@ -330,3 +330,49 @@ def test_quiet_from_a_template_prints_only_the_key(world):
     r = _create("--project", "personal", "--template", "bug", "-q")
     assert r.exit_code == 0, r.output
     assert r.stdout == "personal-T\n"
+
+
+# THE BACKEND'S OWN NOTICES (2026-12-12): the Linear backend prints "Assigned ticket ... to current user", "Added
+# ticket ... to active cycle" and "... to project ..." as it creates the issue, so KEY=$(wf task create ... -q) held
+# four lines. Under --quiet whatever a backend prints goes to stderr.
+
+class ChattyBackend(FakeBackend):
+    """Prints the way the Linear backend does: typer.echo for its notices, print for a failure."""
+
+    fail = False
+
+    def create_issue(self, summary, description, issue_type="Task", project_key=None):
+        import typer
+
+        if self.fail:
+            print("❌ Failed to create Linear issue: boom")
+            return None
+        issue = super().create_issue(summary, description, issue_type, project_key)
+        typer.echo(f"👤 Assigned ticket {issue.key} to current user")
+        typer.echo(f"🏃 Added ticket {issue.key} to active cycle")
+        print(f"📁 Added ticket {issue.key} to project Robots")
+        return issue
+
+
+def test_quiet_keeps_a_backends_own_notices_off_stdout(world, monkeypatch):
+    monkeypatch.setattr(cli, "get_backend", lambda cfg, force_type=None: ChattyBackend(cfg))
+    r = _create("--project", "work", "-q")
+    assert r.exit_code == 0, r.output
+    assert r.stdout == "PEN-7\n"
+    assert "Assigned ticket PEN-7" in r.stderr and "to project Robots" in r.stderr
+
+
+def test_without_quiet_a_backends_notices_stay_on_stdout_above_the_key(world, monkeypatch):
+    monkeypatch.setattr(cli, "get_backend", lambda cfg, force_type=None: ChattyBackend(cfg))
+    r = _create("--project", "work")
+    assert r.exit_code == 0, r.output
+    assert "Assigned ticket PEN-7" in r.stdout and r.stdout.strip().splitlines()[-1] == "Key: PEN-7"
+
+
+def test_quiet_prints_nothing_on_stdout_when_the_backend_fails(world, monkeypatch):
+    monkeypatch.setattr(ChattyBackend, "fail", True)
+    monkeypatch.setattr(cli, "get_backend", lambda cfg, force_type=None: ChattyBackend(cfg))
+    r = _create("--project", "work", "-q")
+    assert r.exit_code == 1
+    assert r.stdout == ""
+    assert "Failed to create Linear issue" in r.stderr and "was not created in linear" in r.stderr

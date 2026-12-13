@@ -6214,8 +6214,8 @@ def task_create(
                                                   "that owns it and the journal heading, and tags the task "
                                                   "#repo:<name> so starting it goes there"),
     quiet: bool = typer.Option(False, "--quiet", "-q",
-                               help="Print only the new task's key (for KEY=$(wf task create ... -q)); errors and "
-                                    "journal warnings still go to stderr"),
+                               help="Print only the new task's key (for KEY=$(wf task create ... -q)); errors, "
+                                    "the backend's notices and journal warnings go to stderr"),
 ):
     """Create a task in the project's own backend (Linear, Jira or Markdown).
 
@@ -6231,81 +6231,87 @@ def task_create(
     Inside a wf ai session (or with --journal) it is also listed in today's journal note in NotesGraph, under the
     heading of its repo (--repo, else the session's), so the day's note shows the tasks agents filed.
     """
-    from workflow.projects import get_project_key
+    import contextlib
 
-    def say(line: str) -> None:            # informational lines; --quiet keeps stdout to the bare key
-        if not quiet:
-            typer.echo(line)
+    # A backend prints its own notices (Linear: assigned, added to the cycle and project). Under --quiet they and
+    # everything else go to stderr, and the key is the only thing on stdout.
+    out = sys.stdout
+    with contextlib.redirect_stdout(sys.stderr) if quiet else contextlib.nullcontext():
+        from workflow.projects import get_project_key
 
-    def finish(key: str) -> None:          # the key last, where `| tail -1` or a capture can't lose it
-        typer.echo(key if quiet else f"Key: {key}")
+        def say(line: str) -> None:            # informational lines; --quiet keeps stdout to the bare key
+            if not quiet:
+                typer.echo(line)
 
-    repo_path = None
-    if repo:
-        from workflow.projects import repo_for_notesgraph_project
+        def finish(key: str) -> None:          # the key last, where `| tail -1` or a capture can't lose it
+            typer.echo(key if quiet else f"Key: {key}", file=out)
 
-        home = repo_for_notesgraph_project(repo, "")
-        if not home:
-            typer.echo(f"❌ No configured repo named '{repo}' (see `wf project list`)")
+        repo_path = None
+        if repo:
+            from workflow.projects import repo_for_notesgraph_project
+
+            home = repo_for_notesgraph_project(repo, "")
+            if not home:
+                typer.echo(f"❌ No configured repo named '{repo}' (see `wf project list`)")
+                raise typer.Exit(1)
+            owner, repo_path = home
+            if project and owner and owner != project:
+                typer.echo(f"❌ '{repo}' belongs to project '{owner}', not '{project}'")
+                raise typer.Exit(1)
+            project = project or owner
+            # Starting the task reads this from its text, so `wf start` goes to the repo as the journal line does.
+            tag = f"#repo:{repo}"
+            if tag not in (description or ""):
+                description = f"{description}\n\n{tag}" if description else tag
+
+        backend, target, backend_type = _project_backend(project)
+        # the key prefix that backend wants: the Linear team / Jira project for those, the project's name for markdown
+        project_key = target if backend_type == "markdown" else get_project_key(target)
+
+        if template:
+            if not hasattr(backend, "create_from_template"):
+                typer.echo(f"❌ Templates exist for markdown projects only; '{target}' tracks its tasks in {backend_type}")
+                raise typer.Exit(1)
+            issue = backend.create_from_template(template, title, target)
+            if issue:
+                say(f"✅ Created task: {issue.key} (from template: {template})")
+                say(f"   Title: {title}")
+                _journal_task(journal, target, backend, issue, title, repo_path, repo, quiet=quiet)
+                finish(issue.key)
+                return
+            typer.echo(f"❌ Template '{template}' not found")
             raise typer.Exit(1)
-        owner, repo_path = home
-        if project and owner and owner != project:
-            typer.echo(f"❌ '{repo}' belongs to project '{owner}', not '{project}'")
+
+        labels_list = [l.strip() for l in labels.split(",") if l.strip()] if labels else []
+        issue = backend.create_issue(
+            summary=title,
+            description=description,
+            issue_type=task_type,
+            project_key=project_key
+        )
+        if issue is None:
+            typer.echo(f"❌ The task was not created in {backend_type}")
             raise typer.Exit(1)
-        project = project or owner
-        # Starting the task reads this from its text, so `wf start` goes to the repo as the journal line does.
-        tag = f"#repo:{repo}"
-        if tag not in (description or ""):
-            description = f"{description}\n\n{tag}" if description else tag
 
-    backend, target, backend_type = _project_backend(project)
-    # the key prefix that backend wants: the Linear team / Jira project for those, the project's name for markdown
-    project_key = target if backend_type == "markdown" else get_project_key(target)
+        extras = {}
+        if labels_list:
+            extras["labels"] = labels_list
+        if priority != "Medium":
+            extras["priority"] = priority
+        if extras:
+            if hasattr(backend, "update_task"):
+                backend.update_task(issue.key, extras)
+            else:
+                typer.echo(f"ℹ️  labels and priority are set on markdown tasks only; set them on {issue.key} in "
+                           f"{backend_type} by hand", err=quiet)
 
-    if template:
-        if not hasattr(backend, "create_from_template"):
-            typer.echo(f"❌ Templates exist for markdown projects only; '{target}' tracks its tasks in {backend_type}")
-            raise typer.Exit(1)
-        issue = backend.create_from_template(template, title, target)
-        if issue:
-            say(f"✅ Created task: {issue.key} (from template: {template})")
-            say(f"   Title: {title}")
-            _journal_task(journal, target, backend, issue, title, repo_path, repo, quiet=quiet)
-            finish(issue.key)
-            return
-        typer.echo(f"❌ Template '{template}' not found")
-        raise typer.Exit(1)
-
-    labels_list = [l.strip() for l in labels.split(",") if l.strip()] if labels else []
-    issue = backend.create_issue(
-        summary=title,
-        description=description,
-        issue_type=task_type,
-        project_key=project_key
-    )
-    if issue is None:
-        typer.echo(f"❌ The task was not created in {backend_type}")
-        raise typer.Exit(1)
-
-    extras = {}
-    if labels_list:
-        extras["labels"] = labels_list
-    if priority != "Medium":
-        extras["priority"] = priority
-    if extras:
-        if hasattr(backend, "update_task"):
-            backend.update_task(issue.key, extras)
-        else:
-            typer.echo(f"ℹ️  labels and priority are set on markdown tasks only; set them on {issue.key} in "
-                       f"{backend_type} by hand", err=quiet)
-
-    say(f"✅ Created task: {issue.key}")
-    say(f"   Project: {target or '(none)'} ({backend_type})")
-    say(f"   Title: {title}")
-    say(f"   Type: {task_type}")
-    say(f"   Priority: {priority}")
-    _journal_task(journal, target, backend, issue, title, repo_path, repo, quiet=quiet)
-    finish(issue.key)
+        say(f"✅ Created task: {issue.key}")
+        say(f"   Project: {target or '(none)'} ({backend_type})")
+        say(f"   Title: {title}")
+        say(f"   Type: {task_type}")
+        say(f"   Priority: {priority}")
+        _journal_task(journal, target, backend, issue, title, repo_path, repo, quiet=quiet)
+        finish(issue.key)
 
 
 def _journal_task(journal: Optional[bool], project: Optional[str], backend, issue, title: str,
