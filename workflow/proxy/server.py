@@ -66,6 +66,13 @@ class CaptureProxy:
         self.upstream = {**DEFAULT_UPSTREAM, **(proxy_cfg.get("upstream") or {})}
         self.idle_seconds = int(proxy_cfg.get("idle_seconds", 300))
         self.verbose = bool(proxy_cfg.get("verbose", False))
+        ladder_cfg = proxy_cfg.get("ladder") or {}
+        # Re-summarize sessions an earlier failure left without a summary:
+        # a few per sweep, so a backlog drains without flooding the provider.
+        self.backfill_every = int(ladder_cfg.get("backfill_every", 600))
+        self.backfill_batch = int(ladder_cfg.get("backfill_batch", 5))
+        self._next_backfill = time.time() + 60
+        self._backfill_failures = {}
 
         self.store = get_store(config)
         self._client: Optional[ClientSession] = None
@@ -342,8 +349,34 @@ class CaptureProxy:
                 for session_id, last in list(self._active.items()):
                     if last < cutoff and session_id not in self._finalized:
                         await self._finalize(session_id)
+                if self.backfill_every > 0 and time.time() >= self._next_backfill:
+                    self._next_backfill = time.time() + self.backfill_every
+                    await self._backfill()
         except asyncio.CancelledError:
             raise
+
+    async def _backfill(self) -> None:
+        """Summarize a batch of sessions that never got a summary.
+
+        A session that fails twice for a reason other than sign-in (a
+        transcript too long for the provider, say) is left alone until the
+        proxy restarts, so it cannot block the rest of the backlog.
+        """
+        from workflow.ladder import summarize_missed
+
+        skip = set(self._active) | {s for s, n in self._backfill_failures.items() if n >= 2}
+        try:
+            result = await asyncio.to_thread(
+                summarize_missed, self.store, self.config, self.backfill_batch, skip)
+        except Exception as e:
+            print(f"[wf-proxy] backfill failed: {e}", flush=True)
+            return
+        if not result["stopped"]:
+            for session_id in result["failed"]:
+                self._backfill_failures[session_id] = self._backfill_failures.get(session_id, 0) + 1
+        if result["done"] or result["failed"]:
+            print(f"[wf-proxy] backfill: {len(result['done'])} summarized, "
+                  f"{len(result['failed'])} failed, {result['left']} left", flush=True)
 
     async def _finalize(self, session_id: str) -> None:
         self._finalized.add(session_id)
