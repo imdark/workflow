@@ -36,6 +36,7 @@ from typing import Callable, Optional
 from workflow.deploy import automations, checkpoint
 from workflow.deploy.notes import NotesReader
 from workflow.deploy.registry.notesgraph import NotesGraphError, load_token
+from workflow.net import NETWORK_ERRORS
 from workflow.rules_scope import SCOPED_SENTENCE, filter_rules, has_kept_scope
 
 # How long a claim is held before another runner may take the job. Renewed
@@ -158,7 +159,7 @@ class JobClient:
             error = NotesGraphError(f"{method} {path} failed: {e.code} {detail}")
             error.status = e.code
             raise error from e
-        except (urllib.error.URLError, OSError) as e:
+        except NETWORK_ERRORS as e:
             raise NotesGraphError(f"registry unreachable at {self.url}: {e}") from e
 
     def _base(self) -> str:
@@ -595,7 +596,7 @@ def omniseek_endpoint(config: dict) -> tuple:
     try:
         with urllib.request.urlopen(f"{url}/healthz", timeout=5) as response:
             response.read()
-    except (urllib.error.URLError, OSError) as e:
+    except NETWORK_ERRORS as e:
         raise RuntimeError(
             f"OmniSeek isn't running on this device ({url}: {e}). "
             "Start it (docker compose up -d in your omniseek checkout) and run again.") from e
@@ -636,10 +637,14 @@ def profile_skills_plugin(job: Job, job_dir: Path) -> Optional[Path]:
         name = "".join(c if c.isalnum() or c in "._-" else "-" for c in str(skill.get("name") or "skill"))
         try:
             with urllib.request.urlopen(str(skill["url"]), timeout=20) as response:
-                text = response.read(512 * 1024 + 1).decode("utf-8")
-            if len(text) > 512 * 1024:
+                raw = response.read(512 * 1024 + 1)
+                length = response.headers.get("Content-Length")
+            # A read with a size cap returns what came before the connection
+            # was cut instead of raising, so a short body is checked here.
+            if len(raw) > 512 * 1024 or (length and len(raw) != int(length)):
                 continue
-        except (urllib.error.URLError, OSError, KeyError, ValueError, UnicodeDecodeError):
+            text = raw.decode("utf-8")
+        except (*NETWORK_ERRORS, KeyError, ValueError, UnicodeDecodeError):
             continue
         (root / "skills" / name).mkdir(parents=True, exist_ok=True)
         (root / "skills" / name / "SKILL.md").write_text(text)

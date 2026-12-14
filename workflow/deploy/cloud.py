@@ -24,6 +24,8 @@ import urllib.request
 from dataclasses import asdict, dataclass
 from typing import Optional, Tuple
 
+from workflow.net import NETWORK_ERRORS
+
 CONFIG_KEY = "cloud_deploy"
 
 
@@ -128,5 +130,5 @@ def verify(url: str, timeout: float = 30) -> Tuple[bool, str]:
             return response.status < 400, f"HTTP {response.status}"
     except urllib.error.HTTPError as e:
         return False, f"HTTP {e.code}"
-    except (urllib.error.URLError, OSError) as e:
+    except NETWORK_ERRORS as e:
         return False, str(getattr(e, "reason", e))
