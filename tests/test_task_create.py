@@ -56,7 +56,8 @@ def world(tmp_path, monkeypatch):
     monkeypatch.setattr("workflow.state.STATE", state)
     state.write_text(yaml.dump({"current_project": "personal"}))
     monkeypatch.delenv(projects.PROJECT_ENV, raising=False)
-    for name in ("NOTESGRAPH_WORKSPACE", "NOTESGRAPH_URL", "NOTESGRAPH_TOKEN"):   # never the real workspace
+    for name in ("NOTESGRAPH_WORKSPACE", "NOTESGRAPH_URL", "NOTESGRAPH_TOKEN",    # never the real workspace
+                 "NOTESGRAPH_RUN", "NOTESGRAPH_RUN_URL", "NOTESGRAPH_RUN_TITLE"):   # nor this session's own run
         monkeypatch.delenv(name, raising=False)
     monkeypatch.chdir(tmp_path / "elsewhere")
     made = []
@@ -367,6 +368,106 @@ def test_without_quiet_a_backends_notices_stay_on_stdout_above_the_key(world, mo
     r = _create("--project", "work")
     assert r.exit_code == 0, r.output
     assert "Assigned ticket PEN-7" in r.stdout and r.stdout.strip().splitlines()[-1] == "Key: PEN-7"
+
+
+# WHICH RUN FILED IT (2026-12-13, PERSONAL-499): a run on a notes-graph task filed PERSONAL-498 for the workflow repo.
+# The journal line read "PERSONAL-498 wf summarizer: ... #repo:workflow" and nothing else, so the user couldn't tell
+# which run filed it or whether that run meant to work on it. A task filed inside an agent run now links the run, in
+# its description and on its journal line, and --start marks it in progress for a run that takes it on itself.
+
+RUN_URL = "https://app.notesgraph.com/workspace/ws-1/agents?job=job-42"
+
+
+@pytest.fixture
+def in_a_run(monkeypatch):
+    from workflow import run_origin
+
+    monkeypatch.setenv(projects.PROJECT_ENV, "personal")
+    monkeypatch.setenv(run_origin.RUN_ENV, "job-42")
+    monkeypatch.setenv(run_origin.RUN_URL_ENV, RUN_URL)
+    monkeypatch.setenv(run_origin.RUN_TITLE_ENV, "the retro agent keeps saying [even though] we create a lot of tasks")
+
+
+def test_a_task_filed_in_an_agent_run_links_the_run_in_its_description_and_journal_line(world, notes, in_a_run):
+    r = _create()
+    assert r.exit_code == 0, r.output
+    description = world.made[-1][1].created[0]["description"]
+    assert description.startswith("why\n\n")
+    assert f"Filed by agent run \"the retro agent keeps saying [even though] we create a lot of tasks\": {RUN_URL}" \
+        in description
+    day = notes.notes[date.today().isoformat()]
+    line = next(l for l in day.splitlines() if "PERSONAL-7" in l)
+    # The run's title is the link text, cut short, with no brackets to break the link.
+    assert line == f"- [ ] PERSONAL-7 E2E harness · from run [the retro agent keeps saying (even though) we…]({RUN_URL})"
+
+
+def test_the_run_link_goes_before_the_repo_tag_so_starting_still_finds_the_repo(two_repos, notes, in_a_run, monkeypatch):
+    monkeypatch.chdir(two_repos.root / "notes-graph")
+    r = _create("--repo", "workflow")
+    assert r.exit_code == 0, r.output
+    line = next(l for l in notes.notes[date.today().isoformat()].splitlines() if "PERSONAL-7" in l)
+    assert line.startswith("- [ ] PERSONAL-7 E2E harness · from run [") and line.endswith(f"({RUN_URL}) #repo:workflow")
+    assert two_repos.made[-1][1].created[0]["description"].endswith("\n\n#repo:workflow")
+
+
+def test_outside_a_run_nothing_is_added(world, notes, monkeypatch):
+    monkeypatch.setenv(projects.PROJECT_ENV, "personal")
+    r = _create()
+    assert r.exit_code == 0, r.output
+    assert world.made[-1][1].created[0]["description"] == "why"
+    assert "from run" not in notes.notes[date.today().isoformat()]
+
+
+class StartableBackend(FakeBackend):
+    def __init__(self, cfg):
+        super().__init__(cfg)
+        self.started = []
+
+    def move_to_in_progress(self, issue, custom_fields=None):
+        self.started.append(issue.key)
+
+
+class MarkingNotes(FakeNotes):
+    """FakeNotes whose block search finds the line just added, and whose update_task records the move."""
+
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        self.updates = []
+
+    def call(self, tool, args):
+        if tool == "search_blocks":
+            self.calls.append(tool)
+            return json.dumps({"blocks": [{"docId": "d", "blockId": "b", "flavour": "notesgraph:list",
+                                           "text": "PERSONAL-7 E2E harness", "status": "todo"}]})
+        if tool == "update_task":
+            self.calls.append(tool)
+            self.updates.append(args)
+            return json.dumps({"success": True})
+        return super().call(tool, args)
+
+
+def test_start_marks_the_task_in_progress_in_its_backend_and_on_its_journal_line(world, in_a_run, monkeypatch):
+    backends = []
+    monkeypatch.setattr(cli, "get_backend",
+                        lambda cfg, force_type=None: backends.append(StartableBackend(cfg)) or backends[-1])
+    fake = MarkingNotes({date.today().isoformat(): "## Work\n\n- [ ] \n"})
+    monkeypatch.setattr("workflow.cli_notes.reader_from_env", lambda: fake)
+
+    r = _create("--start")
+
+    assert r.exit_code == 0, r.output
+    assert backends[-1].started == ["PERSONAL-7"]
+    assert [u["status"] for u in fake.updates] == ["in-progress"]
+    assert RUN_URL in fake.updates[0]["note"]
+    assert "In progress: PERSONAL-7" in r.output
+    assert r.stdout.strip().splitlines()[-1] == "Key: PERSONAL-7"
+
+
+def test_without_start_a_run_is_told_the_task_is_left_for_someone_else(world, notes, in_a_run):
+    r = _create()
+    assert r.exit_code == 0, r.output
+    assert "Left as a to-do" in r.output and "--start" in r.output
+    assert "update_task" not in notes.calls
 
 
 def test_quiet_prints_nothing_on_stdout_when_the_backend_fails(world, monkeypatch):

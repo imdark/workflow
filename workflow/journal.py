@@ -161,11 +161,13 @@ def record_task(reader, heading: str, line: str, day: Optional[date] = None) -> 
 
 
 def record_created_task(project: Optional[str], key: str, title: str, url: Optional[str] = None,
-                        reader=None, repo: Optional[str] = None, repo_tag: Optional[str] = None) -> dict:
+                        reader=None, repo: Optional[str] = None, repo_tag: Optional[str] = None,
+                        suffix: Optional[str] = None) -> dict:
     """record_task for a task wf just created, with the heading from journal_heading.
 
     `repo` (a path) files it under that repo's heading; `repo_tag` ends the
     line with `#repo:<name>`, which starting the task reads to go to that repo.
+    `suffix` goes between the title and the tag (the run that filed it).
     """
     if reader is None:
         from workflow.cli_notes import reader_from_env
@@ -173,6 +175,8 @@ def record_created_task(project: Optional[str], key: str, title: str, url: Optio
         reader = reader_from_env()
     heading = journal_heading(project, repo)
     line = task_line(key, title, url)
+    if suffix:
+        line = f"{line} {suffix}"
     if repo_tag:
         line = f"{line} #repo:{repo_tag}"
     result = record_task(reader, heading, line)
