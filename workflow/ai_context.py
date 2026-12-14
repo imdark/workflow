@@ -250,7 +250,7 @@ mcp__wf-tools__<name>). Pass task_key="{task_key}" to the search tools.
 - list_git_branches: List available git branches
 - get_current_git_branch: Get the current git branch
 - list_assigned_tasks: List Jira tasks assigned to you
-- create_task: Create a task in a project's backend (title, description?, project?), as `wf task create` does
+- create_task: Create a task in a project's backend (title, description?, project?, start? when you will work on it yourself), as `wf task create` does
 - list_hooks: List all configured hooks
 - add_hook: Add a new hook (name, trigger, action, success_hook?, fail_hook?, condition?)
 - remove_hook: Remove a hook

@@ -811,12 +811,16 @@ def claude_code_argv(job: Job, prompt: str, job_dir: Path,
             "env": {"NG_AUTOMATION_TOOLS": str(tools_spec)},
         },
     } if tools_spec else {}
+    from workflow import run_origin
+
     mcp_config = {"mcpServers": {
-        # NotesGraph's own MCP endpoint, as the user who owns this runner.
+        # NotesGraph's own MCP endpoint, as the user who owns this runner. The
+        # run header makes each edit's "Edited via MCP" stamp link this run.
         "notesgraph": {
             "type": "http",
             "url": f"{client.url}/api/workspaces/{client.workspace}/mcp",
-            "headers": {"Authorization": f"Bearer {client.token}"},
+            "headers": {"Authorization": f"Bearer {client.token}",
+                        run_origin.RUN_HEADER: job.id},
         },
         "run": {
             "type": "stdio",
@@ -878,7 +882,9 @@ def claude_code_argv(job: Job, prompt: str, job_dir: Path,
         *(["--resume", resume] if resume else []),
         prompt,
     ]
-    return argv, {"MCP_TOOL_TIMEOUT": str(tool_timeout)}
+    # Which run this is, for what the agent files (`wf task create` links it).
+    return argv, {"MCP_TOOL_TIMEOUT": str(tool_timeout),
+                  **run_origin.env_for(job.id, job.title, client.url, client.workspace)}
 
 
 def is_profiled_claude_job(job: Job) -> bool:
@@ -1387,6 +1393,9 @@ def run_job(job: Job, config: Optional[dict] = None, timeout: Optional[int] = No
                 job_dir, client, plugin_dir, rules=rules,
                 extra_mcp=wf_tools, session_context=map_context(workdir), resume=resume, tools_spec=tools_spec)
             env.update(claude_env)
+            # This run, not one the runner's own environment may have carried in.
+            from workflow import run_origin
+            env.update(run_origin.env_for(job.id, job.title, client.url, client.workspace))
         else:
             provider, argv = _provider_argv(job, config)
         from workflow.deploy.profile_automation import write_private
