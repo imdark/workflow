@@ -8064,6 +8064,33 @@ def lint(
         raise typer.Exit(1)
 
 
+@app.command("second-opinion")
+def second_opinion_cmd(
+    base: str = typer.Option(None, "--base", help="Branch the change left (default: the remote's default branch)"),
+    spec: List[str] = typer.Option(None, "--spec", help="A story or spec the change should meet; repeat for more"),
+    model: str = typer.Option(None, "--model", "-m", help="Codex model (default: Codex's own)"),
+    repo_path: str = typer.Option(".", "--repo-path", help="Repository the change is in"),
+    timeout: int = typer.Option(30, "--timeout", help="Minutes to wait for Codex"),
+    as_json: bool = typer.Option(False, "--json", help="Print the opinion as JSON"),
+):
+    """Have Codex (not Claude) review the branch read-only and list what it finds, or PASS.
+
+    Exits 0 on PASS, 1 with findings, 2 when the review could not run.
+    """
+    import json as _json
+    from workflow.second_opinion import SecondOpinionError, second_opinion
+
+    try:
+        opinion = second_opinion(repo_path, base=base, specs=spec or (), model=model,
+                                 timeout=timeout * 60)
+    except SecondOpinionError as e:
+        typer.echo(str(e), err=True)
+        raise typer.Exit(2)
+    typer.echo(_json.dumps(opinion.to_dict(), indent=2) if as_json else opinion.answer)
+    if not opinion.passed:
+        raise typer.Exit(1)
+
+
 if __name__ == "__main__":
     import sys
     from pathlib import Path
