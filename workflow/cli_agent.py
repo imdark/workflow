@@ -68,6 +68,14 @@ def agent_serve(
     Polls the registry; nothing connects inward, so this works from behind
     NAT. Up to --max-jobs run side by side. Ctrl-C to stop — a job already
     running is left to finish and its lease lapses if this process dies.
+
+    The runner serves remote terminals too, as `wf terminal serve` does, so
+    NotesGraph can open a session on any machine it can queue work for:
+    harnesses start in the folder the runner works from (or terminal.cwd),
+    a viewer reaches them straight over a WebRTC channel, and what may be
+    started is terminal.* in ~/.wf/config.yaml (a plain shell only with
+    terminal.allow_shell: true). Where a `wf terminal` service is installed
+    that serves them, not the runner; agent.terminal: false turns it off.
     """
     from workflow.deploy.jobs import serve as serve_jobs
     from workflow.deploy.prereqs import check_tmux, tmux_missing_message
@@ -107,6 +115,28 @@ def agent_serve(
         from workflow.deploy.updates import UpdateWatch
         stop_when = UpdateWatch()
 
+    terminals = None
+    if not once:
+        from workflow.config import load_effective_config
+        from workflow.deploy import agent_terminal
+
+        def on_terminal(kind, detail=None):
+            if kind == "attached":
+                console.print("   [green]✓[/green] serving terminals too")
+            elif kind == "spawn":
+                console.print(f"   🖥️  {detail.get('harness')} [dim]{str(detail.get('id'))[:8]}[/dim]")
+            elif kind == "yielding":
+                who = ("the wf terminal service" if detail == "service"
+                       else "another process (wf terminal serve)")
+                console.print(f"   [dim]terminals are served by {who}, not from here[/dim]")
+            elif kind == "failed":
+                console.print(f"   [yellow]![/yellow] terminals: {detail}")
+
+        terminals = agent_terminal.for_runner(client, target.id, load_effective_config(),
+                                              stop_when=stop_when, on_event=on_terminal)
+        if terminals:
+            terminals.start()
+
     try:
         ran = serve_jobs(client, target.id, poll_seconds=interval, once=once,
                          on_event=on_event, max_jobs=max_jobs,
@@ -114,6 +144,9 @@ def agent_serve(
     except KeyboardInterrupt:
         console.print("\n🛑 Stopped")
         return
+    if terminals and stop_when is not None and stop_when():
+        # The jobs are done; the sessions get the time `wf terminal serve` gives them.
+        terminals.join()
     if stop_when is not None and stop_when():
         console.print("♻️  Exiting for the update")
         return
