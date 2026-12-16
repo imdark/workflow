@@ -30,8 +30,8 @@ is the protocol, so nothing else may be printed there.
 """
 
 import hashlib
+import http.client
 import json
-import mimetypes
 import os
 import shutil
 import subprocess
@@ -75,6 +75,56 @@ def retry_after(header: Optional[str]) -> float:
         return min(max(float(header), 1.0), 30.0)  # type: ignore[arg-type]
     except (TypeError, ValueError):
         return RETRY_PAUSE_SECONDS
+
+
+class UploadRefused(Exception):
+    """The server answered an upload with an error status."""
+
+    def __init__(self, status: int, message: str):
+        super().__init__(f"HTTP {status}: {message}" if message else f"HTTP {status}")
+        self.status, self.message = status, message
+
+
+def error_message(body: bytes) -> str:
+    """What an error response says: its JSON `message`, else its text, cut short."""
+    text = body.decode("utf-8", "replace").strip()
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return text[:300]
+    if isinstance(data, dict) and data.get("message"):
+        return str(data["message"])[:300]
+    return text[:300]
+
+
+def post_bytes(url: str, data: bytes, headers: dict, timeout: float) -> tuple:
+    """POST a body; returns (status, response body) for any status.
+
+    A server may answer and hang up before the body is all sent (express
+    does when it refuses an upload unread); writing then fails with a broken
+    pipe, which urllib reports with the server's answer lost. Here the answer
+    already sent is read after such a failure, so the caller sees why."""
+    parts = urllib.parse.urlsplit(url)
+    connection_class = (http.client.HTTPSConnection if parts.scheme == "https"
+                        else http.client.HTTPConnection)
+    connection = connection_class(parts.netloc, timeout=timeout)
+    target = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
+    try:
+        try:
+            connection.request("POST", target, body=data, headers=headers)
+        except (BrokenPipeError, ConnectionResetError) as cut:
+            try:
+                response = connection.getresponse()
+            except (OSError, http.client.HTTPException):
+                raise ConnectionError(
+                    f"the server closed the connection before the file was all sent ({cut}) "
+                    "and sent no answer") from cut
+        else:
+            response = connection.getresponse()
+        return response.status, response.read()
+    finally:
+        connection.close()
+
 
 TOOLS = [
     {
@@ -368,8 +418,8 @@ class Questions:
         """Upload a file the run made to the job's artifacts; returns the
         artifact the server recorded ({id, key, name, mime, size, url, ...}).
 
-        The bytes go as the request body, with the file's media type, so the
-        server stores and serves it as what it is. Capped at MAX_ARTIFACT_BYTES:
+        The bytes go as the request body; the server stores and serves it as
+        the type its name says. Capped at MAX_ARTIFACT_BYTES:
         a preview is for looking at on a phone, not the master."""
         file = Path(path).expanduser()
         if not file.is_file():
@@ -381,14 +431,17 @@ class Questions:
                 f"{MAX_ARTIFACT_BYTES // (1024 * 1024)} MB. Upload a shorter or lower-resolution "
                 "preview (720p, or a clip of the part in question) instead.")
         shown = (name or file.name).strip() or file.name
-        mime = mimetypes.guess_type(shown)[0] or mimetypes.guess_type(file.name)[0] or "application/octet-stream"
-        request = urllib.request.Request(
+        # Always octet-stream: the server's raw body parser takes no other
+        # type (any other gets a 400 before the body is read), and it reads
+        # the file's type from the name.
+        status, body = post_bytes(
             f"{self.job_url}/artifacts?name={urllib.parse.quote(shown)}",
-            data=file.read_bytes(), method="POST",
-            headers={"Authorization": f"Bearer {self.token}", "Content-Type": mime},
-        )
-        with urllib.request.urlopen(request, timeout=600) as response:
-            return json.loads(response.read().decode("utf-8") or "{}")["artifact"]
+            file.read_bytes(),
+            {"Authorization": f"Bearer {self.token}", "Content-Type": "application/octet-stream"},
+            timeout=600)
+        if status >= 400:
+            raise UploadRefused(status, error_message(body))
+        return json.loads(body.decode("utf-8") or "{}")["artifact"]
 
     def ask(self, kind: str, text: str, detail: Optional[str] = None,
             options: Optional[list] = None, attachments: Optional[list] = None,
@@ -512,11 +565,13 @@ def call_tool(questions: Questions, name: str, args: dict,
                 artifact = questions.upload_artifact(path, args.get("name"))
             except (FileNotFoundError, ValueError) as e:
                 return text(str(e), error=True)
-            except urllib.error.HTTPError as e:
-                if e.code == 404:
+            except UploadRefused as e:
+                if e.status == 404:
                     return text("This NotesGraph server does not take artifacts yet; describe "
                                 "the result in words instead.", error=True)
-                raise
+                return text(f"NotesGraph refused the upload ({e}).", error=True)
+            except (OSError, http.client.HTTPException) as e:
+                return text(f"Could not send {Path(path).name} to NotesGraph: {e}", error=True)
             size = artifact.get("size")
             shown = f"{size / (1024 * 1024):.1f} MB" if isinstance(size, (int, float)) else "uploaded"
             return with_steers(
