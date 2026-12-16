@@ -53,6 +53,14 @@ def test_a_skill_note_is_known_by_its_title_prefix():
     assert not ns.is_skill_title("Skill:"), "a prefix with no name is no skill"
 
 
+def test_a_long_title_makes_a_name_of_at_most_64_characters_cut_at_a_word():
+    """The Agent Skills spec allows a name (and so its directory) 64 characters."""
+    name = ns.skill_name("Skill: " + "Deploy the notes app to production and check the footer version twice")
+    assert len(name) <= ns.MAX_NAME_CHARS
+    assert name == "deploy-the-notes-app-to-production-and-check-the-footer-version"
+    assert ns.skill_name("Skill: " + "x" * 80) == "x" * ns.MAX_NAME_CHARS
+
+
 def test_only_skill_notes_are_listed_sorted_by_name():
     found = ns.list_skill_notes(FakeReader(notes()))
     assert [(s.name, s.doc_id) for s in found] == [("board-loop", "d-loop"), ("deploy-to-prod", "d-deploy")]
@@ -62,9 +70,26 @@ def test_the_description_is_the_first_prose_paragraph():
     assert ns.description_of(DEPLOY) == \
         "Deploy the notes app to production: build, push, verify. Never on a Friday."
     assert ns.description_of("# Only a heading") == ""
-    long = "word " * 80
+    long = "word " * 300
     cut = ns.description_of(long)
     assert len(cut) <= ns.MAX_DESCRIPTION_CHARS + 1 and cut.endswith("…")
+
+
+def test_a_description_keeps_its_when_to_use_part():
+    """Claude Code picks a skill by its description, so the part after the
+    first sentence (when to use it) has to survive. The listing allows 1,536
+    characters and the Agent Skills spec 1,024; a few hundred is no reason to cut."""
+    para = ("Use when asked for a retrospective on a session or on the notes: read what "
+            "actually happened, then suggest changes to the agent's environment. "
+            + "Skip it for a one-line fix or a question about the code. " * 6).strip()
+    assert 400 < len(para) < 1024
+    assert ns.description_of(para) == para
+
+
+def test_placeholders_in_a_description_use_square_brackets():
+    """Claude Code shows < and > in a description as &lt; and &gt;."""
+    assert ns.description_of('Files "Skill: <name>" notes into <repo>/.claude/skills. a -> b') == \
+        'Files "Skill: [name]" notes into [repo]/.claude/skills. a -> b'
 
 
 def test_the_file_has_claude_codes_frontmatter_and_says_where_it_came_from():
@@ -107,6 +132,55 @@ def test_sync_can_be_limited_to_named_skills_and_a_typo_is_an_error(tmp_path):
     assert not (tmp_path / "board-loop").exists()
     with pytest.raises(LookupError, match="deploy-to-prd"):
         ns.sync_skills(reader, tmp_path, ["deploy-to-prd"])
+
+
+def test_check_compares_each_file_with_its_note_byte_for_byte_and_writes_nothing(tmp_path):
+    reader = FakeReader(notes())
+    lines = []
+    assert ns.run_from_notes([], tmp_path, False, reader=reader, echo=lines.append, check=True) == 1
+    assert lines[:2] == ["- board-loop               missing   " + str(tmp_path / "board-loop" / "SKILL.md"),
+                         "- deploy-to-prod           missing   " + str(tmp_path / "deploy-to-prod" / "SKILL.md")]
+    assert "wf skill from-notes" in lines[-1]
+    assert not list(tmp_path.iterdir()), "a check writes nothing"
+
+    ns.sync_skills(reader, tmp_path)
+    lines.clear()
+    assert ns.run_from_notes([], tmp_path, False, reader=reader, echo=lines.append, check=True) == 0
+    assert lines == ["2 skill(s) match their notes"]
+
+    hand_edited = tmp_path / "deploy-to-prod" / "SKILL.md"
+    hand_edited.write_text(hand_edited.read_text() + "One more line.\n")
+    lines.clear()
+    assert ns.run_from_notes([], tmp_path, False, reader=reader, echo=lines.append, check=True) == 1
+    assert lines[0] == "~ deploy-to-prod           stale     " + str(hand_edited)
+    assert hand_edited.read_text().endswith("One more line.\n"), "a check leaves a drifted file alone"
+
+
+def test_a_skill_file_whose_note_was_renamed_or_deleted_is_an_orphan(tmp_path):
+    reader = FakeReader(notes())
+    ns.sync_skills(reader, tmp_path)
+    reader.notes["d-loop"]["title"] = "Skill: Card loop"
+    del reader.notes["d-deploy"]
+    (tmp_path / "hand-written").mkdir()
+    (tmp_path / "hand-written" / "SKILL.md").write_text("---\nname: hand-written\n---\nMine.\n")
+
+    lines = []
+    assert ns.run_from_notes([], tmp_path, False, reader=reader, echo=lines.append, check=True) == 1
+    assert "! board-loop               orphan    " + str(tmp_path / "board-loop" / "SKILL.md") in lines
+    assert "! deploy-to-prod           orphan    " + str(tmp_path / "deploy-to-prod" / "SKILL.md") in lines
+    assert not any("hand-written" in line for line in lines), "a skill not made from a note is not ours"
+
+    lines.clear()
+    assert ns.run_from_notes([], tmp_path, False, reader=reader, echo=lines.append) == 0
+    assert "+ card-loop                created   " + str(tmp_path / "card-loop" / "SKILL.md") in lines
+    assert any(line.startswith("! board-loop") and "orphan" in line for line in lines)
+    assert (tmp_path / "board-loop" / "SKILL.md").exists(), "an orphan is reported, never deleted"
+    assert "delete" in lines[-1]
+
+    lines.clear()
+    assert ns.run_from_notes([], tmp_path, False, reader=reader, echo=lines.append, check=True) == 1
+    assert lines[-1] == "2 orphan(s) whose note is gone or renamed. Delete them by hand.", \
+        "with only orphans left there is nothing for from-notes to rewrite"
 
 
 def test_the_default_destination_is_the_repos_claude_skills(tmp_path):

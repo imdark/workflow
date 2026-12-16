@@ -490,6 +490,7 @@ run goes without it. A note past 20,000 characters is cut there.
 wf skill from-notes              # every "Skill: <name>" note → .claude/skills/<name>/SKILL.md
 wf skill from-notes deploy-to-prod
 wf skill from-notes --list       # which skill notes exist, without writing
+wf skill from-notes --check      # write nothing; exit 1 if a file drifted from its note
 wf skill from-notes --dir claude/skills
 ```
 
@@ -498,6 +499,18 @@ the Claude Code skill `deploy-to-prod`, with the frontmatter Claude Code
 wants and the note's first paragraph as its description. The note is the
 source: the file says so in a comment, and running the command again
 rewrites a file whose note changed and leaves the rest alone.
+
+Claude Code picks a skill by its description, so the whole first paragraph
+goes in, up to the Agent Skills spec's 1,024 characters (Claude Code's own
+listing cuts at 1,536). A placeholder like `<name>` is written `[name]`,
+because Claude Code shows angle brackets in a description as `&lt;`/`&gt;`.
+A name is at most 64 characters, cut at a word.
+
+`--check` renders every note and compares it with the file byte for byte.
+It reports a file that is missing, one that is stale (the note changed or
+someone edited the copy), and an orphan: a file written from a note that
+was since renamed or deleted, which would otherwise keep loading with old
+text. A plain run lists orphans too, but never deletes them.
 
 Two skills for NotesGraph agents live in this repo under `claude/skills/`,
 for the agent profile catalog to point at by URL:
