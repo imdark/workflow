@@ -33,6 +33,7 @@ import hashlib
 import json
 import mimetypes
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -66,6 +67,20 @@ RETRY_PAUSE_SECONDS = 5.0
 # How often a waiting ask_user or approve sends MCP progress, well inside
 # Claude Code's idle timeout for a silent tool call.
 HEARTBEAT_SECONDS = 20.0
+
+
+def local_only_reason(path: str) -> Optional[str]:
+    """Why a file must stay on this machine, or None when it may be uploaded.
+    notes-graph's scripts/verify-app.sh saves each shot's page HTML under
+    .verify/; the HTML holds whatever the page held (tokens in links, note
+    text), so only the screenshots leave the machine. The same rule as the
+    cloud runner's tools/agent-runner/src/local-only.ts."""
+    parts = re.split(r"[\\/]", path)
+    if ".verify" in parts[:-1] and re.search(r"\.html?$", path, re.IGNORECASE):
+        return (f"{path} is a page snapshot from scripts/verify-app.sh, which can hold "
+                "tokens and note text; it stays on this machine. Upload the shot's PNG "
+                "and describe the HTML instead.")
+    return None
 
 
 def retry_after(header: Optional[str]) -> float:
@@ -374,6 +389,12 @@ class Questions:
         file = Path(path).expanduser()
         if not file.is_file():
             raise FileNotFoundError(f"no file at {file}")
+        # The path as given and where it really leads: a link from outside
+        # .verify to a page snapshot is still the snapshot.
+        for where in (str(file), str(file.resolve())):
+            reason = local_only_reason(where)
+            if reason:
+                raise ValueError(reason)
         size = file.stat().st_size
         if size > MAX_ARTIFACT_BYTES:
             raise ValueError(

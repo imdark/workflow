@@ -375,6 +375,55 @@ def test_upload_artifact_refuses_a_missing_or_oversized_file(server, tmp_path, m
     assert fake.uploads == [], "nothing was sent"
 
 
+def test_upload_artifact_refuses_a_verify_shots_page_html(server, tmp_path):
+    # scripts/verify-app.sh in notes-graph saves each shot's page HTML next to
+    # its PNG; the HTML can hold tokens and note text, so it stays local.
+    step = tmp_path / ".verify" / "evidence" / "20261215-101500" / "002-after-1"
+    step.mkdir(parents=True)
+    for name in ("after-1.html", "after-1.HTM", "after-1.png", "after-1.console.json"):
+        (step / name).write_bytes(b"<html>token=secret</html>" if "htm" in name.lower() else b"x")
+    fake = server()
+
+    for name in ("after-1.html", "after-1.HTM"):
+        refused = agent_mcp.call_tool(fake.questions(), "upload_artifact", {"path": str(step / name)})
+        assert refused["isError"], refused
+        assert "stays on this machine" in refused["content"][0]["text"]
+    # Renaming it on the way up doesn't get it through.
+    renamed = agent_mcp.call_tool(fake.questions(), "upload_artifact",
+                                  {"path": str(step / "after-1.html"), "name": "page.txt"})
+    assert renamed["isError"], renamed
+    # Nor does a link to it from outside .verify.
+    link = tmp_path / "page.html"
+    link.symlink_to(step / "after-1.html")
+    linked = agent_mcp.call_tool(fake.questions(), "upload_artifact", {"path": str(link)})
+    assert linked["isError"], linked
+    assert fake.uploads == [], "no page HTML was sent"
+
+    # The shot's PNG and console errors, and HTML elsewhere, still go up.
+    other = tmp_path / "render" / "preview.html"
+    other.parent.mkdir()
+    other.write_bytes(b"<html></html>")
+    not_a_folder = tmp_path / ".verify.html"
+    not_a_folder.write_bytes(b"<html></html>")
+    for path in (step / "after-1.png", step / "after-1.console.json", other, not_a_folder):
+        result = agent_mcp.call_tool(fake.questions(), "upload_artifact", {"path": str(path)})
+        assert result["isError"] is False, (path, result)
+    assert len(fake.uploads) == 4
+
+
+def test_local_only_reason_matches_the_cloud_runners_rule():
+    # notes-graph tools/agent-runner/src/local-only.ts: an .html/.htm path
+    # with a .verify directory in it.
+    reason = agent_mcp.local_only_reason
+    assert reason("/Users/me/ng/.verify/evidence/r/002-a/a.html")
+    assert reason("C:\\ng\\.verify\\evidence\\r\\001-a\\a.HTM")
+    assert reason(".verify/evidence/a.html")
+    assert reason("/Users/me/ng/.verify/evidence/r/002-a/a.png") is None
+    assert reason("/tmp/render/preview.html") is None
+    assert reason("/tmp/.verify.html") is None
+    assert reason("/tmp/.verify") is None
+
+
 def test_an_older_server_without_artifacts_is_explained_not_fatal(server, tmp_path):
     clip = tmp_path / "p.mp4"
     clip.write_bytes(b"x")
