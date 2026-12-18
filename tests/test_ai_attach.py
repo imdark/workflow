@@ -119,7 +119,7 @@ def test_keys_are_not_taken_before_the_viewer_is_caught_up(short_dir):
         proc.wait()
 
 
-def test_the_harness_is_told_the_smallest_screen_looking(short_dir):
+def test_the_harness_is_told_the_size_of_the_screen_used_last(short_dir):
     proc, sock, _ = start(short_dir, 'trap "stty size" WINCH; stty size; while :; do sleep 0.05; done')
     try:
         viewer = Client(sock)
@@ -128,14 +128,22 @@ def test_the_harness_is_told_the_smallest_screen_looking(short_dir):
         viewer.until("24 80")  # nobody's terminal: the default
         viewer.send("z100 30")
         viewer.until("30 100")
-        small = Client(sock)
-        small.send("asession")
-        small.send("s0")
-        small.send("z60 40")
-        viewer.until("30 60")  # the fewest columns and the fewest rows
-        small.conn.close()
+        # Another viewer, brought in front: it says its size, and the harness fits it.
+        other = Client(sock)
+        other.send("asession")
+        other.send("s0")
+        other.send("z60 40")
+        viewer.until("40 60")
+        # The first is typed in: the harness fits it again (and the keys go through).
         viewer.seen = ""
-        viewer.until("30 100")  # and back when the small one leaves
+        viewer.send("ix")
+        viewer.until("30 100")
+        # The one used last leaves: the smallest of those still looking.
+        viewer.send("z90 50")
+        viewer.until("50 90")
+        viewer.conn.close()
+        other.seen = ""
+        other.until("40 60")
     finally:
         proc.kill()
         proc.wait()
