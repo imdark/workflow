@@ -15,8 +15,12 @@ deploy/terminal_direct.py): frames of a 4-byte big-endian length and UTF-8
 text. It sends `a<id>` then `s<since>`, and from then `i<keys>`; it gets
 `o<offset>\\n<output>` and, once caught up, `r`. Offsets count UTF-16 units.
 One thing more than the service has: `z<cols> <rows>` says how big the
-viewer's screen is. The harness is told the smallest of this terminal and
-its viewers, as tmux does, so what it draws fits them all.
+viewer's screen is. The harness is told the size of the screen last used,
+as tmux does by default: this terminal's, when it was typed in or resized
+last, else the viewer's that last typed or said its size (as one does when
+it is brought in front). What it draws then fits the screen being looked
+at, and not, with a row or more to spare at the bottom, the smallest of
+them all. Until one has been used, it is told the smallest.
 
 It must never get in the session's way: a socket that cannot be made is a
 session without one, and a viewer that stops reading is dropped.
@@ -45,6 +49,8 @@ MAX_VIEWERS = 8
 MAX_FRAME = 1024 * 1024
 # A viewer that takes this long to accept output is not reading.
 SEND_SECONDS = 2.0
+# Who `Shared.latest` is when the screen used last is this terminal's own.
+OWN = "own"
 # What a session is told when neither this terminal nor a viewer has a size.
 DEFAULT_SIZE = (80, 24)
 
@@ -122,18 +128,35 @@ class Shared:
         self.offset = 0
         self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
         self.size: Optional[tuple] = None
+        # The screen used last: a viewer, OWN (this terminal), or None for nobody yet.
+        self.latest = None
 
     # --- size -----------------------------------------------------------------
 
+    def used(self, who) -> None:
+        """`who` (a viewer, or OWN) was typed in or resized: the harness is
+        to fit its screen from now on."""
+        if self.latest is not who:
+            self.latest = who
+            self.fit()
+
     def fit(self, nudge: bool = False) -> None:
-        """Tell the harness the smallest screen among those looking. With
-        `nudge`, tell it even when that has not changed, so that it draws
-        its screen again for someone who has just started looking."""
-        sizes = [v.size for v in self.viewers if v.live and v.size]
+        """Tell the harness the size of the screen used last (or, until one
+        has been, the smallest among those looking). With `nudge`, tell it
+        even when that has not changed, so that it draws its screen again
+        for someone who has just started looking."""
         own = _tty_size(self.own_tty) if self.own_tty is not None else None
-        if own:
-            sizes.append(own)
-        size = (min(s[0] for s in sizes), min(s[1] for s in sizes)) if sizes else DEFAULT_SIZE
+        if self.latest is OWN:
+            size = own
+        elif self.latest is not None and self.latest.live:
+            size = self.latest.size
+        else:
+            size = None
+        if size is None:
+            sizes = [v.size for v in self.viewers if v.live and v.size]
+            if own:
+                sizes.append(own)
+            size = (min(s[0] for s in sizes), min(s[1] for s in sizes)) if sizes else DEFAULT_SIZE
         if size == self.size and not nudge:
             return
         if size == self.size and size[1] > 1:
@@ -183,6 +206,8 @@ class Shared:
     def drop(self, viewer: Viewer) -> None:
         if viewer in self.viewers:
             self.viewers.remove(viewer)
+            if self.latest is viewer:
+                self.latest = None
             try:
                 viewer.conn.close()
             except OSError:
@@ -230,8 +255,11 @@ class Shared:
                 return
             if 2 <= cols <= 1000 and 1 <= rows <= 1000:
                 viewer.size = (cols, rows)
+                self.latest = viewer
                 self.fit()
         elif kind == "i" and viewer.live and len(rest) <= MAX_INPUT:
+            if viewer.size:
+                self.used(viewer)
             _write_all(self.master, rest.encode("utf-8"))
         # (`a<id>`, the greeting, names the one session this socket has.)
 
@@ -333,7 +361,9 @@ def run(command: list, transcript_path: Optional[Path], path: Optional[Path]) ->
                 _write_all(stdout, data)
                 shared.output(data)
             if wake_r in ready:
+                # This terminal was resized: it is the one being looked at.
                 os.read(wake_r, 64)
+                shared.latest = OWN
                 shared.fit()
             if stdin in ready and watch_stdin:
                 try:
@@ -341,6 +371,8 @@ def run(command: list, transcript_path: Optional[Path], path: Optional[Path]) ->
                 except OSError:
                     typed = b""
                 if typed:
+                    if own_tty is not None:
+                        shared.used(OWN)
                     _write_all(master, typed)
                 else:
                     watch_stdin = False
