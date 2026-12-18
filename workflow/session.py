@@ -250,6 +250,9 @@ def apply_claude_env(env: Optional[dict] = None, project: Optional[str] = None) 
     if env is None:
         env = os.environ
     applied = dict(apply_proxy_env(env) or {})
+    # A `wf ai` session (its id is set by then) is named in each request, for the proxy.
+    from workflow.ai_sessions import ID_ENV, tag_requests
+    tag_requests(env, env.get(ID_ENV))
     account_dir = claude_accounts.apply(env, project)
     if account_dir:
         applied[claude_accounts.ENV_VAR] = account_dir

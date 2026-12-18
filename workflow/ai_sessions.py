@@ -39,6 +39,11 @@ SESSION_ENV = "WF_TERMINAL_SESSION"
 # Sessions list finds the one it clicked.
 ID_ENV = "WF_AI_SESSION_ID"
 
+# What a harness sends with every request to its model, so that the capture
+# proxy (workflow.proxy) can tell which of these sessions a conversation is:
+# the proxy knows a conversation by the harness's own id, which is not this one.
+SESSION_HEADER = "x-wf-session"
+CUSTOM_HEADERS_ENV = "ANTHROPIC_CUSTOM_HEADERS"
 # OSC 0 (icon and title) and OSC 2 (title), ended by BEL or ESC \.
 _TITLE = re.compile(rb"\x1b\](?:0|2);([^\x07\x1b]*)(?:\x07|\x1b\\)")
 _CONTROL = re.compile(r"[\x00-\x1f\x7f]")
@@ -190,3 +195,14 @@ def start_report(harness: str, cwd: str, task_key: Optional[str] = None,
     if task_title:
         session["taskTitle"] = task_title
     return SessionReport(client, session, title=title).start()
+
+
+def tag_requests(env: dict, session_id: Optional[str]) -> None:
+    """Have the harness started with `env` name `session_id` in each request
+    to its model, keeping any other headers it is already told to send.
+    (Claude Code sends the lines of ANTHROPIC_CUSTOM_HEADERS as headers.)"""
+    if not session_id:
+        return
+    kept = [line for line in (env.get(CUSTOM_HEADERS_ENV) or "").splitlines()
+            if line.strip() and not line.lower().startswith(SESSION_HEADER + ":")]
+    env[CUSTOM_HEADERS_ENV] = "\n".join([*kept, f"{SESSION_HEADER}: {session_id}"])

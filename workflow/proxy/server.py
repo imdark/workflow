@@ -27,6 +27,7 @@ from aiohttp.client_exceptions import ClientConnectionResetError
 _IDLE_TASK = web.AppKey("wf_idle_task", asyncio.Task)
 
 from workflow.conversation_store import SessionMeta, get_store, reconcile
+from workflow.ai_sessions import SESSION_HEADER
 from workflow.proxy import identity, protocols
 
 # Never forwarded upstream: hop-by-hop or recomputed by the client library.
@@ -34,6 +35,8 @@ _DROP_REQUEST_HEADERS = {
     "host", "content-length", "connection", "keep-alive", "transfer-encoding",
     "upgrade", "proxy-authorization", "proxy-connection", "te", "trailer",
     "accept-encoding",
+    # Which wf session the request is from: for us, not for the model's provider.
+    SESSION_HEADER,
 }
 
 # Never copied back to the client: we hand back decoded bytes, so any
@@ -75,6 +78,8 @@ class CaptureProxy:
         # Sessions whose system prompt is already on record.
         self._system_captured = set()
         self._lock = asyncio.Lock()
+        from workflow.agent_watch import Watch
+        self._watcher = Watch()
 
     # ── lifecycle ─────────────────────────────────────────────────────────
 
@@ -104,6 +109,7 @@ class CaptureProxy:
         app.on_cleanup.append(self._on_cleanup)
         app.router.add_get("/_wf/health", self._health)
         app.router.add_get("/_wf/sessions", self._sessions)
+        app.router.add_post("/_wf/watch", self._watch)
         app.router.add_route("*", "/{tail:.*}", self._handle)
         return app
 
@@ -120,6 +126,14 @@ class CaptureProxy:
             "active_sessions": len(self._active),
             "upstream": self.upstream,
         })
+
+    async def _watch(self, request):
+        """What an agent session on this machine did, for an editor here (workflow.agent_watch)."""
+        try:
+            body = await request.json()
+        except ValueError:
+            return web.json_response({"ok": False, "error": "the request is not JSON"}, status=400)
+        return web.json_response(await asyncio.to_thread(self._watcher.answer, body))
 
     async def _sessions(self, request):
         task_key = request.query.get("task")
@@ -240,6 +254,12 @@ class CaptureProxy:
         agent = identity.resolve_agent(path, headers) or "unknown"
         request_data = protocols.normalize_request(payload, protocol)
         session_id = identity.resolve_session_id(headers, request_data.turns, agent)
+        # A harness wf started says which of wf's sessions it is: note which conversation that is.
+        wf_session = headers.get(SESSION_HEADER)
+        if wf_session:
+            from workflow.agent_watch import record_link
+            if record_link(wf_session, session_id):
+                self._log(f"session {wf_session} is conversation {session_id}")
         for turn in request_data.turns:
             turn.session_id = session_id
 

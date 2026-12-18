@@ -37,7 +37,7 @@ from pathlib import Path
 from collections import deque
 from typing import Callable, Optional
 
-from workflow.ai_sessions import SESSION_ENV
+from workflow.ai_sessions import SESSION_ENV, tag_requests
 from workflow.deploy import session_direct, terminal_direct
 
 # The server refuses output frames over 256 KB; stay well under.
@@ -302,6 +302,7 @@ class Device:
                 os.environ.update(env)
                 os.environ["TERM"] = "xterm-256color"
                 os.environ[SESSION_ENV] = sid
+                tag_requests(os.environ, sid)
                 os.execvp(argv[0], argv)
             except Exception as err:
                 os.write(2, f"[wf] cannot start {argv[0]}: {err}\r\n".encode())
@@ -452,7 +453,7 @@ async def serve(url: str, token: str, workspace_id: str, device_key: str,
 
     device = Device(workspace_id, device_key, emit, cwd, overrides or {},
                     allow_shell, mcp)
-    pipes = None
+    pipes = watching = None
     if direct:
         async def signal(session_id: str, viewer: str, data: dict):
             await sio.emit("terminal:device:signal",
@@ -470,6 +471,9 @@ async def serve(url: str, token: str, workspace_id: str, device_key: str,
                             "viewer": viewer, "data": data})
 
         pipes = session_direct.Pipes(ai_signal, ice_servers, on_event=on_event)
+        # What the agents of the sessions run here did, for an editor elsewhere (`watch` channels).
+        watching = session_direct.Pipes(signal, ice_servers, on_event=on_event,
+                                        here=lambda sid: sid in device.ptys)
     signalling: set = set()
     stopping = False
     notice = None
@@ -524,7 +528,9 @@ async def serve(url: str, token: str, workspace_id: str, device_key: str,
         # Its own task: gathering candidates can take seconds, and must not
         # hold up the keystrokes that arrive on this socket meanwhile.
         if device.direct and isinstance(body, dict):
-            task = asyncio.create_task(device.direct.on_signal(body))
+            data = body.get("data") if isinstance(body.get("data"), dict) else {}
+            watch = data.get("kind") == session_direct.WATCH
+            task = asyncio.create_task((watching if watch else device.direct).on_signal(body))
             signalling.add(task)
             task.add_done_callback(signalling.discard)
 
@@ -565,4 +571,6 @@ async def serve(url: str, token: str, workspace_id: str, device_key: str,
             await device.direct.close()
         if pipes:
             await pipes.close()
+        if watching:
+            await watching.close()
         await sio.disconnect()
