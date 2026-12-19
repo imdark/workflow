@@ -25,6 +25,8 @@ from pathlib import Path
 from typing import Callable, Optional
 
 HEARTBEAT_SECONDS = 30.0
+# How often the agent's state (workflow.ai_state) is looked at, to report a change at once.
+STATE_POLL_SECONDS = 1.0
 # A report must not hold up a session that is starting or ending.
 REPORT_TIMEOUT_SECONDS = 5.0
 # How much of the transcript's end is read for the window title.
@@ -100,7 +102,9 @@ class SessionReport:
     def __init__(self, client, session: dict,
                  title: Optional[Callable[[], Optional[str]]] = None,
                  device_key: Optional[Callable[[], str]] = None,
-                 interval: float = HEARTBEAT_SECONDS):
+                 interval: float = HEARTBEAT_SECONDS,
+                 state: Optional[Callable[[], Optional[dict]]] = None,
+                 state_every: float = STATE_POLL_SECONDS):
         self.client = client
         self.session = dict(session)
         self.title = title
@@ -109,6 +113,11 @@ class SessionReport:
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._reported = False
+        # What the agent is doing (see workflow.ai_state), looked at often:
+        # a change is reported at once, not at the next heartbeat.
+        self.state = state
+        self.state_every = state_every
+        self._state_sent: Optional[dict] = None
 
     def _path(self) -> str:
         return f"/api/registry/workspaces/{self.client.workspace}/ai-sessions"
@@ -126,17 +135,32 @@ class SessionReport:
             title = None
         if title:
             body["title"] = title
+        state = self._state()
+        if state:
+            body["state"], body["stateMessage"], body["stateAt"] = state["state"], state["message"], state["at"]
         try:
             self.client._request("POST", self._path(), body)
         except Exception:
             return False
         self._reported = True
+        self._state_sent = state
         return True
+
+    def _state(self) -> Optional[dict]:
+        try:
+            return self.state() if self.state else None
+        except Exception:
+            return None
 
     def _run(self) -> None:
         self.report_once()
-        while not self._stop.wait(self.interval):
-            self.report_once()
+        last = time.monotonic()
+        while not self._stop.wait(self.state_every if self.state else self.interval):
+            changed = self.state is not None and self._state() != self._state_sent
+            if changed or time.monotonic() - last >= self.interval:
+                # (One that did not get through is tried again at the next look.)
+                if self.report_once() or not changed:
+                    last = time.monotonic()
 
     def start(self) -> "SessionReport":
         self._thread = threading.Thread(target=self._run, daemon=True,
@@ -148,6 +172,8 @@ class SessionReport:
         """Say the session is over. Without this it leaves the list anyway,
         a couple of minutes later."""
         self._stop.set()
+        from workflow.ai_state import clear_state
+        clear_state(self.session.get("id", ""))
         if not self._reported:
             return
         try:
@@ -194,7 +220,8 @@ def start_report(harness: str, cwd: str, task_key: Optional[str] = None,
         session["task"] = task_key
     if task_title:
         session["taskTitle"] = task_title
-    return SessionReport(client, session, title=title).start()
+    from workflow.ai_state import read_state
+    return SessionReport(client, session, title=title, state=lambda: read_state(session_id)).start()
 
 
 def tag_requests(env: dict, session_id: Optional[str]) -> None:
