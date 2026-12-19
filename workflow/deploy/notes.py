@@ -150,14 +150,14 @@ class NotesReader:
 
         def field(name: str, value: str) -> bytes:
             return (f"--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n"
-                    f"{value}\r\n").encode("utf-8")
+                    f"{value}\r\n").encode()
 
         body = b"".join([
             field("operations", operations),
             field("map", json.dumps({"0": ["variables.blob"]})),
             (f"--{boundary}\r\nContent-Disposition: form-data; name=\"0\"; filename=\"{key}\"\r\n"
-             f"Content-Type: {mime}\r\n\r\n").encode("utf-8"),
-            data, f"\r\n--{boundary}--\r\n".encode("utf-8")])
+             f"Content-Type: {mime}\r\n\r\n").encode(),
+            data, f"\r\n--{boundary}--\r\n".encode()])
         request = urllib.request.Request(
             f"{self.url}/graphql", data=body, method="POST",
             headers={"Authorization": f"Bearer {self.token}",
