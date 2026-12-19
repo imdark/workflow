@@ -307,3 +307,40 @@ def test_a_session_is_called_by_the_name_given_it_else_by_its_harnesss(tmp_path)
         f.write(json.dumps({"type": "ai-title", "aiTitle": "Guessed again"}) + "\n")
     assert transcript_title(path) == "given"
     assert transcript_title(tmp_path / "none.jsonl") == ""
+
+
+def test_a_peek_is_at_the_sessions_own_files_and_those_it_named(machine, tmp_path):
+    import base64
+    repo, dirs = machine
+    record_link("wf-1", CONV)
+    watch = Watch(scope="wf-1", dirs=dirs)
+    got = watch.answer({"op": "peek", "path": str(repo / "src" / "a.txt")})
+    assert got["ok"] and base64.b64decode(got["data"]) == b"one\nTWO\nthree\n" and got["size"] == 14
+    folder = watch.answer({"op": "peek", "path": str(repo)})
+    assert folder["folder"] and "src/" in folder["entries"] and "new.txt" in folder["entries"]
+    secret = tmp_path / "secret.txt"
+    assert not watch.answer({"op": "peek", "path": str(secret)})["ok"], "not a file it has to do with"
+    # Once the transcript names it, it is one.
+    with open(transcript_path(CONV, dirs), "a") as f:
+        f.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": f"see {secret}"}]}}) + "\n")
+    assert base64.b64decode(watch.answer({"op": "peek", "path": str(secret)})["data"]) == b"not yours\n"
+    # A link out of the folder is not a way out of it.
+    (repo / "out").symlink_to(tmp_path / "claude")
+    assert not watch.answer({"op": "peek", "path": str(repo / "out")})["ok"]
+    # Nor is asking about another session.
+    assert not watch.answer({"op": "peek", "wf": "wf-2", "path": str(repo)})["ok"]
+    assert not watch.answer({"op": "peek", "path": "relative.txt"})["ok"]
+
+
+def test_a_pasted_picture_is_found_by_its_number(machine):
+    repo, dirs = machine
+    record_link("wf-1", CONV)
+    picture = lambda data: {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": data}}
+    with open(transcript_path(CONV, dirs), "a") as f:
+        f.write(json.dumps({"type": "user", "imagePasteIds": [1, 2], "message": {"content": [
+            {"type": "text", "text": "[Image #1] [Image #2]"}, picture("AAAA"), picture("BBBB")]}}) + "\n")
+    watch = Watch(dirs=dirs)
+    assert watch.answer({"op": "pasted", "wf": "wf-1", "n": 2}) == {"ok": True, "media_type": "image/png", "data": "BBBB"}
+    assert watch.answer({"op": "pasted", "wf": "wf-1", "n": 1})["data"] == "AAAA"
+    assert not watch.answer({"op": "pasted", "wf": "wf-1", "n": 3})["ok"]
+    assert not watch.answer({"op": "pasted", "wf": "wf-1", "n": "1"})["ok"]

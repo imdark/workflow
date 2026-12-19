@@ -26,6 +26,14 @@ Requests and replies are JSON objects. A request names an `op`:
               rev?              now and at HEAD (or at `rev` and before it)
   log         id, root, since,  the commits made in one of them meanwhile
               until
+  peek        wf, path          a file (its first MAX_PEEK bytes, in base64)
+                                or a folder (what is in it), by its absolute
+                                path: one in the session's folder or in a
+                                repository it works in, or one its transcript
+                                names
+  pasted      wf, n             the picture pasted into the session as
+                                [Image #n], from its latest conversation that
+                                has one: its media type and its bytes in base64
 
 A reply has `ok`, and `error` when it is not ok.
 
@@ -33,10 +41,11 @@ Which wf session a conversation belongs to is learned by the proxy: a
 harness wf starts names its session in a header of every request
 (ai_sessions.tag_requests), and the proxy writes each new pairing to LINKS.
 Nothing here writes anything else, runs anything but git, or reads a file
-outside a session's repository.
+outside a session's folders unless its transcript names it.
 """
 from __future__ import annotations
 
+import base64
 import glob
 import json
 import os
@@ -60,6 +69,9 @@ WF_SESSION = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 REV = re.compile(r"^[0-9a-fA-F]{4,64}$")
 # How far from a transcript's end its title is looked for.
 TITLE_TAIL = 512 << 10
+# The most of a file a peek gives, and the most of a folder it lists.
+MAX_PEEK = 8 << 20
+MAX_LISTED = 500
 # The most paths a request may name.
 MAX_PATHS = 400
 
@@ -405,6 +417,72 @@ class Watch:
             return roots[0] if roots else None
         return asked if asked in roots else None
 
+    def _peek(self, conversations: list, path) -> dict:
+        if not isinstance(path, str) or not path.startswith("/") or "\0" in path:
+            return {"ok": False, "error": "a path to peek at is absolute"}
+        real = os.path.realpath(path)
+        if not any(self._may_see(c, path, real) for c in conversations):
+            return {"ok": False, "error": "not a file this session has to do with"}
+        if os.path.isdir(real):
+            try:
+                names = sorted(os.listdir(real), key=str.lower)
+            except OSError as e:
+                return {"ok": False, "error": e.strerror or str(e)}
+            entries = [n + ("/" if os.path.isdir(os.path.join(real, n)) else "") for n in names[:MAX_LISTED]]
+            return {"ok": True, "path": real, "folder": True, "entries": entries, "more": len(names) > MAX_LISTED}
+        try:
+            size = os.path.getsize(real)
+            with open(real, "rb") as f:
+                data = f.read(MAX_PEEK)
+        except OSError as e:
+            return {"ok": False, "error": e.strerror or str(e)}
+        return {"ok": True, "path": real, "size": size, "data": base64.b64encode(data).decode("ascii")}
+
+    def _may_see(self, conversation: str, path: str, real: str) -> bool:
+        """Whether `path` (`real`, with its links followed) is in the folder `conversation` worked in or a repository
+        of its, or is named by its transcript."""
+        transcript = self._path(conversation)
+        if not transcript:
+            return False
+        cwd = transcript_cwd(transcript)
+        for folder in ([cwd] if cwd else []) + self._roots_of(conversation):
+            base = os.path.realpath(folder)
+            if real == base or real.startswith(base.rstrip("/") + "/"):
+                return True
+        try:
+            text = transcript.read_bytes()
+        except OSError:
+            return False
+        return path.encode() in text or real.encode() in text
+
+    def _pasted(self, conversations: list, n) -> dict:
+        if not isinstance(n, int) or isinstance(n, bool) or n < 1:
+            return {"ok": False, "error": "a pasted picture is asked for by its number"}
+        for conversation in conversations:
+            found = None
+            try:
+                with open(self._path(conversation), "rb") as f:
+                    for line in f:
+                        if b'"imagePasteIds"' not in line:
+                            continue
+                        try:
+                            entry = json.loads(line)
+                        except ValueError:
+                            continue
+                        ids = entry.get("imagePasteIds") if isinstance(entry, dict) else None
+                        if not isinstance(ids, list) or n not in ids:
+                            continue
+                        content = (entry.get("message") or {}).get("content")
+                        images = [b for b in content if isinstance(b, dict) and b.get("type") == "image"] if isinstance(content, list) else []
+                        at = ids.index(n)
+                        if at < len(images):
+                            found = images[at].get("source") or {}
+            except OSError:
+                continue
+            if found and found.get("type") == "base64" and isinstance(found.get("data"), str):
+                return {"ok": True, "media_type": found.get("media_type") or "", "data": found["data"]}
+        return {"ok": False, "error": f"no picture pasted as [Image #{n}] is in what was sent: it is sent with the message"}
+
     def answer(self, request) -> dict:
         try:
             return self._answer(request)
@@ -437,6 +515,17 @@ class Watch:
                 found.append({"id": conversation, "wf": wf_id, "cwd": transcript_cwd(path), "title": known[1],
                               "size": st.st_size, "mtime": st.st_mtime})
             return {"ok": True, "sessions": found}
+        if op in ("peek", "pasted"):
+            wf = req.get("wf") if req.get("wf") is not None else self.scope
+            if not isinstance(wf, str) or not wf or (self.scope is not None and wf != self.scope):
+                return {"ok": False, "error": "not a session that can be asked about here"}
+            # The latest first.
+            conversations = [c for c in reversed(conversations_of(wf, self.links)) if self._path(c)]
+            if not conversations:
+                return {"ok": False, "error": "nothing is known of that session's agent on this machine"}
+            if op == "pasted":
+                return self._pasted(conversations, req.get("n"))
+            return self._peek(conversations, req.get("path"))
         conversation = str(req.get("id") or "")
         if not self._allowed(conversation):
             return {"ok": False, "error": "not a conversation of this session"}
