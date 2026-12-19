@@ -201,6 +201,45 @@ def notes_new(
     typer.echo(doc_id)
 
 
+@notes_app.command("attach")
+def notes_attach(
+    path: str = typer.Argument(..., help="The file to put into the note"),
+    note: Optional[str] = typer.Argument(None, help="Doc id or exact title; omit for a new note"),
+    title: Optional[str] = typer.Option(None, "--title", "-t",
+                                        help="Title of the new note (default: the file's name)"),
+    caption: Optional[str] = typer.Option(None, "--caption", "-c", help="Shown under the file"),
+    name: Optional[str] = typer.Option(None, "--name", help="File name shown (default: the file's)"),
+    embed: Optional[bool] = typer.Option(None, "--embed/--card",
+                                         help="Player/viewer or file card (default: player for video/audio)"),
+    into: Optional[str] = typer.Option(None, "--into", "-i", help="Folder note to file a new note under"),
+):
+    """Upload a file and show it at the end of a note: a video or audio file
+    plays there, others show as a file card. Prints the note's id."""
+    if not os.path.isfile(path):
+        _fail(f"no file {path}")
+    reader = _reader()
+    try:
+        key = reader.upload(path)
+        args = {"key": key, "name": name or os.path.basename(path), "agent": AGENT}
+        if caption:
+            args["caption"] = caption
+        if embed is not None:
+            args["embed"] = embed
+        if note:
+            args["docId"] = resolve(reader, note)
+        else:
+            args["title"] = title or os.path.basename(path)
+        answer = _result(reader.call("attach_file", args))
+        doc_id = answer.get("docId") if isinstance(answer, dict) else None
+        if not doc_id:
+            _fail(f"attach_file answered no docId: {str(answer)[:200]}")
+        if into and not note:
+            file_under(reader, folder(reader, into), [doc_id])
+    except NotesGraphError as e:
+        _fail(str(e))
+    typer.echo(doc_id)
+
+
 @notes_app.command("edit")
 def notes_edit(
     note: str = typer.Argument(..., help="Doc id or exact title"),

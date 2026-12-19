@@ -22,6 +22,7 @@ class FakeGraph:
         self.links = {}                                       # id -> [child ids]
         self.calls = []
         self.auth = []
+        self.uploads = []
         graph = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -29,7 +30,18 @@ class FakeGraph:
                 pass
 
             def do_POST(self):
-                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                raw_body = self.rfile.read(int(self.headers["Content-Length"]))
+                if self.path == "/graphql":   # setBlob: the file part's name is the key
+                    graph.auth.append((self.path, self.headers.get("Authorization")))
+                    graph.uploads.append((self.headers.get("apollo-require-preflight"), raw_body))
+                    key = raw_body.split(b'filename="', 1)[1].split(b'"', 1)[0].decode()
+                    reply = json.dumps({"data": {"setBlob": key}}).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(reply)))
+                    self.end_headers()
+                    self.wfile.write(reply)
+                    return
+                body = json.loads(raw_body)
                 graph.auth.append((self.path, self.headers.get("Authorization")))
                 if body["method"] == "tools/list":
                     result = {"tools": [{"name": "keyword_search",
@@ -82,6 +94,13 @@ class FakeGraph:
         if name == "get_backlinks":
             return text({"backlinks": titled(p for p, kids in self.links.items()
                                              if args["docId"] in kids)})
+        if name == "attach_file":
+            doc_id = args.get("docId")
+            if not doc_id:
+                doc_id = f"new-{len(self.notes)}"
+                self.notes[doc_id] = {"title": args["title"], "markdown": ""}
+            self.notes[doc_id]["markdown"] += f"\n[file {args['key']} {args['name']}]"
+            return text({"success": True, "docId": doc_id})
         return {"content": [{"type": "text", "text": f"no tool {name}"}], "isError": True}
 
     def run(self, *args, stdin=None):
@@ -201,3 +220,46 @@ def test_other_harnesses_dont_get_the_token(harness, overrides, tmp_path, monkey
                     mcp=NotesGraphMcp("https://ng.example", "ws-1", "pat"))
     _, env, _ = device._launch({"harness": harness}, "s1")
     assert "NOTESGRAPH_TOKEN" not in env
+
+
+def test_attach_uploads_the_file_by_its_sha_key_and_appends_it(tmp_path):
+    import base64
+    import hashlib
+    video = tmp_path / "run.mp4"
+    video.write_bytes(b"\x00\x00\x00\x18ftypmp42" + bytes(range(256)) * 40)
+    key = base64.urlsafe_b64encode(hashlib.sha256(video.read_bytes()).digest()).decode()
+    with graph() as g:
+        out = g.run("attach", str(video), "Shopping", "--caption", "Side camera")
+        assert out.exit_code == 0, out.output
+        assert out.output.strip() == "id-shop-cccccccccccccc"
+        preflight, body = g.uploads[0]
+        assert preflight == "true"
+        assert f'filename="{key}"'.encode() in body and b"Content-Type: video/mp4" in body
+        assert video.read_bytes() in body
+        assert ("/graphql", "Bearer pat") in g.auth
+        name, args = g.calls[-1]
+        assert name == "attach_file"
+        assert args == {"key": key, "name": "run.mp4", "agent": "wf notes",
+                        "caption": "Side camera", "docId": "id-shop-cccccccccccccc"}
+
+
+def test_attach_without_a_note_makes_one_and_files_it(tmp_path):
+    clip = tmp_path / "clip.mp4"
+    clip.write_bytes(b"x" * 10)
+    with graph() as g:
+        out = g.run("attach", str(clip), "--title", "Run video", "--card", "--into", "Robots")
+        assert out.exit_code == 0, out.output
+        doc_id = out.output.strip()
+        assert g.notes[doc_id]["title"] == "Run video"
+        args = dict(g.calls)["attach_file"]
+        assert args["title"] == "Run video" and args["embed"] is False and "docId" not in args
+        robots = next(i for i, n in g.notes.items() if n["title"] == "Robots")
+        assert g.links[robots] == [doc_id]
+
+
+def test_attach_refuses_a_missing_file():
+    with graph() as g:
+        out = g.run("attach", "/no/such/file.mp4")
+    assert out.exit_code == 1
+    assert "no file" in out.output
+    assert g.uploads == []
