@@ -11,10 +11,14 @@ Used where a run needs something the user wrote down before it starts: the
 `wf skill from-notes` turns into SKILL.md files.
 """
 
+import base64
+import hashlib
 import json
+import mimetypes
 import re
 import urllib.error
 import urllib.request
+import uuid
 from typing import Optional
 
 from workflow.deploy.registry.notesgraph import NotesGraphError, load_token
@@ -123,6 +127,65 @@ class NotesReader:
         if reply.get("error"):
             raise NotesGraphError(f"NotesGraph {what} failed: {reply['error'].get('message')}")
         return reply.get("result") or {}
+
+    def upload(self, path: str, mime: Optional[str] = None) -> str:
+        """Store the file at `path` in the workspace's blob storage and return
+        its key, for the attach_file tool. MCP cannot carry the bytes (its
+        endpoint takes JSON bodies of at most 2 MB), so this is the app's own
+        GraphQL setBlob upload. The key is the app's: the sha256 of the bytes,
+        base64 with - and _ (blobSync.set), so uploading the same file twice
+        stores it once."""
+        if not self.token:
+            raise NotesGraphError(
+                "No NotesGraph token. Run 'wf deploy notes-login <token>' first.")
+        with open(path, "rb") as fh:
+            data = fh.read()
+        key = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).decode("ascii")
+        mime = mime or mimetypes.guess_type(path)[0] or "application/octet-stream"
+        boundary = f"wf-{uuid.uuid4().hex}"
+        operations = json.dumps({
+            "query": "mutation setBlob($workspaceId: String!, $blob: Upload!) "
+                     "{ setBlob(workspaceId: $workspaceId, blob: $blob) }",
+            "variables": {"workspaceId": self.workspace, "blob": None}})
+
+        def field(name: str, value: str) -> bytes:
+            return (f"--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n"
+                    f"{value}\r\n").encode()
+
+        body = b"".join([
+            field("operations", operations),
+            field("map", json.dumps({"0": ["variables.blob"]})),
+            (f"--{boundary}\r\nContent-Disposition: form-data; name=\"0\"; filename=\"{key}\"\r\n"
+             f"Content-Type: {mime}\r\n\r\n").encode(),
+            data, f"\r\n--{boundary}--\r\n".encode()])
+        request = urllib.request.Request(
+            f"{self.url}/graphql", data=body, method="POST",
+            headers={"Authorization": f"Bearer {self.token}",
+                     "Content-Type": f"multipart/form-data; boundary={boundary}",
+                     # Apollo refuses a multipart request without one of these (CSRF guard).
+                     "apollo-require-preflight": "true", "x-operation-name": "setBlob"})
+        # a slow link moves ~1 MB/s: give a big file the time it needs
+        timeout = max(self.timeout, 60.0 + len(data) / 1_000_000)
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                reply = json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            detail = ""
+            try:
+                detail = e.read().decode("utf-8")[:300]
+            except Exception:
+                pass
+            raise NotesGraphError(f"NotesGraph upload failed: {e.code} {detail}") from e
+        except (urllib.error.URLError, OSError) as e:
+            raise NotesGraphError(f"NotesGraph unreachable at {self.url}: {e}") from e
+        except json.JSONDecodeError as e:
+            raise NotesGraphError(f"NotesGraph upload returned invalid JSON: {e}") from e
+        if reply.get("errors"):
+            raise NotesGraphError(f"NotesGraph upload failed: {reply['errors'][0].get('message')}")
+        stored = (reply.get("data") or {}).get("setBlob")
+        if not stored:
+            raise NotesGraphError("NotesGraph upload answered no key")
+        return stored
 
     def search(self, query: str) -> list:
         """Notes matching `query` by title or text: [{docId, title, …}]."""
