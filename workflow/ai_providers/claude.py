@@ -159,6 +159,25 @@ def attach_socket_for(project=None):
         return None
 
 
+def state_hooks_file(task_dir: Path, args, project=None):
+    """A settings file with the hooks that say what this session's agent is
+    doing (see workflow.ai_state); None when the session is not reported,
+    `ai.report_state` is off, or the caller gives settings of their own."""
+    from workflow.ai_sessions import ID_ENV
+    if not os.environ.get(ID_ENV) or any(a == "--settings" or a.startswith("--settings=") for a in args or ()):
+        return None
+    try:
+        from workflow.config import load_effective_config
+        if (load_effective_config(project).get("ai") or {}).get("report_state", True) is False:
+            return None
+        from workflow.ai_state import hook_settings
+        path = task_dir / "wf-state-hooks.json"
+        path.write_text(json.dumps(hook_settings()))
+        return path
+    except Exception:
+        return None
+
+
 class ClaudeProvider(AIProvider):
     name = "claude"
 
@@ -228,6 +247,12 @@ class ClaudeProvider(AIProvider):
             mcp_file = task_dir / "wf-tools-mcp.json"
             mcp_file.write_text(json.dumps({"mcpServers": {WF_TOOLS: wf_tools_server()}}))
             args = [f"--mcp-config={mcp_file}", *args]
+
+        # What the agent is doing (working, waiting on the person, done) goes
+        # with the session's report, for its row and for notifications.
+        hooks = state_hooks_file(task_dir, args, project)
+        if hooks:
+            args = ["--settings", str(hooks), *args]
 
         # Clean up any existing prompt file from previous runs
         prompt_file = task_dir / "current.prompt"
