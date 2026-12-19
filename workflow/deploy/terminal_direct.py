@@ -72,6 +72,10 @@ CONNECT_SECONDS = 30.0
 # at. One that reaches nothing (a VPN's) never learns, and aioice waits five
 # seconds for it before any offer is made.
 GATHER_SECONDS = 2.0
+# Once one address the internet sees this machine at is in, how long the
+# others still have. Tailscale's interface, for one, never learns its own,
+# and without this every offer was held the whole GATHER_SECONDS for it.
+SETTLE_SECONDS = 0.3
 # Keystrokes and pastes; a channel message is at most 64 KB.
 MAX_INPUT = 48 * 1024
 
@@ -84,11 +88,45 @@ def available() -> bool:
     return True
 
 
-def gather_briefly() -> None:
-    """Have aioice wait GATHER_SECONDS, not its own five, for the addresses.
+async def _settle(tasks, timeout: float):
+    """asyncio.wait(tasks, timeout=timeout), but over SETTLE_SECONDS after the
+    first task to succeed: (done, pending), as it gives them."""
+    loop = asyncio.get_running_loop()
+    end = loop.time() + timeout
+    done, pending = set(), set(tasks)
+    while pending and loop.time() < end:
+        new, pending = await asyncio.wait(pending, timeout=end - loop.time(),
+                                          return_when=asyncio.FIRST_COMPLETED)
+        done |= new
+        if any(not t.cancelled() and t.exception() is None for t in new):
+            left = min(SETTLE_SECONDS, end - loop.time())
+            if pending and left > 0:
+                more, pending = await asyncio.wait(pending, timeout=left)
+                done |= more
+            break
+    return done, pending
 
-    It returns as soon as every interface has answered; the wait is only
-    ever run out by one that never will, and the offer is held until then.
+
+class _Gathering:
+    """asyncio, as aioice.ice sees it: the one wait it gives a timeout, the
+    wait for what the STUN and TURN servers say, is over once one has."""
+
+    def __getattr__(self, name):
+        return getattr(asyncio, name)
+
+    @staticmethod
+    def wait(tasks, *, timeout=None, **rest):
+        if timeout is None or rest:
+            return asyncio.wait(tasks, timeout=timeout, **rest)
+        return _settle(tasks, timeout)
+
+
+def gather_briefly() -> None:
+    """Have aioice wait GATHER_SECONDS, not its own five, for the addresses,
+    and only SETTLE_SECONDS more once the first the internet sees is in.
+
+    An interface that never answers (a VPN's, Tailscale's) would otherwise
+    hold the offer until the wait ran out.
     """
     from aioice import ice
 
@@ -101,6 +139,7 @@ def gather_briefly() -> None:
 
     gather.brief = True
     ice.Connection.get_component_candidates = gather
+    ice.asyncio = _Gathering()
 
 
 def units(text: str) -> int:

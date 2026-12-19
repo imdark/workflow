@@ -221,6 +221,42 @@ def test_an_interface_that_never_answers_is_not_waited_five_seconds_for():
     assert ice.Connection.get_component_candidates is waits
 
 
+def test_gathering_stops_soon_after_the_first_address_is_seen():
+    async def go():
+        async def after(seconds, fails=False):
+            await asyncio.sleep(seconds)
+            if fails:
+                raise OSError("unreachable")
+            return seconds
+
+        tasks = [asyncio.ensure_future(after(0.01, fails=True)), asyncio.ensure_future(after(0.05)),
+                 asyncio.ensure_future(after(0.1)), asyncio.ensure_future(after(30))]
+        started = asyncio.get_running_loop().time()
+        done, pending = await terminal_direct._Gathering.wait(tasks, timeout=5)
+        took = asyncio.get_running_loop().time() - started
+        for t in pending:
+            t.cancel()
+        return took, sorted(t.result() for t in done if t.exception() is None), len(pending)
+
+    took, results, pending = asyncio.run(go())
+    # The one never answering is let go SETTLE_SECONDS after the first answer; those answering meanwhile are kept.
+    assert took < 0.05 + terminal_direct.SETTLE_SECONDS + 0.2
+    assert results == [0.05, 0.1] and pending == 1
+
+
+def test_gathering_with_no_answer_waits_the_whole_timeout():
+    async def go():
+        async def fails():
+            raise OSError("unreachable")
+
+        never = asyncio.ensure_future(asyncio.sleep(30))
+        done, pending = await terminal_direct._Gathering.wait([asyncio.ensure_future(fails()), never], timeout=0.2)
+        never.cancel()
+        return len(done), len(pending)
+
+    assert asyncio.run(go()) == (1, 1)
+
+
 def test_a_public_stun_server_unless_the_device_names_its_own():
     pytest.importorskip("aiortc")
     servers = terminal_direct._ice_servers
