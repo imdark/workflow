@@ -16,6 +16,10 @@ The tab is opened next to the session's own:
   workflow/desktop.py's window placement.
 
 Whichever it is, the new tab is selected.
+
+When a Gale is open on the workspace (see workflow/gale_mcp.py) the fork
+goes there first, as a session tab of its own on this machine, and only
+when none answers does it go to the terminal.
 """
 
 import os
@@ -25,6 +29,18 @@ from pathlib import Path
 from typing import List, Optional
 
 TERMINALS = ("tmux", "iterm", "terminal")
+GALE = "gale"
+
+
+def gale_fork(session_id: str, cwd: str) -> str:
+    """Ask the Gale in front to open the fork as a session tab on this machine.
+    Returns the Gale's name; raises when there is none or it can't."""
+    from workflow.ai_sessions import local_device_key
+    from workflow.gale_mcp import GaleLink
+
+    answer = GaleLink().call("fork", {"conversation": session_id, "device": local_device_key(),
+                                      "cwd": cwd, "harness": "claude"})
+    return ((answer or {}).get("gale") or {}).get("name") or "Gale"
 
 
 def fork_command(session_id: str, cwd: str, claude: str = "claude") -> str:
@@ -145,13 +161,23 @@ def tmux_command(command: str, cwd: str) -> List[str]:
 
 def open_side(session_id: str, cwd: Optional[str] = None, terminal: Optional[str] = None,
               pid: Optional[int] = None) -> str:
-    """Open the fork in a new tab and switch to it. Returns the terminal used."""
+    """Open the fork in a new tab and switch to it: in Gale if one is open,
+    else in the terminal. Returns where it went."""
     cwd = str(Path(cwd or os.getcwd()).expanduser())
+    no_gale = None
+    if terminal in (None, GALE):
+        try:
+            return f"{GALE} ({gale_fork(session_id, cwd)})"
+        except Exception as err:  # no login, no Gale open, or it said no
+            if terminal == GALE:
+                raise RuntimeError(f"Gale: {err}") from err
+            no_gale = err
     terminal = terminal or detect_terminal() or terminal_of(pid or os.getppid())
     if terminal not in TERMINALS:
         raise RuntimeError("couldn't tell which terminal this is (TERM_PROGRAM="
-                           f"{os.environ.get('TERM_PROGRAM', '')!r}); pass --terminal "
-                           f"({', '.join(TERMINALS)})")
+                           f"{os.environ.get('TERM_PROGRAM', '')!r}) and no Gale took it"
+                           f"{f' ({no_gale})' if no_gale else ''}; pass --terminal "
+                           f"({', '.join(TERMINALS + (GALE,))})")
     command = fork_command(session_id, cwd)
 
     if terminal == "tmux":

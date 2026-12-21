@@ -7142,7 +7142,7 @@ def side(
                                           help="Session to fork (default: $CLAUDE_CODE_SESSION_ID)"),
     cwd: str = typer.Option(None, "--cwd", help="Directory for the new tab (default: here)"),
     terminal: str = typer.Option(None, "--terminal", "-t",
-                                           help="tmux, iterm or terminal (default: detected)"),
+                                           help="gale, tmux, iterm or terminal (default: Gale if one is open, else detected)"),
 ):
     """Open a new tab running a fork of the current Claude conversation, and switch to it."""
     from workflow import side as side_mod

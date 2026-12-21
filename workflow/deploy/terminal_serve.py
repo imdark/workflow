@@ -53,6 +53,13 @@ RESUME_ARGS = {
     "codex": ["resume"],
     "gemini": ["--resume"],
 }
+# A `resume` led by this starts a new conversation from that one's transcript,
+# leaving it as it was (`wf side` in Gale): the gateway passes `resume` on
+# as it is, kept to [A-Za-z0-9._-], so the fork is said inside it.
+FORK_PREFIX = "fork."
+FORK_ARGS = {
+    "claude": ["--fork-session"],
+}
 # Per-session files (Claude's MCP config, which holds the token).
 SESSIONS_DIR = Path.home() / ".wf" / "terminal"
 # How often an --exit-on-update runner checks for new code.
@@ -101,7 +108,11 @@ def harness_argv(harness: str, resume: Optional[str] = None,
             argv += ["--model", model]
     else:
         raise HarnessRefused(f"unknown harness {harness!r}")
-    if resume:
+    if resume and resume.startswith(FORK_PREFIX):
+        if harness not in FORK_ARGS:
+            raise HarnessRefused(f"{harness} can't fork a conversation")
+        argv += RESUME_ARGS[harness] + [resume[len(FORK_PREFIX):]] + FORK_ARGS[harness]
+    elif resume:
         argv += RESUME_ARGS[harness] + [resume]
     return argv
 

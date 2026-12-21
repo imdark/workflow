@@ -11,6 +11,14 @@ import pytest
 from workflow import side
 
 
+@pytest.fixture(autouse=True)
+def no_gale(monkeypatch):
+    """No Gale is open unless a test says so."""
+    def fork(session_id, cwd):
+        raise RuntimeError("no Gale is open")
+    monkeypatch.setattr(side, "gale_fork", fork)
+
+
 def test_fork_command_quotes_the_directory():
     assert side.fork_command("abc-123", "/tmp/my dir") == \
         "cd '/tmp/my dir' && claude --resume abc-123 --fork-session"
@@ -142,3 +150,31 @@ def test_terminal_script_skips_a_window_that_has_no_tabs():
     assert lines[loop + 1].strip() == "try"
     assert "tabs of w" in lines[loop + 2]
     assert "    end try" in lines
+
+
+def test_open_side_prefers_an_open_gale(monkeypatch):
+    asked = []
+    monkeypatch.setattr(side, "gale_fork", lambda sid, cwd: asked.append((sid, cwd)) or "laptop")
+    calls = _record(monkeypatch)
+    assert side.open_side("abc", "/repo") == "gale (laptop)"
+    assert asked == [("abc", "/repo")]
+    assert calls == []
+
+
+def test_open_side_falls_back_to_the_terminal_without_gale(monkeypatch):
+    monkeypatch.setenv("TMUX", "/tmp/tmux-501/default,1,0")
+    calls = _record(monkeypatch)
+    assert side.open_side("abc", "/repo") == "tmux"
+    assert calls[-1][0][:2] == ["tmux", "new-window"]
+
+
+def test_a_named_terminal_skips_gale(monkeypatch):
+    monkeypatch.setattr(side, "gale_fork", lambda sid, cwd: pytest.fail("asked Gale"))
+    _record(monkeypatch)
+    assert side.open_side("abc", "/repo", "tmux") == "tmux"
+
+
+def test_terminal_gale_says_why_it_could_not(monkeypatch):
+    _record(monkeypatch)
+    with pytest.raises(RuntimeError, match="no Gale is open"):
+        side.open_side("abc", "/repo", "gale")

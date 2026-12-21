@@ -10,7 +10,7 @@ export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     await $.command.register({
       name: 'side',
-      description: 'Fork this conversation into a new terminal tab and switch to it',
+      description: 'Fork this conversation into a new tab (in Gale if one is open, else the terminal) and switch to it',
       immediate: true,
     })
 
