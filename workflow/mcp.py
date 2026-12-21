@@ -12,6 +12,11 @@ from workflow.backends import get_backend
 
 mcp = FastMCP("wf-tools")
 
+# Driving Gale, the editor, wherever it is open.
+from workflow import gale_mcp  # noqa: E402
+
+gale_mcp.register(mcp)
+
 
 @mcp.tool()
 def get_current_task_info() -> str:
