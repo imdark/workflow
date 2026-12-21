@@ -11,6 +11,7 @@ Registered on wf's ``wf-tools`` MCP server by ``register``.
 
 import base64
 import json
+import asyncio
 import threading
 from pathlib import Path
 from typing import Annotated, Callable, Optional
@@ -56,25 +57,46 @@ class GaleLink:
         if self._factory:
             return self._factory()
         import socketio
-        return socketio.Client(reconnection=False)
+        # (The async client, as `wf terminal serve` uses: it goes over aiohttp, which wf has; the plain client
+        # would need websocket-client for its websocket.)
+        return socketio.AsyncClient(reconnection=False)
 
     def ask(self, event: str, body: dict, wait_reply: bool = False,
             timeout: float = ANSWER_WAIT) -> dict:
+        """Send `event` and return its answer; with `wait_reply`, wait for the Gale's own reply to the call.
+
+        Runs on a thread of its own, with its own event loop, so it can be called from inside one (as MCP tools are)."""
+        result: dict = {}
+
+        def run():
+            try:
+                result["ok"] = asyncio.run(self._ask(event, body, wait_reply, timeout))
+            except BaseException as e:  # (Handed back to the caller as it is.)
+                result["error"] = e
+
+        worker = threading.Thread(target=run, daemon=True)
+        worker.start()
+        worker.join()
+        if "error" in result:
+            raise result["error"]
+        return result["ok"]
+
+    async def _ask(self, event: str, body: dict, wait_reply: bool, timeout: float) -> dict:
         url, workspace, token = self._login()
         sio = self._client()
         replies: dict = {}
-        arrived = threading.Event()
+        arrived = asyncio.Event()
 
-        def on_reply(data):
+        async def on_reply(data):
             if isinstance(data, dict) and data.get("callId"):
                 replies[data["callId"]] = data
                 arrived.set()
 
         sio.on("gale:reply", on_reply)
-        sio.connect(url, headers={"Authorization": f"Bearer {token}"},
-                    transports=["websocket"], wait_timeout=15)
+        await sio.connect(url, headers={"Authorization": f"Bearer {token}"},
+                          transports=["websocket"], wait_timeout=15)
         try:
-            answer = sio.call(event, {"workspaceId": workspace, **body}, timeout=15)
+            answer = await sio.call(event, {"workspaceId": workspace, **body}, timeout=15)
             if not isinstance(answer, dict):
                 raise RuntimeError("NotesGraph did not answer")
             if answer.get("error"):
@@ -86,7 +108,11 @@ class GaleLink:
             call_id = data.get("callId")
             while call_id not in replies:
                 arrived.clear()
-                if call_id in replies or not arrived.wait(timeout):
+                if call_id in replies:
+                    break
+                try:
+                    await asyncio.wait_for(arrived.wait(), timeout)
+                except asyncio.TimeoutError:
                     break
             reply = replies.get(call_id)
             if reply is None:
@@ -96,7 +122,7 @@ class GaleLink:
                 raise RuntimeError(reply.get("error") or "the Gale could not do that")
             return {"gale": data.get("gale"), "result": reply.get("data")}
         finally:
-            sio.disconnect()
+            await sio.disconnect()
 
     def call(self, op: str, args: dict, gale: Optional[str] = None) -> dict:
         body = {"op": op, "args": {k: v for k, v in args.items() if v is not None}}

@@ -17,10 +17,10 @@ class FakeClient:
     def on(self, event, handler):
         self.handlers[event] = handler
 
-    def connect(self, url, headers, transports, wait_timeout):
+    async def connect(self, url, headers, transports, wait_timeout):
         self.connected = (url, headers["Authorization"])
 
-    def call(self, event, body, timeout):
+    async def call(self, event, body, timeout):
         self.sent.append((event, body))
         if self.answer is not None:
             return self.answer
@@ -28,10 +28,10 @@ class FakeClient:
             return {"data": {"gales": [{"name": "laptop"}]}}
         if self.reply is not None:
             # (The Gale's answer can come before the call's own.)
-            self.handlers["gale:reply"]({"callId": "c1", **self.reply})
+            await self.handlers["gale:reply"]({"callId": "c1", **self.reply})
         return {"data": {"callId": "c1", "gale": {"name": "laptop"}}}
 
-    def disconnect(self):
+    async def disconnect(self):
         self.connected = False
 
 
