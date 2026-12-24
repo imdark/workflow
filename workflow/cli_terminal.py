@@ -75,8 +75,8 @@ def terminal_serve(
         elif kind == "attached":
             console.print(f"   [green]✓[/green] connected to {client.url}")
         elif kind == "stopping":
-            console.print(f"♻️  wf was updated: starting no new sessions ({detail} running), "
-                          "then exiting to restart on the new code")
+            console.print(f"♻️  wf was updated: exiting to restart on the new code once the "
+                          f"sessions here ({detail} running) are done or idle")
         elif kind == "cutting":
             console.print(f"♻️  Done waiting: ending {detail} idle or long-running "
                           "session(s) to restart")

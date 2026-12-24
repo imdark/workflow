@@ -64,9 +64,10 @@ FORK_ARGS = {
 SESSIONS_DIR = Path.home() / ".wf" / "terminal"
 # How often an --exit-on-update runner checks for new code.
 UPDATE_POLL_SECONDS = 10.0
-# Restarting for an update waits for sessions to end, but not for ever: while
-# it waits no new session can start. One that has neither printed nor been
-# typed into for this long counts as left behind and no longer holds it up...
+# Restarting for an update waits for sessions to end, but not for ever (new
+# ones still start meanwhile, and hold it up too). One that has neither
+# printed nor been typed into for this long counts as left behind and no
+# longer holds it up...
 DRAIN_IDLE_SECONDS = 15 * 60.0
 # ...and after this long the restart goes ahead whatever is still running.
 DRAIN_MAX_SECONDS = 2 * 60 * 60.0
@@ -487,6 +488,8 @@ async def serve(url: str, token: str, workspace_id: str, device_key: str,
                                         here=lambda sid: sid in device.ptys)
     signalling: set = set()
     stopping = False
+    # Past waiting: what is asked for now is left for the next process.
+    leaving = False
     notice = None
     drain_idle = DRAIN_IDLE_SECONDS if drain_idle is None else drain_idle
     drain_max = DRAIN_MAX_SECONDS if drain_max is None else drain_max
@@ -516,11 +519,17 @@ async def serve(url: str, token: str, workspace_id: str, device_key: str,
 
     @sio.on("terminal:spawn")
     async def _spawn(session):
-        if stopping:
-            # Restarting for an update: the next process picks it up as pending.
+        if leaving:
+            # Exiting for an update: the next process picks it up as pending.
             return
         on_event("spawn", session)
         await device.spawn(session)
+        sid = str(session.get("id") or "")
+        if stopping and sid in device.ptys:
+            # Started on the old code while waiting to restart: said, as the
+            # restart may end it once everything here is idle.
+            await device._output(sid, "[wf] wf was updated and restarts once the sessions here are "
+                                      "idle: this one may be ended then\r\n")
 
     @sio.on("terminal:stdin")
     async def _stdin(body):
@@ -569,9 +578,11 @@ async def serve(url: str, token: str, workspace_id: str, device_key: str,
                         since = device.clock()
                         on_event("stopping", len(device.ptys))
                     if not device.ptys:
+                        leaving = True
                         break
                     if (device.idle_seconds() >= drain_idle
                             or device.clock() - since >= drain_max):
+                        leaving = True
                         on_event("cutting", len(device.ptys))
                         notice = "wf was updated and is restarting: session ended"
                         break

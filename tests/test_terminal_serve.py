@@ -455,3 +455,42 @@ def test_installing_a_program_leaves_a_running_supervisord_alone(tmp_path, monke
     shutil.rmtree(home)
     assert restarted == [] and "already running" in how
     assert [argv[3:] for argv in calls] == [["pid"], ["reread"], ["update"]]
+
+
+def test_a_session_asked_for_while_waiting_to_restart_starts(monkeypatch):
+    """An update must not keep a new shell from starting for hours."""
+    monkeypatch.setattr("workflow.deploy.terminal_serve.UPDATE_POLL_SECONDS", 0.05)
+    started, out = [], []
+
+    async def go():
+        def attach(sio):
+            async def handler(sid, body):
+                # One running, so the restart waits on it.
+                return {"data": {"pending": [{"id": "s", "harness": "claude"}], "live": []}}
+            return handler
+
+        def on_started(sio):
+            async def handler(sid, body):
+                started.append(body["sessionId"])
+                if body["sessionId"] == "s":
+                    await asyncio.sleep(0.2)
+                    await sio.emit("terminal:spawn",
+                                   {"id": "t", "harness": "shell", "cols": 80, "rows": 24}, to=sid)
+            return handler
+
+        def got_output(sio):
+            async def handler(sid, body):
+                out.append((body["sessionId"], body["data"]))
+            return handler
+
+        runner, url = await start(fake_gateway(attach, {
+            "terminal:device:started": on_started, "terminal:device:output": got_output}))
+        await asyncio.wait_for(
+            serve(url, "tok", "w", "dev", overrides={"claude": "sleep 30"}, allow_shell=True,
+                  stop_when=lambda: True, drain_idle=1.0),
+            15)
+        await runner.cleanup()
+
+    asyncio.run(go())
+    assert started == ["s", "t"]
+    assert "may be ended" in "".join(d for sid, d in out if sid == "t")
