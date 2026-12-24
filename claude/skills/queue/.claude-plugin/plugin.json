@@ -1,0 +1,6 @@
+{
+  "name": "queue",
+  "version": "0.1.0",
+  "description": "/queue <task> lines up a task for when the current one is done, without interrupting it",
+  "types": "./types/index.d.ts"
+}
