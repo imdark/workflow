@@ -3378,6 +3378,22 @@ def unshelve(repo_path: str = typer.Option(None, help="Repository path")):
 
 
 
+def asks_project(claude_args) -> bool:
+    """Whether `wf ai` may ask which project its folder is in: a session to work in, at a terminal,
+    not a claude verb or flag that prints and ends (-p, --version, mcp list), nor inside a session
+    whose project is pinned already."""
+    import sys
+    from workflow.ai_providers.claude import prints_once, runs_command
+    from workflow.projects import session_project
+    if runs_command(claude_args) or prints_once(claude_args):
+        return False
+    if any(a in ("-v", "--version", "-h", "--help") for a in claude_args):
+        return False
+    if session_project():
+        return False
+    return all(s.isatty() for s in (sys.stdin, sys.stdout, sys.stderr))
+
+
 @app.command(context_settings={"allow_extra_args": True})
 def ai(
     ctx: typer.Context,
@@ -3442,6 +3458,12 @@ def ai(
         else:
             say(f"📁 No project's repository contains {os.getcwd()}; "
                 f"using the current project ({get_current_project() or 'none'})")
+    if session_project is None and asks_project(claude_args) and project_for_path(os.getcwd()) is None:
+        # A session at a terminal, in a folder no project has: which project it is in is asked.
+        from workflow.project_ask import ask_project
+        session_project = ask_project(os.getcwd(), get_current_project(), say=say)
+        if session_project:
+            say(f"📁 Project: {session_project}")
 
     # The Mac stays awake for as long as this command runs, so a session
     # left working is not cut off by sleep. `ai.caffeinate: false` in the wf
