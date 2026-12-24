@@ -11,7 +11,7 @@ import pytest
 
 from workflow.deploy import supervisor
 from workflow.deploy.terminal_serve import (
-    Device, HarnessRefused, NotesGraphMcp, harness_argv, serve)
+    Device, HarnessRefused, NotesGraphMcp, claude_launch, harness_argv, serve)
 
 
 # --- which command a harness runs ----------------------------------------------
@@ -132,6 +132,25 @@ def test_claude_gets_notesgraphs_tools_in_a_private_file_gone_after(tmp_path, mo
     assert '"https://ng.test/api/workspaces/ws1/mcp"' in out
     assert "Bearer tok" in out
     assert not config_path.parent.exists()
+
+
+def test_a_session_does_not_inherit_the_services_claude_account(monkeypatch):
+    """The service runs with the installing shell's CLAUDE_CONFIG_DIR, for its
+    jobs. A session is not one of them: a login made in it would land in that
+    account, whatever the session's project. It gets what a terminal would."""
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", "/the/services/account")
+    ev = run_session({"overrides": {"claude": "sh -c 'echo \"dir:[$CLAUDE_CONFIG_DIR]\"'"}},
+                     {"harness": "claude"})
+    assert "dir:[]" in output(ev)
+
+
+def test_wfs_claude_gets_the_account_of_the_project_its_folder_is_in(tmp_path, monkeypatch):
+    asked = []
+    monkeypatch.setattr("workflow.projects.project_for_path", lambda path: asked.append(path) or "work")
+    monkeypatch.setattr("workflow.session.apply_claude_env",
+                        lambda env, project=None: env.update({"CLAUDE_CONFIG_DIR": f"/{project}"}))
+    _, env = claude_launch(["claude"], tmp_path / "s", None, "/code/security")
+    assert asked == ["/code/security"] and env["CLAUDE_CONFIG_DIR"] == "/work"
 
 
 def test_an_overridden_claude_runs_as_written(tmp_path):

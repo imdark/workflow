@@ -138,17 +138,25 @@ class NotesGraphMcp:
                 "NOTESGRAPH_TOKEN": self.token}
 
 
+# What the service runs with for its own jobs (deploy/supervisor.py's CLAUDE_ENV) and
+# sessions do not inherit: each gets its project's, as it would in a terminal.
+SERVICE_ONLY_ENV = ("CLAUDE_CONFIG_DIR",)
+
+
 def claude_launch(argv: list, session_dir: Path,
-                  mcp: Optional[NotesGraphMcp]) -> tuple:
-    """Claude with NotesGraph's MCP tools and wf's Claude account.
+                  mcp: Optional[NotesGraphMcp], cwd: Optional[str] = None) -> tuple:
+    """Claude with NotesGraph's MCP tools and wf's Claude account: that of
+    the project whose repository holds `cwd`, else the current project's.
 
     Returns (argv, env). The MCP config carries the token, so it is written
     owner-only into the session's own folder, removed when the session ends.
     """
     from workflow.session import apply_claude_env
 
+    from workflow.projects import project_for_path
+
     env: dict = {}
-    apply_claude_env(env)
+    apply_claude_env(env, project_for_path(cwd) if cwd else None)
     if mcp:
         session_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         path = session_dir / "mcp.json"
@@ -254,7 +262,7 @@ class Device:
             self.backlog.pop(sid, None)
         return ended
 
-    def _launch(self, session: dict, sid: str) -> tuple:
+    def _launch(self, session: dict, sid: str, cwd: Optional[str] = None) -> tuple:
         """(argv, env, session_dir) for a session; raises if refused."""
         harness = session.get("harness", "shell")
         argv = harness_argv(harness, session.get("resume"), self.overrides,
@@ -269,7 +277,7 @@ class Device:
         # device owner's command, run as written.
         if own_claude:
             session_dir = self.sessions_dir / sid
-            argv, env = claude_launch(argv, session_dir, self.mcp)
+            argv, env = claude_launch(argv, session_dir, self.mcp, cwd)
             return argv, {**notes_env, **env}, session_dir
         return argv, notes_env, None
 
@@ -297,7 +305,7 @@ class Device:
         session_dir = None
         try:
             cwd = self._folder(session)
-            argv, env, session_dir = self._launch(session, sid)
+            argv, env, session_dir = self._launch(session, sid, cwd)
             pid, fd = pty.fork()
         except Exception as err:  # refused harness, fork failure
             if session_dir:
@@ -311,6 +319,10 @@ class Device:
             try:
                 if cwd:
                     os.chdir(cwd)
+                # The service's own Claude account (the installing shell's, for its jobs) is not the session's:
+                # a session has its project's, as a shell in a terminal would.
+                for key in SERVICE_ONLY_ENV:
+                    os.environ.pop(key, None)
                 os.environ.update(env)
                 os.environ["TERM"] = "xterm-256color"
                 os.environ[SESSION_ENV] = sid
