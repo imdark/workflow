@@ -444,6 +444,33 @@ wf agent jobs               # recent jobs and their outcomes
 usually needs no arguments. Ctrl-C stops it; a job already running is left to
 finish, and its lease lapses if the process dies.
 
+### Which Claude sign-in a run uses
+
+A task run `wf agent serve` starts (claude-code, workflow, research and
+profiled jobs) signs Claude Code in with an Anthropic API key whenever one is
+found, so it is billed to the API account and not to a Claude subscription.
+The key wins over the project's `/login` and over `CLAUDE_CODE_OAUTH_TOKEN`.
+Sessions you start yourself with `wf ai` never get it: they keep the Claude
+Code sign-in.
+
+```bash
+wf agent api-key set      # paste the key; it goes in the Keychain
+wf agent api-key status   # where task runs' key comes from, or "none"
+wf agent api-key clear
+```
+
+`ANTHROPIC_API_KEY` in the runner's own environment counts too, ahead of the
+Keychain. To go back to the subscription without removing the key:
+
+```yaml
+# ~/.wf/config.yaml
+agent:
+  api_key: false
+```
+
+The run's `cmd.json` loses the key when the run ends. Setup and teardown
+steps and the run's own tools never see it.
+
 ### Keeping a Mac awake during a run
 
 On a Mac, every job `wf agent serve` runs holds off sleep until it ends

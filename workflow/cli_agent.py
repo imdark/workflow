@@ -181,6 +181,33 @@ def agent_status():
     console.print(supervisor.status())
 
 
+@agent_app.command("api-key")
+def agent_api_key(action: str = typer.Argument("status", help="set, clear or status")):
+    """The Anthropic API key task runs sign in with (kept in the Keychain).
+
+    With one, every task run on this device is billed to the API, not to the
+    Claude subscription. `wf ai` sessions keep the Claude Code sign-in.
+    """
+    from workflow.config import load_effective_config
+    from workflow.deploy import api_key
+
+    if action == "set":
+        key = typer.prompt("Anthropic API key", hide_input=True).strip()
+        if not key.startswith("sk-ant-"):
+            console.print("❌ That doesn't look like an Anthropic API key (sk-ant-...).")
+            raise typer.Exit(1)
+        api_key.store_key(key)
+        console.print("✅ Saved. Task runs use it from their next start; `wf ai` sessions don't.")
+    elif action == "clear":
+        cleared = api_key.clear_key()
+        console.print("✅ Removed from the Keychain." if cleared else "No key in the Keychain.")
+    elif action == "status":
+        console.print(f"Task runs sign in with: {api_key.key_source(load_effective_config())}")
+    else:
+        console.print("❌ Use set, clear or status.")
+        raise typer.Exit(2)
+
+
 @agent_app.command("jobs")
 def agent_jobs(
     device: Optional[str] = typer.Option(None, "--device", "-d"),
