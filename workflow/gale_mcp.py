@@ -10,11 +10,14 @@ Registered on wf's ``wf-tools`` MCP server by ``register``.
 """
 
 import base64
+import html as html_text
 import json
 import asyncio
 import threading
+import time
 from pathlib import Path
 from typing import Annotated, Callable, Optional
+from urllib.parse import quote, unquote
 
 # How long a Gale has to answer. (It answers as soon as it has done what
 # was asked; what it shows may take longer to load.)
@@ -141,6 +144,116 @@ def _said(fn) -> str:
         return f"Error: {err}"
 
 
+# How long a widget's page is given to load before Gale is asked what it takes the page for.
+WIDGET_SETTLE = 1.5
+
+NOT_A_WIDGET = (
+    "Gale shows this page but does not take it for a widget, so its gale: links do NOTHING when pressed. "
+    "(Known in a Gale whose settings folder has a space in its path, as on a Mac: the page's address comes "
+    "back with %20 and no longer matches the widgets folder.) Do not hand the person this button: tell them, "
+    "and give them the command to run in a terminal."
+)
+
+
+def not_a_widget(state: dict, file: str) -> bool:
+    """Whether Gale shows the widget `file` in a tab that it takes for a plain page.
+
+    Only a widget's page may ask Gale for anything: a `gale:` link in a plain page is pressed and nothing happens."""
+    tabs = (state.get("result") or {}).get("tabs") or []
+    return any(tab.get("kind") != "widget" for tab in tabs if unquote(tab.get("at") or "") == f"file://{file}")
+
+
+def put_widget(use, title: str, html: str, side: Optional[str], gale: Optional[str]) -> dict:
+    """Put the widget in Gale; if its page asks Gale for things, look that Gale will listen, and say so if not."""
+    made = use.call("widget", {"title": title, "html": html, "side": side}, gale)
+    file = (made.get("result") or {}).get("file")
+    if file and "gale:" in html:
+        time.sleep(WIDGET_SETTLE)
+        try:
+            state = use.call("state", {}, gale)
+        except Exception:  # (The widget is there; only the look at it failed.)
+            return made
+        if not_a_widget(state, file):
+            made["warning"] = NOT_A_WIDGET
+    return made
+
+
+# A button's colours: its face, its edge, its face under the pointer, and while pressed. (White words read on all four.)
+BUTTON_COLORS = {
+    "red": ("#c62828", "#ff8a80", "#d32f2f", "#8e0000"),
+    "green": ("#2e7d32", "#a5d6a7", "#388e3c", "#1b5e20"),
+    "blue": ("#1565c0", "#90caf9", "#1976d2", "#0d47a1"),
+    "grey": ("#424242", "#9e9e9e", "#616161", "#212121"),
+}
+
+
+def run_link(cmd: str, on: Optional[str] = None, cwd: Optional[str] = None) -> str:
+    """The `gale:run` link that has Gale run `cmd` when a widget's person presses it.
+
+    Every value is escaped whole (a space as %20, a + as %2B): Gale reads a bare + back as a space."""
+    fields = [("cmd", cmd), ("on", on), ("cwd", cwd)]
+    return "gale:run?" + "&".join(f"{key}={quote(value, safe='')}" for key, value in fields if value)
+
+
+def button_page(title: str, label: str, cmd: str, note: Optional[str] = None, color: str = "grey",
+                on: Optional[str] = None, cwd: Optional[str] = None) -> str:
+    """A widget's page that is one button: the whole page is the link, so it cannot be missed in a small pane."""
+    label, cmd = label.strip(), cmd.strip()
+    if not label:
+        raise ValueError("a button needs the words on it (label)")
+    if not cmd:
+        raise ValueError("a button needs the command a press runs (cmd)")
+    if "\n" in cmd or "\r" in cmd:
+        # (Gale types the command into a shell and presses Enter: a second line would be run as its own command.)
+        raise ValueError("the command must be one line: join its steps with && or ; or put them in a script")
+    if color not in BUTTON_COLORS:
+        raise ValueError(f"color must be one of {', '.join(BUTTON_COLORS)}, not {color}")
+    face, edge, over, down = BUTTON_COLORS[color]
+    said = html_text.escape
+    # The words fill the pane's width whatever their length: fewer letters, bigger letters.
+    wide = max(4.0, min(14.0, 130.0 / max(len(label), 6)))
+    under = f'<span class="note">{said(note.strip())}</span>' if note and note.strip() else ""
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{said(title)}</title>
+<style>
+  html, body {{ height: 100%; margin: 0; background: #121212; }}
+  body {{ display: flex; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }}
+  a#go {{
+    flex: 1; margin: 8px; border-radius: 12px; text-decoration: none; cursor: pointer;
+    display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center;
+    background: {face}; color: #fff; border: 2px solid {edge}; user-select: none; -webkit-user-select: none;
+  }}
+  a#go:hover {{ background: {over}; }}
+  a#go:active {{ background: {down}; }}
+  a#go:focus-visible {{ outline: 3px solid #fff; outline-offset: 2px; }}
+  .label {{ font-weight: 800; letter-spacing: 0.04em; line-height: 1.05; padding: 0 8px;
+            font-size: clamp(18px, min(30vh, {wide:.1f}vw), 96px); }}
+  .note, .pressed {{ margin-top: 0.5em; padding: 0 10px; font-size: clamp(11px, min(9vh, 3.6vw), 18px); }}
+  .pressed {{ font-weight: 600; min-height: 1.2em; }}
+</style>
+</head>
+<body>
+  <a id="go" href="{said(run_link(cmd, on, cwd), quote=True)}">
+    <span class="label">{said(label)}</span>
+    {under}
+    <span class="pressed" id="pressed"></span>
+  </a>
+  <script>
+    // (Only the line under the button changes here: the link itself does the work.)
+    document.getElementById("go").addEventListener("click", function () {{
+      document.getElementById("pressed").textContent =
+        "Pressed at " + new Date().toLocaleTimeString() + ": the terminal shows what it said.";
+    }});
+  </script>
+</body>
+</html>
+"""
+
+
 def register(mcp, link: Optional[GaleLink] = None) -> None:
     """Add the Gale tools to `mcp`."""
     use = link or _link
@@ -186,8 +299,44 @@ def register(mcp, link: Optional[GaleLink] = None) -> None:
         - `gale:run?cmd=<command>&on=<machine>&cwd=<folder>`: run a shell command in
           a terminal the person can see. Without `on`, on the Mac Gale runs it in its
           own terminal; on a phone, `on` names the machine (gale_state lists them).
-        Escape values in the link (e.g. encodeURIComponent)."""
-        return _said(lambda: use.call("widget", {"title": title, "html": html, "side": side}, gale))
+        Escape values in the link (e.g. encodeURIComponent).
+        For a widget that is just one button running one command, use gale_button.
+        Read the answer: a `warning` in it means its links will do nothing."""
+        return _said(lambda: put_widget(use, title, html, side, gale))
+
+    @mcp.tool()
+    def gale_button(
+        title: Annotated[str, "The widget's name, on its tab: the same title again replaces it where it is"],
+        label: Annotated[str, "The words on the button, a few at most (e.g. STOP ARMS)"],
+        cmd: Annotated[str, "The shell command one press runs: one line, needing no typed answer"],
+        note: Annotated[Optional[str], "One line under the label: what a press does"] = None,
+        color: Annotated[str, "red (a stop), green, blue or grey"] = "grey",
+        on: Annotated[Optional[str], "The machine to run it on (gale_state lists them): for a phone, or "
+                                     "another machine. On a Mac leave it out"] = None,
+        cwd: Annotated[Optional[str], "A folder to run it in (default: where the terminal starts)"] = None,
+        side: Side = None,
+        gale: GaleName = None,
+    ) -> str:
+        """Put a button in Gale: a widget whose whole page is one button.
+
+        One press runs `cmd` at once, with no question asked. On a Mac, Gale opens a new
+        terminal under the text and types the command into its shell, so the person sees
+        what it says. That shell has to start first (about a second), and has the person's
+        own PATH. The command is not shown on the button: say what a press does in `note`.
+
+        Before making one:
+        - Run the exact command yourself, in a shell on that machine, and read what it says.
+        - It must need no typed answer. One that stops at a prompt (an ssh password, a
+          "sure?") looks pressed and does nothing: give it a key, sshpass, or -y.
+        - What is in `cmd` is kept as written in the widget's file on that machine (the
+          tool's answer names it). Tell the person if it holds a password.
+        - You cannot press it. Ask the person to press it once, at a moment when that does
+          no harm, and say what the terminal showed.
+        With `side` it opens beside the pane in front (often half of it: gale_state, then
+        gale_resize). For more than one button, or a press that should ask first, write the
+        page with gale_widget.
+        Read the answer: a `warning` in it means a press will do nothing."""
+        return _said(lambda: put_widget(use, title, button_page(title, label, cmd, note, color, on, cwd), side, gale))
 
     @mcp.tool()
     def gale_resize(
