@@ -84,7 +84,7 @@ def _reader(stream, lines: "queue.Queue") -> None:
 
 def run_automation(payload: dict, secrets: Optional[dict] = None,
                    on_tick: Optional[Callable[[str], bool]] = None,
-                   node: Optional[str] = None) -> str:
+                   node: Optional[str] = None, caffeinate: bool = False) -> str:
     """Run the code to its end; returns its output as JSON ("" for none).
 
     `on_tick` gets the log text written since its last call, every couple
@@ -119,6 +119,10 @@ def run_automation(payload: dict, secrets: Optional[dict] = None,
         # a shell automation started too.
         start_new_session=True,
     )
+    if caffeinate:
+        # Until the code's process exits; what it starts runs inside that.
+        from workflow.deploy.job_exec import keep_awake
+        keep_awake(process.pid)
     process.stdin.write(json.dumps({
         "code": code,
         "input": payload.get("input"),

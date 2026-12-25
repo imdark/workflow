@@ -327,22 +327,16 @@ def command_argv(job: "Job", config: dict) -> list:
     return ["sh", "-c", command]
 
 
-def keep_awake(config: dict, job_dir: Path) -> bool:
-    """Whether a run holds off sleep while it runs, on a Mac with `caffeinate`.
+def keep_awake(config: dict) -> bool:
+    """Whether a job holds off sleep while it runs, on a Mac with `caffeinate`.
 
-    A prestart automation asks for it per job with the keep_awake action
-    (workflow/actions/keep_awake.py), which leaves a mark in the job's
-    directory. `agent.caffeinate` in the wf config overrides that: true for
-    every run, false for none.
+    Every job does, agent runs and automations alike, unless
+    `agent.caffeinate: false` in the wf config turns it off. (The keep_awake
+    action's mark, from a prestart automation, is no longer needed.)
     """
-    from workflow.actions.keep_awake import MARKER
-
     if sys.platform != "darwin" or shutil.which("caffeinate") is None:
         return False
-    setting = (config.get("agent") or {}).get("caffeinate")
-    if setting is not None:
-        return bool(setting)
-    return (job_dir / MARKER).exists()
+    return bool((config.get("agent") or {}).get("caffeinate", True))
 
 # Appended to Claude Code's own system prompt for a claude-code job. The
 # point is that the agent asks rather than guesses, and that each answer is
@@ -1401,7 +1395,7 @@ def run_job(job: Job, config: Optional[dict] = None, timeout: Optional[int] = No
              **({"work": job.work} if job.work is not None else {}),
              **({"route": route_line(model_route(job))}
                 if "--model" in argv and model_route(job) else {}),
-             **({"caffeinate": True} if keep_awake(config, job_dir) else {}),
+             **({"caffeinate": True} if keep_awake(config) else {}),
              # What its checkpoints name it by.
              "job": {"id": job.id, "agentId": job.agent_id, "agentName": job.agent_name,
                      "title": job.title, "model": job.model,
@@ -1544,13 +1538,14 @@ class _Reporter:
         return (job or {}).get("status") == "cancelled"
 
 
-def _run_automation(client: JobClient, job: Job, emit) -> bool:
+def _run_automation(client: JobClient, job: Job, config, emit) -> bool:
     """Run an automation job's code and report how it ended."""
     emit("claimed", job, "")
     reporter = _Reporter(client, job.id, None)
     try:
         result = automations.run_automation(job.payload or {}, job.secrets,
-                                             on_tick=reporter)
+                                             on_tick=reporter,
+                                             caffeinate=keep_awake(config or {}))
         client.report(job.id, status="done", result=result,
                       **({"logAppend": reporter.pending} if reporter.pending else {}))
         emit("done", job)
@@ -1570,7 +1565,7 @@ def _run_automation(client: JobClient, job: Job, emit) -> bool:
 def _run_claimed(client: JobClient, job: Job, config, emit) -> bool:
     """Run a claimed job and report how it ended. True if it finished."""
     if job.kind == "automation":
-        return _run_automation(client, job, emit)
+        return _run_automation(client, job, config, emit)
     session = tmux_session_name(job.id) if shutil.which("tmux") else None
     emit("claimed", job, session or "")
     reporter = _Reporter(client, job.id, session)
