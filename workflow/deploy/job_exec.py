@@ -17,6 +17,7 @@ Files in <job-dir>:
                  "route"?: the line saying which model and effort the
                      server picked for it,
                  "caffeinate"?: true to keep the Mac awake while it runs,
+                     setup and teardown included,
                  "job"?: {...what the checkpoint manifest names it by}}
     log.txt      the transcript, appended as the run goes
     result.json  {"result": str, "steps": int, "error": str|null,
@@ -289,6 +290,9 @@ def run(job_dir: Path, out: TextIO = sys.stdout) -> int:
     stop = _StopHandler()
     stop.install()
     proc = None
+    if spec.get("caffeinate"):
+        # This process, not the agent's: setup and teardown steps count too.
+        keep_awake(os.getpid())
 
     with open(job_dir / "log.txt", "a", encoding="utf-8") as log:
         narrator = Narrator(out, log, cwd or os.getcwd())
@@ -365,8 +369,6 @@ def run(job_dir: Path, out: TextIO = sys.stdout) -> int:
                 text=True, bufsize=1, env={**os.environ, **extra_env},
                 cwd=cwd,
             )
-            if spec.get("caffeinate"):
-                keep_awake(proc.pid)
             for line in proc.stdout:
                 narrator.feed(line)
                 checkpoints.note_session(narrator.session_id)

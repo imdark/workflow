@@ -7,6 +7,7 @@ outcome, and a failing job never takes the loop down.
 
 import io
 import json
+import os
 
 import pytest
 
@@ -704,23 +705,33 @@ def test_an_unchanged_run_reports_no_changes_key(fake_provider):
     assert "changes" not in outcome
 
 
-@pytest.mark.parametrize("platform, on_path, agent, marked, expected", [
-    ("darwin", True, {}, False, False),
-    ("darwin", True, {}, True, True),
-    ("darwin", True, {"caffeinate": True}, False, True),
-    ("darwin", True, {"caffeinate": False}, True, False),
-    ("darwin", False, {}, True, False),
-    ("linux", True, {"caffeinate": True}, True, False),
+@pytest.mark.parametrize("platform, on_path, agent, expected", [
+    ("darwin", True, {}, True),
+    ("darwin", True, {"caffeinate": True}, True),
+    ("darwin", True, {"caffeinate": False}, False),
+    ("darwin", False, {}, False),
+    ("linux", True, {}, False),
 ])
-def test_a_run_keeps_a_mac_awake_when_an_automation_or_the_config_asks(
-        tmp_path, monkeypatch, platform, on_path, agent, marked, expected):
+def test_every_job_keeps_a_mac_awake_unless_the_config_says_not_to(
+        monkeypatch, platform, on_path, agent, expected):
     from workflow.deploy import jobs
 
     monkeypatch.setattr(jobs.sys, "platform", platform)
     monkeypatch.setattr(jobs.shutil, "which", lambda name: "/usr/bin/caffeinate" if on_path else None)
-    if marked:
-        (tmp_path / "keep-awake").touch()
-    assert jobs.keep_awake({"agent": agent}, tmp_path) is expected
+    assert jobs.keep_awake({"agent": agent}) is expected
+
+
+def test_an_automation_job_is_caffeinated_for_its_process(monkeypatch):
+    import sys
+    from workflow.deploy import automations, job_exec
+
+    watched = []
+    monkeypatch.setattr(job_exec, "keep_awake", watched.append)
+    payload = {"code": "actions:\n  - id: hi\n    type: custom_command\n    command: \"true\"\n", "runtime": "actions"}
+    automations.run_automation(payload, caffeinate=True)
+    assert len(watched) == 1 and isinstance(watched[0], int)
+    automations.run_automation(payload, caffeinate=False)
+    assert len(watched) == 1
 
 
 def test_the_keep_awake_action_marks_the_prestart_hooks_job(tmp_path, monkeypatch):
@@ -744,7 +755,7 @@ def test_the_keep_awake_action_needs_a_job(tmp_path, monkeypatch, job):
     assert list(tmp_path.iterdir()) == []
 
 
-def test_a_caffeinated_run_watches_the_providers_pid(tmp_path, monkeypatch):
+def test_a_caffeinated_run_holds_off_sleep_for_its_whole_life(tmp_path, monkeypatch):
     import sys
     from workflow.deploy import job_exec
 
@@ -754,4 +765,4 @@ def test_a_caffeinated_run_watches_the_providers_pid(tmp_path, monkeypatch):
     monkeypatch.setattr(job_exec, "keep_awake", watched.append)
     monkeypatch.setattr(job_exec, "run_base", lambda *a: None)
     job_exec.run(tmp_path, out=io.StringIO())
-    assert len(watched) == 1 and isinstance(watched[0], int)
+    assert watched == [os.getpid()]

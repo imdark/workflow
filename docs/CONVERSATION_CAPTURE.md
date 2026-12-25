@@ -446,28 +446,21 @@ finish, and its lease lapses if the process dies.
 
 ### Keeping a Mac awake during a run
 
-A `prestart` automation can keep the Mac awake while an agent run goes on,
-with the `keep_awake` action. Create it in NotesGraph with the **actions**
-runtime, a **hook: prestart** trigger, and deploy it to the Mac the agent
-runs on:
-
-```yaml
-actions:
-  - id: awake
-    type: keep_awake
-```
-
-It marks the job it was started for; when that job runs on this device, the
-run holds off sleep (`caffeinate -ims -w` on the agent's process) until the
-agent exits, however it ends. Add a trigger filter (`agentId`, ...) to do it
-for some agents only. To decide on the device instead, `agent.caffeinate`
-overrides any automation: `true` for every run, `false` for none.
+On a Mac, every job `wf agent serve` runs holds off sleep until it ends
+(`caffeinate -ims -w`): an agent run from its setup steps to its teardown,
+and an automation for as long as its code runs, commands it starts included.
+To turn it off on a device:
 
 ```yaml
 # ~/.wf/config.yaml
 agent:
-  caffeinate: true
+  caffeinate: false
 ```
+
+caffeinate can't stop the sleep that closing the lid causes on battery
+(clamshell sleep): plug the Mac in, or leave the lid open, for a run that
+must go on. The `keep_awake` action, which a `prestart` automation used to
+ask for this per job, still works but is no longer needed.
 
 `wf ai` does the same for an interactive session: the Mac stays awake until
 the command exits. `ai.caffeinate: false` turns that off.
