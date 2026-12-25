@@ -39,6 +39,7 @@ from pathlib import Path
 from typing import Optional, TextIO
 
 from workflow.deploy.checkpoint import Checkpointer, run_base
+from workflow.deploy.api_key import ENV_VAR as API_KEY_ENV, agent_env
 from workflow.deploy.profile_automation import (SECRET_ENV, TOOLS_FILE, handed_over,
                                                 kill_running, retarget_tools, run_steps,
                                                 write_private)
@@ -234,7 +235,7 @@ def _end_agent(proc: Optional[subprocess.Popen]) -> None:
 
 def _scrub(job_dir: Path) -> None:
     """Once the run is over: the tools' spec goes, and cmd.json keeps no
-    token a step was given."""
+    token a step was given, nor the API key the agent ran on."""
     (job_dir / TOOLS_FILE).unlink(missing_ok=True)
     path = job_dir / "cmd.json"
     try:
@@ -242,9 +243,11 @@ def _scrub(job_dir: Path) -> None:
     except (OSError, ValueError):
         return
     env = (spec.get("automation") or {}).get("env") or {}
-    if any(key in env for key in SECRET_ENV):
+    agent = spec.get("env") or {}
+    if any(key in env for key in SECRET_ENV) or API_KEY_ENV in agent:
         for key in SECRET_ENV:
             env.pop(key, None)
+        agent.pop(API_KEY_ENV, None)
         write_private(path, spec)
 
 
@@ -366,7 +369,7 @@ def run(job_dir: Path, out: TextIO = sys.stdout) -> int:
                 raise _Stopped()
             proc = subprocess.Popen(
                 argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                text=True, bufsize=1, env={**os.environ, **extra_env},
+                text=True, bufsize=1, env=agent_env(dict(os.environ), extra_env),
                 cwd=cwd,
             )
             for line in proc.stdout:

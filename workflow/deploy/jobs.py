@@ -1383,6 +1383,13 @@ def run_job(job: Job, config: Optional[dict] = None, timeout: Optional[int] = No
             env.update(claude_env)
         else:
             provider, argv = _provider_argv(job, config)
+        if claude_job:
+            # Task runs are billed to the API key when there is one (it
+            # wins over the subscription); wf ai sessions never get it.
+            from workflow.deploy.api_key import ENV_VAR, task_api_key
+            api_key = task_api_key(config)
+            if api_key:
+                env[ENV_VAR] = api_key
         from workflow.deploy.profile_automation import write_private
         # Owner-only: its env and a profile's steps carry tokens.
         write_private(job_dir / "cmd.json", (

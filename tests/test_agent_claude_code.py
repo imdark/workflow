@@ -1143,3 +1143,25 @@ def test_the_profiles_skills_are_fetched_and_loaded_as_a_plugin(tmp_path):
     assert (plugin / "skills" / "investigate" / "SKILL.md").read_text().endswith("structure.")
     assert not (plugin / "skills" / "gone").exists()
     assert json.loads((plugin / ".claude-plugin" / "plugin.json").read_text())["name"] == "notesgraph-skills"
+
+
+@pytest.mark.parametrize("config, key, expected", [
+    ({}, "sk-ant-test", "sk-ant-test"),
+    ({"agent": {"api_key": False}}, "sk-ant-test", None),
+    ({}, None, None),
+])
+def test_a_task_run_signs_in_with_the_api_key(tmp_path, monkeypatch, started, config, key, expected):
+    """Task runs are billed to the API key when there is one; the run's
+    cmd.json loses it once the run is over."""
+    from workflow.deploy import api_key, job_exec
+
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.setattr(api_key, "stored_key", lambda: key)
+    monkeypatch.setattr("workflow.deploy.jobs._watch",
+                        lambda *a: {"result": "", "steps": 1, "session": None})
+    run_job(job(model="workflow"), config=config, use_tmux=False, client=client())
+
+    path = tmp_path / "job-1234abcd" / "cmd.json"
+    assert json.loads(path.read_text())["env"].get("ANTHROPIC_API_KEY") == expected
+    job_exec._scrub(path.parent)
+    assert "ANTHROPIC_API_KEY" not in json.loads(path.read_text())["env"]
