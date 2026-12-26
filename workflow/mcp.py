@@ -150,6 +150,7 @@ def create_task(
     title: Annotated[str, "Task title"],
     description: Annotated[str, "What and why"] = "",
     project: Annotated[str, "wf project to file it in (optional, defaults to the session's)"] = None,
+    start: Annotated[bool, "True when you will work on it yourself now: it is marked in progress"] = False,
 ) -> str:
     """Create a task in the project's own backend, as `wf task create` does, and list it under the project in
     today's NotesGraph journal when called from a wf ai session"""
@@ -161,6 +162,8 @@ def create_task(
     command += ["task", "create", title, "--description", description]
     if project:
         command += ["--project", project]
+    if start:
+        command.append("--start")
     try:
         result = subprocess.run(command, capture_output=True, text=True, timeout=120)
     except (OSError, subprocess.SubprocessError) as e:
