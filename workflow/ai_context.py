@@ -5,6 +5,7 @@ from workflow.recall import memory_block
 from workflow.git_utils import get_repo
 from workflow.rag import get_rag
 from workflow.config import load_config
+from workflow.own_module import module_args
 
 
 def get_ai_instructions(issue, repo_path=None):
@@ -227,7 +228,7 @@ def wf_tools_server() -> Optional[dict]:
         import workflow.mcp  # noqa: F401  (same interpreter the server runs on)
     except Exception:
         return None
-    return {"type": "stdio", "command": sys.executable, "args": ["-m", "workflow.mcp"]}
+    return {"type": "stdio", "command": sys.executable, "args": module_args("workflow.mcp")}
 
 
 def wf_tools_section(task_key: str) -> str:

@@ -254,7 +254,7 @@ def test_claude_gets_the_automation_server_when_there_are_tools(tmp_path):
     argv, _ = claude_code_argv(job(model="video-editor", profile=VIDEO_PROFILE), "go", tmp_path, client(),
                                tools_spec=tools_file)
     servers = json.loads((tmp_path / "mcp.json").read_text())["mcpServers"]
-    assert servers["automation"]["args"] == ["-m", "workflow.deploy.automation_mcp"]
+    assert servers["automation"]["args"][1:] == ["-m", "workflow.deploy.automation_mcp"]
     assert servers["automation"]["env"] == {"NG_AUTOMATION_TOOLS": str(tools_file)}
     assert servers["automation"]["command"] == sys.executable
     allowed = next(a for a in argv if a.startswith("--allowedTools="))

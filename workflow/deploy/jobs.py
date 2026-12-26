@@ -35,9 +35,11 @@ from typing import Callable, Optional
 
 from workflow.deploy import automations, checkpoint
 from workflow.deploy.notes import NotesReader
+from workflow.deploy.push_guard import TIMEOUT_SECONDS as PUSH_TIMEOUT_SECONDS
 from workflow.deploy.registry.notesgraph import NotesGraphError, load_token
 from workflow.deploy.repo_config import (repo_instructions, repo_plugin, secret_denies,
                                          subagent_repo_note, without_grants)
+from workflow.own_module import module_args
 from workflow.rules_scope import SCOPED_SENTENCE, filter_rules, has_kept_scope
 
 # How long a claim is held before another runner may take the job. Renewed
@@ -704,21 +706,27 @@ def run_settings(mcp_path: Path, rules: str = "", session_context: str = "",
     Steering, always: hooks that hand the agent what the person sends the run
     from NotesGraph while it works, after each tool call and when it is about
     to stop (see steer_hook.py). Also always: a PreToolUse hook that refuses
-    WebFetch to a site that already failed twice in the run (fetch_guard.py).
+    WebFetch to a site that already failed twice in the run (fetch_guard.py),
+    and one that asks the person before a push of files that run by
+    themselves, such as CI workflows and Claude hooks (push_guard.py).
     Always, a SubagentStart hook tells every subagent to commit as it goes,
     and with `rules` gives it them too (see subagent_prompt). With
     `session_context` (a task run's code map), a SessionStart hook adds it
     to the conversation. With `work` (a plan step's, see plan_work), a
     PreToolUse hook refuses an edit outside the paths the step may change.
     """
-    command = " ".join(shlex.quote(part) for part in
-                       (sys.executable, "-m", "workflow.deploy.steer_hook", str(mcp_path)))
+    command = shlex.join([sys.executable, *module_args("workflow.deploy.steer_hook", str(mcp_path))])
     hook = [{"hooks": [{"type": "command", "command": command, "timeout": 30}]}]
-    guard = " ".join(shlex.quote(part) for part in
-                     (sys.executable, "-m", "workflow.deploy.fetch_guard"))
+    guard = shlex.join([sys.executable, *module_args("workflow.deploy.fetch_guard")])
+    push = shlex.join([sys.executable, *module_args("workflow.deploy.push_guard", str(mcp_path))])
     hooks = {"PostToolUse": hook, "Stop": hook,
              "PreToolUse": [{"matcher": "WebFetch",
-                             "hooks": [{"type": "command", "command": guard, "timeout": 10}]}]}
+                             "hooks": [{"type": "command", "command": guard, "timeout": 10}]},
+                            # Waits for the person's answer. One that fails or runs
+                            # out of time refuses the command, not the other way round.
+                            {"matcher": "Bash",
+                             "hooks": [{"type": "command", "command": push,
+                                        "timeout": PUSH_TIMEOUT_SECONDS, "onFailure": "block"}]}]}
     job_dir = mcp_path.parent
     if work is not None:
         from workflow.deploy.plan_work import hook_settings
@@ -809,7 +817,7 @@ def claude_code_argv(job: Job, prompt: str, job_dir: Path,
         "automation": {
             "type": "stdio",
             "command": sys.executable,
-            "args": ["-m", "workflow.deploy.automation_mcp"],
+            "args": module_args("workflow.deploy.automation_mcp"),
             "env": {"NG_AUTOMATION_TOOLS": str(tools_spec)},
         },
     } if tools_spec else {}
@@ -823,7 +831,7 @@ def claude_code_argv(job: Job, prompt: str, job_dir: Path,
         "run": {
             "type": "stdio",
             "command": sys.executable,
-            "args": ["-m", "workflow.deploy.agent_mcp"],
+            "args": module_args("workflow.deploy.agent_mcp"),
             "env": {"NG_URL": client.url, "NG_WORKSPACE": client.workspace,
                     "NG_JOB": job.id, "NG_TOKEN": client.token or "",
                     "NG_JOB_DIR": str(job_dir)},

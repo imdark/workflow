@@ -56,7 +56,8 @@ def test_the_settings_run_the_hook_at_those_moments():
     hooks = hook_settings("/py")["hooks"]
     assert set(hooks) == {"UserPromptSubmit", "PreToolUse", "PostToolUse", "Notification", "Stop"}
     assert hooks["PreToolUse"][0]["matcher"] == "AskUserQuestion"
-    assert hooks["Stop"][0]["hooks"][0]["command"] == "/py -m workflow.ai_state"
+    command = hooks["Stop"][0]["hooks"][0]["command"]
+    assert command.startswith("/py -") and command.endswith(" -m workflow.ai_state")
 
 
 class FakeClient:

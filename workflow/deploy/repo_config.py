@@ -91,6 +91,22 @@ def without_grants(text: str, fields: Iterable[str] = SKILL_FIELDS) -> str:
     return "\n".join(["---", *lines, "---", ""]) + body
 
 
+def only_describes(text: str) -> bool:
+    """Whether a skill's file grants no tools and runs no command: what
+    without_grants would take out of its header isn't there, nor a !`command`."""
+    if "!`" in text or "```!" in text:
+        return False
+    text = text.removeprefix("\ufeff")
+    found = _HEADER.match(text)
+    if not found:
+        return not text.lstrip("\ufeff").startswith("---")
+    try:
+        data = yaml.safe_load(found.group(1))
+    except yaml.YAMLError:
+        return False
+    return data is None or isinstance(data, dict) and set(data) <= set(SKILL_FIELDS)
+
+
 def _top(workdir: Path) -> Optional[Path]:
     found = subprocess.run(["git", "-C", str(workdir), "rev-parse", "--show-toplevel"],
                            capture_output=True, text=True)

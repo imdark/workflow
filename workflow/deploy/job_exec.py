@@ -43,7 +43,7 @@ from workflow.deploy.api_key import ENV_VAR as API_KEY_ENV, agent_env
 from workflow.deploy.profile_automation import (SECRET_ENV, TOOLS_FILE, handed_over,
                                                 kill_running, retarget_tools, run_steps,
                                                 write_private)
-from workflow.deploy import plan_work
+from workflow.deploy import plan_work, push_guard
 from workflow.deploy.run_changes import ChangeRecorder, git_changes
 
 # How long a finished session stays open for someone to read. The runner
@@ -393,7 +393,7 @@ def run(job_dir: Path, out: TextIO = sys.stdout) -> int:
             # Teardown must not run under an agent still writing there.
             _end_agent(proc)
             if work and not stop.requested:
-                _hand_on(work, cwd or os.getcwd(), narrator, code)
+                _hand_on(work, cwd or os.getcwd(), narrator, code, job_dir)
             if automation.get("teardown"):
                 # However the run ended; a failing teardown is said, not fatal.
                 try:
@@ -442,14 +442,19 @@ def run(job_dir: Path, out: TextIO = sys.stdout) -> int:
     return code
 
 
-def _hand_on(work, cwd: str, narrator, code: int) -> None:
+def _hand_on(work, cwd: str, narrator, code: int, job_dir: Path) -> None:
     """A plan step's work, left where the next step finds it: what the agent
     left uncommitted is committed (the run's changes count commits), and the
-    branch of a run that ended well is pushed. A push that fails fails the
-    run: the step would be marked done with work nobody else can get."""
+    branch of a run that ended well is pushed, once the person agrees where
+    push_guard has to ask. A push that fails fails the run: the step would be
+    marked done with work nobody else can get."""
     try:
         plan_work.commit_leftovers(cwd, work, narrator.say)
         if code == 0 and not narrator.error:
+            if work.branch:
+                held = push_guard.refusal([push_guard.Push(Path(cwd), [])], False, job_dir / "mcp.json")
+                if held:
+                    raise plan_work.WorkError(held)
             plan_work.push(cwd, work, narrator.say)
     except plan_work.WorkError as e:
         narrator.error = str(e)
