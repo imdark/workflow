@@ -47,6 +47,11 @@ SEPARATORS = "();<>|&\n"
 READERS = {"cd", "echo", "printf", "tail", "head", "cat", "grep", "rg", "tee", "true", "sleep", "pwd"}
 GIT_READERS = {"push", "fetch", "status", "log", "diff", "show", "rev-parse", "remote", "branch"}
 SKILL_DOCS = {".md", ".txt", ".png", ".jpg", ".jpeg", ".gif", ".webp"}
+PUSH_WORDS = re.compile(r"\bgit\b.*\bpush\b|\bwf\b.*\bdone\b|\bgh\b.*\bpr\b.*\bcreate\b|task-git\.sh")
+
+
+class GitError(Exception):
+    """git couldn't say what a push changes."""
 
 
 class Push(NamedTuple):
@@ -93,16 +98,21 @@ def _git_command(words: List[str]) -> tuple:
 
 def pushes(command: str, cwd: Path) -> tuple:
     """(the pushes in a command line, whether it may also commit)."""
+    found: List[Push] = []
+    commits = False
+    # $(...) is a command line of its own, and one word of this one.
+    while inner := re.search(r"\$\(([^()]*)\)", command):
+        nested, more = pushes(inner.group(1), cwd)
+        found += nested
+        commits |= bool(nested) and more
+        command = command[:inner.start()] + "$_" + command[inner.end():]
     try:
         parts = _simple_commands(command)
     except ValueError:  # an unclosed quote: go by the words
-        parts = [[word] for word in re.findall(r"\bgit\b.*\bpush\b", command)]
-        return ([Push(cwd, [])] if parts else []), True
-    found: List[Push] = []
-    commits = False
+        return (found + [Push(cwd, [])] if PUSH_WORDS.search(command) else found), True
     for words in parts:
         name = PurePosixPath(words[0]).name
-        if name == "cd" and len(words) > 1:
+        if name in ("cd", "pushd") and len(words) > 1:
             cwd = cwd / os.path.expanduser(words[-1])
         commits |= not (name in READERS or name == "git" and _git_command(words[1:])[0] in GIT_READERS
                         or name == "gh")
@@ -143,8 +153,12 @@ def _git(folder: Path, *args: str) -> Optional[bytes]:
     return done.stdout if done.returncode == 0 else None
 
 
-def _names(output: Optional[bytes]) -> List[str]:
-    return [os.fsdecode(name) for name in (output or b"").split(b"\0") if name]
+def _names(top: Path, *args: str) -> List[str]:
+    """The paths a git command lists (with its -z)."""
+    output = _git(top, *args)
+    if output is None:
+        raise GitError(f"git {args[0]} failed in {top}")
+    return [os.fsdecode(name) for name in output.split(b"\0") if name]
 
 
 def _base(top: Path, ref: str) -> str:
@@ -167,8 +181,9 @@ def _blob_id(path: Path) -> str:
 
 def runs_by_itself(path: str) -> bool:
     """Whether a file at `path` is run by CI, Claude Code or an editor without anyone starting it."""
-    parts = PurePosixPath(path).parts
-    return (".claude" in parts[:-1] or parts[-1] in (".mcp.json", "hooks.json")
+    # A Mac opens .Claude as .claude, and a link by that name leads to a folder.
+    parts = PurePosixPath(path.lower()).parts
+    return (".claude" in parts or parts[-1] in (".mcp.json", "hooks.json", ".vscode")
             or parts[-2:] == (".vscode", "tasks.json")
             or parts[:2] == (".github", "workflows"))
 
@@ -193,9 +208,12 @@ class Changes(NamedTuple):
 
 
 def changes(push: Push, uncommitted: bool) -> Changes:
-    """The files in this push that run by themselves, and their diff."""
+    """The files in this push that run by themselves, and their diff. Raises GitError."""
     files: Dict[str, set] = {}
     diffs = []
+    if not push.folder.is_dir():
+        raise GitError(f"there is no folder {push.folder}; name the folder in full, without variables, "
+                       "in a command of its own")
     found = _git(push.folder, "rev-parse", "--show-toplevel")
     if not found:
         return Changes(files, "")
@@ -212,21 +230,23 @@ def changes(push: Push, uncommitted: bool) -> Changes:
             commits.append(commit.decode().strip())
     for commit in commits:
         base = _base(top, commit)
-        for path in _names(_git(top, "diff", "--name-only", "--no-renames", "-z", base, commit)):
+        for path in _names(top, "diff", "--name-only", "--no-renames", "-z", base, commit):
             blob = _git(top, "rev-parse", "--verify", "--quiet", f"{commit}:{path}")
             add(path, blob.decode().strip() if blob else "deleted",
                 lambda: _git(top, "cat-file", "blob", f"{commit}:{path}"))
         if files:
             diffs.append(_git(top, "diff", "--no-ext-diff", "--no-textconv", base, commit, "--", *files))
     if uncommitted:
-        edited = _names(_git(top, "diff", "--name-only", "--no-renames", "-z", "HEAD"))
-        untracked = _names(_git(top, "ls-files", "--others", "--exclude-standard", "-z"))
+        # No commit yet in a new repository.
+        last = "HEAD" if _git(top, "rev-parse", "--verify", "--quiet", "HEAD") else EMPTY_TREE
+        edited = _names(top, "diff", "--name-only", "--no-renames", "-z", last)
+        untracked = _names(top, "ls-files", "--others", "--exclude-standard", "-z")
         for path in (*edited, *untracked):
             file = top / path
             add(path, _blob_id(file), lambda: file.read_bytes() if file.is_file() else None)
         shown = [path for path in edited if path in files]
         if shown:
-            diffs.append(_git(top, "diff", "--no-ext-diff", "--no-textconv", "HEAD", "--", *shown))
+            diffs.append(_git(top, "diff", "--no-ext-diff", "--no-textconv", last, "--", *shown))
         for path in untracked:
             if path in files and (top / path).is_file():
                 # git diff leaves these out.
@@ -254,7 +274,10 @@ def refusal(found: List[Push], uncommitted: bool, mcp_config: Path) -> Optional[
     asking: Dict[str, set] = {}
     diffs = []
     for push in found:
-        files, diff = changes(push, uncommitted)
+        try:
+            files, diff = changes(push, uncommitted)
+        except GitError as e:
+            return f"Not pushed: what it changes could not be checked ({e})."
         new = {path: ids for path, ids in files.items() if not {f"{path} {i}" for i in ids} <= approved}
         if new:
             diffs.append(diff)

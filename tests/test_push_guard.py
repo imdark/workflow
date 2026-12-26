@@ -155,7 +155,9 @@ def test_a_skills_text_is_not_held_but_one_that_grants_itself_tools_is(repo, pus
     ("git push", True), ("git -C /r push -u origin x", True), ("git -c a=b push", True),
     ("cd /r && git push --force", True), ("bash -c 'git push'", True), ("/usr/bin/git push", True),
     ("wf done --task X-1", True), ("scripts/task-git.sh push", True), ("gh pr create --fill", True),
-    ("git status", False), ("git log --grep push", False), ("git commit -m 'push the button'", False),
+    ("echo $(git push)", True), ("git push origin $(git branch --show-current)", True),
+    ("git commit -F - <<EOF\ndon't\nEOF\ngit push", True), ("git log $(git merge-base a b)", False),
+    ("git status", False),("git log --grep push", False), ("git commit -m 'push the button'", False),
     ("git stash push -m x", False), ("echo git", False), ("wf task show X-1", False),
 ])
 def test_which_commands_push(command, pushes):
@@ -209,11 +211,49 @@ def test_a_repo_with_no_remote_branch_yet_counts_everything(repo, push):
     assert ".github/workflows/ci.yml" in person.asked[0][1]
 
 
+def test_a_first_commit_in_a_new_repo_is_looked_at(push, tmp_path):
+    new = tmp_path / "new"
+    new.mkdir()
+    git(new, "init", "-q", "-b", "main")
+    write(new, ".mcp.json")
+    person = Person()
+    push("git add -A && git commit -m first && git push -u origin main", person, cwd=new)
+    assert ".mcp.json" in person.asked[0][1]
+
+
 def test_when_the_person_cannot_be_asked_the_push_waits(repo, push):
     commit(repo, ".mcp.json")
     assert "could not be asked" in push(person=Person(OSError("offline")))
     assert "could not be asked" in push(person=None)
     assert "cancelled" in push(person=Person(JobCancelled("the run is cancelled")))
+
+
+def test_a_folder_it_cannot_make_out_is_no_way_around_it(repo, push, tmp_path):
+    commit(repo, ".mcp.json")
+    person = Person()
+    for command in ('cd "$REPO" && git push', "git -C $(pwd)/repo push", "cd /no/such/folder; git push"):
+        assert "folder" in push(command, person, cwd=tmp_path)
+    assert person.asked == []
+
+
+def test_a_git_error_holds_the_push(repo, push, monkeypatch):
+    commit(repo, ".mcp.json")
+    real = push_guard._git
+    monkeypatch.setattr(push_guard, "_git", lambda folder, *args: None if args[0] == "diff" else real(folder, *args))
+    person = Person()
+    assert "could not be checked" in push(person=person) and person.asked == []
+
+
+def test_names_a_mac_reads_the_same_way_count(repo, push):
+    # core.ignoreCase and the disk decide what git records, so ask it nothing.
+    assert push_guard.runs_by_itself(".Claude/settings.json") and push_guard.runs_by_itself(".MCP.json")
+    (repo / "elsewhere").mkdir()
+    (repo / ".claude").symlink_to("elsewhere")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "link")
+    person = Person()
+    push(person=person)
+    assert "- .claude" in person.asked[0][1]
 
 
 def test_outside_a_repo_the_guard_has_nothing_to_say(push, tmp_path):
