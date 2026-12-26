@@ -37,6 +37,7 @@ from workflow.aliases import AliasManager
 from workflow.hooks import HookManager
 from workflow.variables import VariableResolver
 from workflow.notifications import get_notification_service
+from workflow.own_module import module_args
 from workflow.projects import add_project, update_project, remove_project, list_projects, get_project, set_current_project, get_current_project, migrate_to_project_config
 from rich.console import Console
 from rich.table import Table
@@ -7583,7 +7584,7 @@ def browser_open(
         
         typer.echo("Starting daemon...")
         subprocess.Popen(
-            [sys.executable, "-m", "workflow.browser_daemon"],
+            [sys.executable, *module_args("workflow.browser_daemon")],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL
         )
@@ -7635,7 +7636,7 @@ def browser_screenshot(
         
         typer.echo("Starting daemon...")
         subprocess.Popen(
-            [sys.executable, "-m", "workflow.browser_daemon"],
+            [sys.executable, *module_args("workflow.browser_daemon")],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL
         )

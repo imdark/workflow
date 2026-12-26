@@ -197,8 +197,9 @@ def hook_settings(work_file: Path) -> list:
     """The PreToolUse entry (for run_settings) that refuses edits outside the paths."""
     import shlex
 
-    command = " ".join(shlex.quote(part) for part in
-                       (sys.executable, "-m", "workflow.deploy.plan_work", str(work_file)))
+    from workflow.own_module import module_args
+
+    command = shlex.join([sys.executable, *module_args("workflow.deploy.plan_work", str(work_file))])
     return [{"matcher": EDIT_TOOLS,
              "hooks": [{"type": "command", "command": command, "timeout": 10}]}]
 

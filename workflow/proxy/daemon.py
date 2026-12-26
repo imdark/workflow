@@ -15,6 +15,8 @@ import urllib.request
 from pathlib import Path
 from typing import Optional
 
+from workflow.own_module import module_args
+
 STATE_DIR = Path.home() / ".wf" / "state"
 PID_FILE = STATE_DIR / "proxy.pid"
 LOG_FILE = Path.home() / ".wf" / "logs" / "proxy.log"
@@ -97,7 +99,7 @@ def start(config=None, foreground: bool = False) -> dict:
     LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
     log = LOG_FILE.open("a")
     process = subprocess.Popen(
-        [sys.executable, "-m", "workflow.proxy.daemon", "--serve"],
+        [sys.executable, *module_args("workflow.proxy.daemon", "--serve")],
         stdout=log, stderr=log, stdin=subprocess.DEVNULL,
         start_new_session=True,  # survive the launching shell
     )

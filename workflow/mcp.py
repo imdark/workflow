@@ -156,8 +156,10 @@ def create_task(
     import shutil
     import sys
 
+    from workflow.own_module import module_args
+
     wf = shutil.which("wf")
-    command = [wf] if wf else [sys.executable, "-m", "workflow.cli"]
+    command = [wf] if wf else [sys.executable, *module_args("workflow.cli")]
     command += ["task", "create", title, "--description", description]
     if project:
         command += ["--project", project]

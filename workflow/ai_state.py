@@ -141,7 +141,9 @@ def clear_state(session_id: str, folder: Path = STATE_DIR) -> None:
 def hook_settings(python: str = sys.executable) -> dict:
     """Claude Code settings that run this hook at those moments (for `claude --settings`)."""
     import shlex
-    run = [{"type": "command", "command": f"{shlex.quote(python)} -m workflow.ai_state", "timeout": 10}]
+
+    from workflow.own_module import module_args
+    run = [{"type": "command", "command": shlex.join([python, *module_args("workflow.ai_state")]), "timeout": 10}]
     return {"hooks": {
         "UserPromptSubmit": [{"hooks": run}],
         "PreToolUse": [{"matcher": "|".join(sorted(ASKS)), "hooks": run}],

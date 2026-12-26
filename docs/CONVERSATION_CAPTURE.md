@@ -238,6 +238,13 @@ directory, so project-scoped settings, hooks, and permissions still apply to
 both. Put anything you want shared there, or symlink individual files between
 the two directories.
 
+An agent run (`wf agent serve`) is the exception. It leaves the repo's
+settings file out, so a committed hook or allow rule has no effect on it, and
+takes the repo's CLAUDE.md, skills, commands and subagents without the tools
+their headers grant (`workflow/deploy/repo_config.py`). It also asks you before
+it pushes a change to `.claude/`, `.mcp.json`, `.vscode/tasks.json`, a
+`hooks.json` or `.github/workflows/` (`workflow/deploy/push_guard.py`).
+
 ## Verifying
 
 Run `/status` inside Claude Code — it shows the organization and email of the
@@ -438,6 +445,8 @@ POST .../jobs/:id/report                                    done | error
 wf agent serve              # claim and run jobs for this machine
 wf agent serve --once       # take at most one job, then exit
 wf agent jobs               # recent jobs and their outcomes
+wf agent worktrees          # what jobs left in their own worktrees
+wf agent worktrees --clean  # remove the merged ones nothing is using
 ```
 
 `serve` defaults to whichever registered agent target *is* this machine, so it

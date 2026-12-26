@@ -240,6 +240,40 @@ def agent_jobs(
             console.print(f"      [dim]{job['error'][:120]}[/dim]")
 
 
+@agent_app.command("worktrees")
+def agent_worktrees(
+    clean: bool = typer.Option(False, "--clean", help="Remove the merged ones nothing is using"),
+):
+    """What agent jobs left in their own worktrees on this machine.
+
+    Each is dirty (changes not committed), unpushed, pushed or merged, with
+    how its job ended and what is running inside. --clean removes a worktree
+    only when it is merged, its job has ended and nothing runs in it; its
+    branch stays. `wf prune` does this for task worktrees.
+    """
+    from workflow.deploy import job_worktrees, jobs
+
+    found = job_worktrees.find(jobs.JOB_ROOT, job_worktrees.status_of(), job_worktrees.merged_pr_head,
+                               job_worktrees.working_folders)
+    if not found:
+        typer.echo("No agent job has a worktree here.")
+        return
+    removed = 0
+    for tree in found:
+        inside = "can't tell what runs inside" if tree.processes is None else ", ".join(tree.processes)
+        line = " · ".join(part for part in (tree.job_id[:8], tree.state, f"job {tree.status or 'unknown'}",
+                                            tree.branch or "no branch", inside, str(tree.path)) if part)
+        if clean and tree.can_go:
+            gone = job_worktrees.remove(tree)
+            removed += gone
+            line += "  → removed" if gone else "  → kept: it changed just now"
+        typer.echo(line)
+    if clean:
+        typer.echo(f"Removed {removed} of {len(found)}.")
+    elif any(tree.can_go for tree in found):
+        typer.echo(f"{sum(tree.can_go for tree in found)} can go: wf agent worktrees --clean")
+
+
 def _runs_call(fn, formatter, as_json: bool, **kwargs):
     """Run one of workflow.agent_runs' readers and print it, as text or JSON."""
     import json

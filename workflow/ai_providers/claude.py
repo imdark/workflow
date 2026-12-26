@@ -135,7 +135,8 @@ def claude_command(transcript_file: Path, prompt_file=None, args=None,
     else:
         inner = claude
     if attach_socket is not None:
-        return (f"{shlex.quote(sys.executable)} -m workflow.ai_attach"
+        from workflow.own_module import module_args
+        return (shlex.join([sys.executable, *module_args("workflow.ai_attach")]) +
                 f" --transcript {shlex.quote(str(transcript_file))}"
                 f" --socket {shlex.quote(str(attach_socket))}"
                 f" -- bash -c {shlex.quote(inner)}")
