@@ -45,6 +45,8 @@ import urllib.request
 from pathlib import Path
 from typing import Callable, Optional
 
+from workflow.net import NETWORK_ERRORS
+
 PROTOCOL_VERSION = "2025-06-18"
 POLL_SECONDS = 2.0
 # How long a question waits before the Mac notifies about it. Most quick
@@ -356,7 +358,7 @@ class Questions:
             # No waiting out a rate limit: they keep for the next take.
             return self._request("POST", f"{self.job_url}/steer/take", {},
                                  retry=False).get("steers") or []
-        except (urllib.error.URLError, OSError, ValueError):
+        except (*NETWORK_ERRORS, ValueError):
             return []
 
     def set_title(self, title: str) -> str:
@@ -428,7 +430,7 @@ class Questions:
                                          daemon=True).start()
                 try:
                     data = self._request("GET", f"{self.base}/{question['id']}", retry=False)
-                except (urllib.error.URLError, OSError):
+                except NETWORK_ERRORS:
                     # A server blip while someone is thinking is not an
                     # answer; keep waiting.
                     time.sleep(self.poll_seconds)
@@ -458,7 +460,7 @@ class Questions:
             if e.code != 400:  # 400: answered in NotesGraph meanwhile
                 notify("Could not send your answer", self.title,
                        f"Answer it in NotesGraph instead ({e.code}).")
-        except (urllib.error.URLError, OSError):
+        except NETWORK_ERRORS:
             notify("Could not send your answer", self.title, "Answer it in NotesGraph instead.")
 
 
@@ -559,7 +561,7 @@ def call_tool(questions: Questions, name: str, args: dict,
         return text(f"unknown tool {name}", error=True)
     except JobCancelled as e:
         return text(f"Stop: {e}. Do not continue the task.", error=True)
-    except (urllib.error.URLError, OSError, KeyError, ValueError) as e:
+    except (*NETWORK_ERRORS, KeyError, ValueError) as e:
         return text(f"Could not reach NotesGraph to ask: {e}", error=True)
 
 

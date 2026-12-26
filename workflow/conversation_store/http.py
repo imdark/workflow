@@ -21,11 +21,11 @@ and moves on. Reads are not supported -- pair it with a local primary store.
 
 import json
 import threading
-import urllib.error
 import urllib.request
 from typing import Optional
 
 from workflow.conversation_store.base import ConversationStore, SessionMeta, Summary
+from workflow.net import NETWORK_ERRORS
 
 
 class HttpStore(ConversationStore):
@@ -47,7 +47,7 @@ class HttpStore(ConversationStore):
             try:
                 with urllib.request.urlopen(req, timeout=self.timeout):
                     pass
-            except (urllib.error.URLError, OSError) as e:
+            except NETWORK_ERRORS as e:
                 self._errors += 1
                 # Only announce the first few: a permanently dead endpoint
                 # should not scroll the user's terminal on every turn.

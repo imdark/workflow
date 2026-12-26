@@ -59,3 +59,21 @@ the paths it may change (`workflow/deploy/plan_work.py`).
 
 The server checks every path the run changed again, so a change made
 through a shell command is still caught.
+
+## A second opinion from Codex
+
+A validator that is Claude reviews work Claude wrote. `wf second-opinion`
+adds a reviewer from another vendor: it runs OpenAI's Codex CLI headless in
+the repo (`codex exec --sandbox read-only`) on the change since the branch
+left its base, and prints one finding per line or PASS.
+
+```bash
+wf second-opinion                               # this branch against the remote's default branch
+wf second-opinion --spec story.md --spec spec.md --json
+```
+
+It exits 0 on PASS, 1 with findings and 2 when it could not run (no Codex,
+not signed in, no answer). It needs `codex` installed and `codex login` done
+on the device. API keys are kept out of Codex's environment, so the review
+runs on that login. It isn't pre-approved for agent runs, so a run that
+calls it asks first.

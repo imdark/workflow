@@ -22,6 +22,7 @@ import uuid
 from typing import Optional
 
 from workflow.deploy.registry.notesgraph import NotesGraphError, load_token
+from workflow.net import NETWORK_ERRORS
 
 DEFAULT_URL = "https://app.notesgraph.com"
 
@@ -114,7 +115,7 @@ class NotesReader:
             except Exception:
                 pass
             raise NotesGraphError(f"NotesGraph {what} failed: {e.code} {detail}") from e
-        except (urllib.error.URLError, OSError) as e:
+        except NETWORK_ERRORS as e:
             raise NotesGraphError(f"NotesGraph unreachable at {self.url}: {e}") from e
         try:
             reply = json.loads(raw)
