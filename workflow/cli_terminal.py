@@ -86,6 +86,29 @@ def terminal_serve(
         from workflow.deploy.updates import UpdateWatch
         stop_when = UpdateWatch()
 
+    # One process serves a machine's terminals, or each would start every
+    # session asked for. The agent runner serves them where nothing else
+    # does, and gives way once this is installed as a service.
+    import time
+
+    from workflow.deploy import agent_terminal
+    lock = agent_terminal.Held()
+    waited = False
+    try:
+        while not lock.take():
+            if not waited:
+                console.print("   [dim]waiting: this machine's terminals are being served by "
+                              f"another process (pid {lock.holder() or '?'}); the agent runner "
+                              "hands them over once its sessions end[/dim]")
+                waited = True
+            if stop_when is not None and stop_when():
+                console.print("♻️  Exiting for the update")
+                return
+            time.sleep(agent_terminal.LOCK_POLL_SECONDS)
+    except KeyboardInterrupt:
+        console.print("\n🛑 Stopped")
+        return
+
     try:
         asyncio.run(serve(client.url, client.token, client.workspace, target.id,
                           cwd=str(cwd.resolve()) if cwd else None, overrides=overrides,
