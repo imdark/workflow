@@ -54,9 +54,48 @@ def test_the_hook_writes_the_sessions_state_and_never_fails(tmp_path):
 
 def test_the_settings_run_the_hook_at_those_moments():
     hooks = hook_settings("/py")["hooks"]
-    assert set(hooks) == {"UserPromptSubmit", "PreToolUse", "PostToolUse", "Notification", "Stop"}
+    assert set(hooks) == {"UserPromptSubmit", "PreToolUse", "PostToolUse", "Notification", "Stop", "SessionStart"}
     assert hooks["PreToolUse"][0]["matcher"] == "AskUserQuestion"
     assert hooks["Stop"][0]["hooks"][0]["command"] == "/py -m workflow.ai_state"
+
+
+def test_the_file_keeps_where_the_agent_works_now_and_its_conversation(tmp_path):
+    from workflow.ai_state import read_place
+    assert read_place("abc123", tmp_path) == {}
+    # Where it starts, before it has a state.
+    run_hook(tmp_path, {"hook_event_name": "SessionStart", "cwd": "/code/app", "session_id": "conv-1"})
+    assert read_place("abc123", tmp_path) == {"cwd": "/code/app", "conversation": "conv-1", "conversationCwd": "/code/app"}
+    assert read_state("abc123", tmp_path) is None
+    run_hook(tmp_path, {"hook_event_name": "UserPromptSubmit", "cwd": "/code/app", "session_id": "conv-1"})
+    # It went into a worktree: a moment that changes no state still says so.
+    run_hook(tmp_path, {"hook_event_name": "PreToolUse", "tool_name": "Bash", "cwd": "/code/app-wt", "session_id": "conv-1"})
+    assert read_place("abc123", tmp_path)["cwd"] == "/code/app-wt"
+    assert read_state("abc123", tmp_path)["state"] == WORKING
+    # A state written later keeps it, and an input that says none takes nothing away.
+    run_hook(tmp_path, {"hook_event_name": "Stop"})
+    assert read_state("abc123", tmp_path)["state"] == DONE
+    assert read_place("abc123", tmp_path) == {"cwd": "/code/app-wt", "conversation": "conv-1", "conversationCwd": "/code/app"}
+    # A new conversation (a /clear) begins where the agent is then.
+    run_hook(tmp_path, {"hook_event_name": "SessionStart", "cwd": "/code/app-wt", "session_id": "conv-2"})
+    assert read_place("abc123", tmp_path)["conversationCwd"] == "/code/app-wt"
+
+
+def test_the_report_says_where_the_agent_works_now():
+    client = FakeClient()
+    place = {"now": {}}
+    report = SessionReport(client, {"id": "abc12345", "harness": "claude", "deviceKey": "m", "cwd": "/code/app"},
+                           interval=60, place=lambda: place["now"], state_every=0.02).start()
+    try:
+        deadline = time.time() + 2
+        while not client.sent and time.time() < deadline:
+            time.sleep(0.01)
+        assert client.sent[0]["cwd"] == "/code/app"
+        place["now"] = {"cwd": "/code/app-wt", "conversation": "conv-1"}
+        while len(client.sent) < 2 and time.time() < deadline:
+            time.sleep(0.01)
+        assert client.sent[1]["cwd"] == "/code/app-wt" and client.sent[1]["conversation"] == "conv-1"
+    finally:
+        report._stop.set()
 
 
 class FakeClient:

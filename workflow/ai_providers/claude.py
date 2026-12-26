@@ -145,9 +145,10 @@ def claude_command(transcript_file: Path, prompt_file=None, args=None,
 def attach_socket_for(project=None):
     """Where this session's viewers connect, when it is one NotesGraph lists
     (so there is something to click) and `ai.attach` is not turned off."""
-    from workflow.ai_sessions import ID_ENV
+    from workflow.ai_sessions import ID_ENV, SESSION_ENV
     session_id = os.environ.get(ID_ENV)
-    if not session_id or not sys.stdin.isatty():
+    # (In a terminal session NotesGraph started, which it is seen through: its id is that session's, for its hooks.)
+    if not session_id or os.environ.get(SESSION_ENV) or not sys.stdin.isatty():
         return None
     try:
         from workflow.config import load_effective_config

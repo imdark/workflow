@@ -10,6 +10,11 @@ socket, `~/.wf/ai-sessions/<id>.state`, which the session's report to
 NotesGraph (workflow.ai_sessions) carries, so the person is told wherever
 they are.
 
+Every moment also says where the agent is working now (it may have gone into
+another folder, a worktree say) and which conversation it is in: the file
+keeps both, so that a session that has been killed can be started again
+there, on that conversation (a view in Gale does).
+
 The session is the one `wf ai` started (WF_AI_SESSION_ID, inherited by the
 harness and its hooks). Never fails and prints nothing: a hook that errors
 puts noise in front of the model, and one that answers changes what it does.
@@ -108,13 +113,55 @@ def state_of(event: dict) -> Optional[tuple]:
     return None
 
 
-def write_state(path: Path, state: str, message: str, now_ms: Optional[int] = None) -> None:
-    """Put the state in its file, whole: a reader never sees half of one."""
-    record = {"state": state, "message": message, "at": now_ms if now_ms is not None else int(time.time() * 1000)}
+def place_of(event: dict) -> dict:
+    """Where the agent of a hook's input works now, and in which conversation: those of its keys it says."""
+    place = {}
+    for key, field in (("cwd", "cwd"), ("conversation", "session_id")):
+        value = event.get(field)
+        if isinstance(value, str) and value and len(value) <= 1024:
+            place[key] = value
+    return place
+
+
+def _record(path: Path) -> dict:
+    try:
+        record = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+    return record if isinstance(record, dict) else {}
+
+
+def _write(path: Path, record: dict) -> None:
+    """The file, whole: a reader never sees half of one."""
     path.parent.mkdir(parents=True, exist_ok=True)
     partial = path.with_name(path.name + ".part")
     partial.write_text(json.dumps(record))
     os.replace(partial, path)
+
+
+def write_state(path: Path, state: str, message: str, now_ms: Optional[int] = None, place: Optional[dict] = None) -> None:
+    """Put the state in its file, keeping where the agent is (or taking `place` for it)."""
+    record = _placed(_record(path), place or {})
+    record.update({"state": state, "message": message, "at": now_ms if now_ms is not None else int(time.time() * 1000)})
+    _write(path, record)
+
+
+def _placed(record: dict, place: dict) -> dict:
+    """`record` with `place` in it. A conversation is resumed only from the folder it began in (Claude keeps it
+    under that folder), which is where its agent was first said to be in it: "conversation_cwd"."""
+    new = {**record, **place}
+    if place.get("conversation") and place["conversation"] != record.get("conversation"):
+        new["conversation_cwd"] = place.get("cwd") or record.get("cwd") or ""
+    return new
+
+
+def write_place(path: Path, place: dict) -> bool:
+    """Put where the agent is in its file, keeping its state; False when that is what it had."""
+    record = _record(path)
+    if not place or all(record.get(k) == v for k, v in place.items()):
+        return False
+    _write(path, _placed(record, place))
+    return True
 
 
 def read_state(session_id: str, folder: Path = STATE_DIR) -> Optional[dict]:
@@ -127,6 +174,15 @@ def read_state(session_id: str, folder: Path = STATE_DIR) -> Optional[dict]:
     if not isinstance(record, dict) or record.get("state") not in STATES:
         return None
     return {"state": record["state"], "message": str(record.get("message") or ""), "at": int(record.get("at") or 0)}
+
+
+def read_place(session_id: str, folder: Path = STATE_DIR) -> dict:
+    """Where the session's agent was last said to work ("cwd"), its conversation ("conversation") and the folder
+    that began in ("conversationCwd"), as NotesGraph is told them: those it has been said."""
+    path = state_path(session_id, folder)
+    record = _record(path) if path else {}
+    keys = (("cwd", "cwd"), ("conversation", "conversation"), ("conversationCwd", "conversation_cwd"))
+    return {out: record[k] for out, k in keys if isinstance(record.get(k), str) and record[k]}
 
 
 def clear_state(session_id: str, folder: Path = STATE_DIR) -> None:
@@ -148,6 +204,8 @@ def hook_settings(python: str = sys.executable) -> dict:
         "PostToolUse": [{"matcher": "*", "hooks": run}],
         "Notification": [{"hooks": run}],
         "Stop": [{"hooks": run}],
+        # (Says nothing of its state: where it starts, and its conversation.)
+        "SessionStart": [{"hooks": run}],
     }}
 
 
@@ -157,9 +215,13 @@ def main(stdin=None, environ=None, folder: Path = STATE_DIR) -> int:
     try:
         event = json.loads(stdin.read() or "{}")
         path = state_path(environ.get(ID_ENV, ""), folder)
-        found = state_of(event) if isinstance(event, dict) and path else None
+        if not isinstance(event, dict) or not path:
+            return 0
+        found = state_of(event)
         if found:
-            write_state(path, *found)
+            write_state(path, *found, place=place_of(event))
+        else:
+            write_place(path, place_of(event))
     except Exception:
         pass
     return 0

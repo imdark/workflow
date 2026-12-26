@@ -126,7 +126,8 @@ def test_claude_gets_notesgraphs_tools_in_a_private_file_gone_after(tmp_path, mo
                      {"harness": "claude", "resume": "abc"})
     out = output(ev)
     config_path = tmp_path / "sessions" / "s1" / "mcp.json"
-    assert f"args:--mcp-config {config_path} --resume abc" in out
+    hooks_path = config_path.parent / "state-hooks.json"
+    assert f"args:--mcp-config {config_path} --settings {hooks_path} --resume abc" in out
     assert "\n600" in out.replace("\r", "")
     assert "dir:/c" in out
     assert '"https://ng.test/api/workspaces/ws1/mcp"' in out
@@ -422,6 +423,50 @@ def test_a_dropped_connection_keeps_the_harness_and_its_output(tmp_path):
     assert ended == {"s1"}
     assert "during" in output(sent)
     assert sent[-1] == ("terminal:device:exit", {"workspaceId": "w", "sessionId": "s1", "code": 5})
+
+
+def test_wfs_claude_gets_the_hooks_that_keep_its_place(tmp_path, monkeypatch):
+    monkeypatch.setattr("workflow.session.apply_claude_env", lambda env, *a: env)
+    argv, env = claude_launch(["claude", "--resume", "c1"], tmp_path / "s", None, "/code/app", "sid-1")
+    assert argv[:2] == ["claude", "--settings"] and argv[-2:] == ["--resume", "c1"]
+    hooks = json.loads(Path(argv[2]).read_text())["hooks"]
+    assert "SessionStart" in hooks and "Stop" in hooks
+    assert env["WF_AI_SESSION_ID"] == "sid-1"
+
+
+def test_the_gateway_is_told_where_each_session_works_now(tmp_path):
+    """A shell by its process's folder; wf's own Claude by what its hooks wrote, with its conversation."""
+    from workflow.ai_state import write_place
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    sent = []
+
+    async def emit(ev, body):
+        sent.append((ev, body))
+
+    async def go():
+        d = Device("w", "dev", emit, state_dir=tmp_path / "states",
+                   overrides={"claude": f"sh -c 'cd {tmp_path / 'b'}; sleep 2'"})
+        await d.spawn({"id": "s1", "harness": "claude", "cwd": str(tmp_path / "a")})
+        await asyncio.sleep(0.5)
+        await d.look_places()
+        await d.look_places()  # (said once)
+        d.ptys["s1"].hooked = True
+        write_place(tmp_path / "states" / "s1.state", {"cwd": "/code/wt", "conversation": "conv-9"})
+        await d.look_places()
+        d.kill("s1")
+        for _ in range(50):
+            if any(e == "terminal:device:exit" for e, _ in sent):
+                break
+            await asyncio.sleep(0.1)
+        return d
+
+    d = asyncio.run(go())
+    places = [b for e, b in sent if e == "terminal:device:place"]
+    assert [p.get("cwd") for p in places] == [os.path.realpath(tmp_path / "b"), "/code/wt"]
+    assert places[1]["conversation"] == "conv-9" and places[1]["sessionId"] == "s1"
+    # Gone with the session.
+    assert not (tmp_path / "states" / "s1.state").exists() and d.places == {}
 
 
 def test_a_failed_start_leaves_no_token_behind(tmp_path, monkeypatch):

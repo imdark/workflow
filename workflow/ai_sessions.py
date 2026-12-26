@@ -104,7 +104,8 @@ class SessionReport:
                  device_key: Optional[Callable[[], str]] = None,
                  interval: float = HEARTBEAT_SECONDS,
                  state: Optional[Callable[[], Optional[dict]]] = None,
-                 state_every: float = STATE_POLL_SECONDS):
+                 state_every: float = STATE_POLL_SECONDS,
+                 place: Optional[Callable[[], dict]] = None):
         self.client = client
         self.session = dict(session)
         self.title = title
@@ -118,6 +119,10 @@ class SessionReport:
         self.state = state
         self.state_every = state_every
         self._state_sent: Optional[dict] = None
+        # Where the agent works now and its conversation (workflow.ai_state.read_place):
+        # the folder it went into since, and what to resume should it be started again.
+        self.place = place
+        self._place_sent: dict = {}
 
     def _path(self) -> str:
         return f"/api/registry/workspaces/{self.client.workspace}/ai-sessions"
@@ -138,13 +143,22 @@ class SessionReport:
         state = self._state()
         if state:
             body["state"], body["stateMessage"], body["stateAt"] = state["state"], state["message"], state["at"]
+        place = self._place()
+        body.update(place)
         try:
             self.client._request("POST", self._path(), body)
         except Exception:
             return False
         self._reported = True
         self._state_sent = state
+        self._place_sent = place
         return True
+
+    def _place(self) -> dict:
+        try:
+            return dict(self.place() or {}) if self.place else {}
+        except Exception:
+            return {}
 
     def _state(self) -> Optional[dict]:
         try:
@@ -155,8 +169,10 @@ class SessionReport:
     def _run(self) -> None:
         self.report_once()
         last = time.monotonic()
-        while not self._stop.wait(self.state_every if self.state else self.interval):
-            changed = self.state is not None and self._state() != self._state_sent
+        looks = self.state is not None or self.place is not None
+        while not self._stop.wait(self.state_every if looks else self.interval):
+            changed = (self.state is not None and self._state() != self._state_sent) or (
+                self.place is not None and self._place() != self._place_sent)
             if changed or time.monotonic() - last >= self.interval:
                 # (One that did not get through is tried again at the next look.)
                 if self.report_once() or not changed:
@@ -220,8 +236,9 @@ def start_report(harness: str, cwd: str, task_key: Optional[str] = None,
         session["task"] = task_key
     if task_title:
         session["taskTitle"] = task_title
-    from workflow.ai_state import read_state
-    return SessionReport(client, session, title=title, state=lambda: read_state(session_id)).start()
+    from workflow.ai_state import read_place, read_state
+    return SessionReport(client, session, title=title, state=lambda: read_state(session_id),
+                         place=lambda: read_place(session_id)).start()
 
 
 def tag_requests(env: dict, session_id: Optional[str]) -> None:

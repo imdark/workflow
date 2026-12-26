@@ -71,6 +71,8 @@ UPDATE_POLL_SECONDS = 10.0
 DRAIN_IDLE_SECONDS = 15 * 60.0
 # ...and after this long the restart goes ahead whatever is still running.
 DRAIN_MAX_SECONDS = 2 * 60 * 60.0
+# How often each session is looked at for where it works now (see Device.look_places).
+PLACE_POLL_SECONDS = 2.0
 # Output kept per session while the socket is down, sent on reconnect.
 BACKLOG_LIMIT = 512 * 1024
 
@@ -144,19 +146,32 @@ SERVICE_ONLY_ENV = ("CLAUDE_CONFIG_DIR",)
 
 
 def claude_launch(argv: list, session_dir: Path,
-                  mcp: Optional[NotesGraphMcp], cwd: Optional[str] = None) -> tuple:
+                  mcp: Optional[NotesGraphMcp], cwd: Optional[str] = None,
+                  session_id: Optional[str] = None) -> tuple:
     """Claude with NotesGraph's MCP tools and wf's Claude account: that of
     the project whose repository holds `cwd`, else the current project's.
+
+    With `session_id`, also the hooks of a `wf ai` session (workflow.ai_state),
+    which keep what its agent is doing, the folder it works in now and its
+    conversation in the session's state file.
 
     Returns (argv, env). The MCP config carries the token, so it is written
     owner-only into the session's own folder, removed when the session ends.
     """
+    from workflow.ai_sessions import ID_ENV
+    from workflow.ai_state import hook_settings
     from workflow.session import apply_claude_env
 
     from workflow.projects import project_for_path
 
     env: dict = {}
     apply_claude_env(env, project_for_path(cwd) if cwd else None)
+    if session_id and not any(a == "--settings" or a.startswith("--settings=") for a in argv):
+        session_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        hooks = session_dir / "state-hooks.json"
+        hooks.write_text(json.dumps(hook_settings()))
+        argv = [argv[0], "--settings", str(hooks), *argv[1:]]
+        env[ID_ENV] = session_id
     if mcp:
         session_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         path = session_dir / "mcp.json"
@@ -165,6 +180,27 @@ def claude_launch(argv: list, session_dir: Path,
             json.dump(mcp.config(), f)
         argv = [argv[0], "--mcp-config", str(path), *argv[1:]]
     return argv, env
+
+
+def process_cwd(pid: int) -> Optional[str]:
+    """The folder process `pid` is in now; None when that can't be read."""
+    if os.path.isdir("/proc"):
+        try:
+            return os.readlink(f"/proc/{pid}/cwd")
+        except OSError:
+            return None
+    try:
+        import ctypes
+        libproc = ctypes.CDLL("/usr/lib/libproc.dylib")
+        # proc_pidinfo(PROC_PIDVNODEPATHINFO): struct proc_vnodepathinfo, the
+        # current folder first: a vnode_info (152 bytes), then its path.
+        buf = ctypes.create_string_buffer(2352)
+        if libproc.proc_pidinfo(pid, 9, ctypes.c_uint64(0), buf, ctypes.sizeof(buf)) <= 0:
+            return None
+        path = buf.raw[152:152 + 1024].split(b"\0", 1)[0].decode("utf-8", "replace")
+        return path or None
+    except (OSError, AttributeError):
+        return None
 
 
 def set_winsize(fd: int, cols: int, rows: int) -> None:
@@ -181,6 +217,8 @@ class Pty:
     session_dir: Optional[Path] = None
     # When it last printed or was typed into (Device.clock).
     active: float = 0.0
+    # wf's own Claude, whose hooks say where it works (else its process's folder does).
+    hooked: bool = False
 
 
 @dataclass
@@ -205,6 +243,9 @@ class Device:
     # output starts. Sent with the output so the gateway and a direct channel
     # number it alike.
     printed: dict = field(default_factory=dict)
+    # Where each session was last said to work, and its conversation (look_places).
+    places: dict = field(default_factory=dict)
+    state_dir: Optional[Path] = None
 
     def _ref(self, session_id: str) -> dict:
         return {"workspaceId": self.workspace_id, "sessionId": session_id}
@@ -277,8 +318,12 @@ class Device:
         # device owner's command, run as written.
         if own_claude:
             session_dir = self.sessions_dir / sid
-            argv, env = claude_launch(argv, session_dir, self.mcp, cwd)
+            argv, env = claude_launch(argv, session_dir, self.mcp, cwd, sid)
             return argv, {**notes_env, **env}, session_dir
+        if harness == "shell":
+            # A `claude` (`wf ai`) run in it keeps its conversation in the session's state file, by this id.
+            from workflow.ai_sessions import ID_ENV
+            return argv, {**notes_env, ID_ENV: sid}, None
         return argv, notes_env, None
 
     def _folder(self, session: dict) -> Optional[str]:
@@ -332,7 +377,8 @@ class Device:
                 os.write(2, f"[wf] cannot start {argv[0]}: {err}\r\n".encode())
             os._exit(127)
         set_winsize(fd, cols, rows)
-        p = Pty(id=sid, pid=pid, fd=fd, session_dir=session_dir, active=self.clock())
+        p = Pty(id=sid, pid=pid, fd=fd, session_dir=session_dir, active=self.clock(),
+                hooked=session_dir is not None)
         self.ptys[sid] = p
         await self._send("terminal:device:started", self._ref(sid))
         p.reader = asyncio.create_task(self._pump(p))
@@ -381,6 +427,9 @@ class Device:
                 pass
             if p.session_dir:
                 shutil.rmtree(p.session_dir, ignore_errors=True)
+            from workflow.ai_state import clear_state
+            clear_state(p.id, *([self.state_dir] if self.state_dir else []))
+            self.places.pop(p.id, None)
             self._ended(p.id)
             await self._send("terminal:device:exit", {**self._ref(p.id), "code": code})
 
@@ -409,6 +458,32 @@ class Device:
                 os.kill(p.pid, sig)
             except ProcessLookupError:
                 pass
+
+    def place(self, p: Pty) -> dict:
+        """Where session `p` works now, and the conversation its agent is in: what its hooks last said (wf's own
+        Claude, which can go into another folder without its process doing so), else its process's folder."""
+        from workflow.ai_state import read_place
+        place = read_place(p.id, *([self.state_dir] if self.state_dir else []))
+        # (A shell is where its own process is, whatever a Claude run in it last said.)
+        if not p.hooked:
+            place.pop("cwd", None)
+        if "cwd" not in place:
+            cwd = process_cwd(p.pid)
+            if cwd:
+                place["cwd"] = cwd
+        # (A conversation Claude was started on, before its hooks have said where it began: where it was started.)
+        if place.get("conversation") and "conversationCwd" not in place and place.get("cwd"):
+            place["conversationCwd"] = place["cwd"]
+        return place
+
+    async def look_places(self) -> None:
+        """Tell the gateway where each session works now, when that changed: a session that ends is started again
+        there (a view in Gale does), on the same conversation."""
+        for p in list(self.ptys.values()):
+            place = self.place(p)
+            if place and place != self.places.get(p.id):
+                self.places[p.id] = place
+                await self._send("terminal:device:place", {**self._ref(p.id), **place})
 
     def stdin(self, session_id: str, data: str) -> None:
         p = self.ptys.get(str(session_id))
@@ -515,6 +590,8 @@ async def serve(url: str, token: str, workspace_id: str, device_key: str,
         data = (ack or {}).get("data") or {}
         # What sessions printed, and how they ended, while the socket was down.
         ended = await device.flush()
+        # (A gateway started again knows no session's place: each is said again.)
+        device.places.clear()
         # `live` sessions we no longer have (this process restarted) are gone.
         for s in data.get("live") or []:
             if str(s["id"]) not in device.ptys and str(s["id"]) not in ended \
@@ -573,10 +650,19 @@ async def serve(url: str, token: str, workspace_id: str, device_key: str,
             signalling.add(task)
             task.add_done_callback(signalling.discard)
 
+    async def watch_places():
+        while True:
+            await asyncio.sleep(PLACE_POLL_SECONDS)
+            try:
+                await device.look_places()
+            except Exception as err:  # never the end of serving
+                on_event("place-error", str(err))
+
     # retry: keep trying when NotesGraph (or the network) isn't there yet,
     # as at login, instead of exiting for the supervisor to give up on.
     await sio.connect(url, headers={"Authorization": f"Bearer {token}"},
                       transports=["websocket"], wait_timeout=20, retry=True)
+    places = asyncio.create_task(watch_places())
     try:
         if device.direct and local_socket:
             await device.direct.listen(local_socket)
@@ -600,6 +686,7 @@ async def serve(url: str, token: str, workspace_id: str, device_key: str,
                         break
                 await asyncio.sleep(UPDATE_POLL_SECONDS)
     finally:
+        places.cancel()
         await device.kill_all(notice)
         if device.direct:
             await device.direct.close()
