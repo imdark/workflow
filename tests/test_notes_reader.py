@@ -284,6 +284,13 @@ def test_the_prompt_says_why_a_scoped_section_is_there():
     assert f"part of the work. {SCOPED_SENTENCE} The note" in sub
 
 
+def test_the_run_names_each_rule_that_changed_a_choice():
+    """Which rules runs use is what tells wf learn whether a rule it added
+    earns its place."""
+    prompt = " ".join(with_agent_rules("Be helpful.\n", "Always rules.").split())
+    assert "When one of them changes a choice you make, say in your answer which rule" in prompt
+
+
 def test_a_jobs_scope_comes_from_its_context_home_and_agent():
     context = ("Note: Inbox\n\nUnder: Mobile\nProject: Notes Graph (projectId: p-1)\n"
                "Tags: mobile, bug\nProperties: project:workflow, due:2026-11-12\n\nfix it #mobile #bug\n\n"

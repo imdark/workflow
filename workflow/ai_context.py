@@ -94,6 +94,20 @@ description, then set the task to BLOCKED naming that measurement, so it
 isn't counted as done until someone records the numbers.
 """
 
+VERIFY_FIRST = """
+VERIFY BEFORE CALLING IT DONE:
+A check proves nothing until you have seen it fail. For each test or check
+you add, break the code it covers on a scratch change, watch the check go
+red, then undo the break. For a bug, name the right and the wrong end state
+and see the wrong one happen before you fix it; after the fix, see the right
+one the same way (for UI, through the UI, not only a unit test).
+
+In the PR description, mark each thing you checked verified, not verified
+or inconclusive. Inconclusive is not a pass. Don't loosen the bar to finish:
+a skipped or disabled test, a raised limit or a new allowlist entry goes in
+the PR description with its reason.
+"""
+
 
 def build_context(issue, query: str = None, repo_path: str = None, wf_tools: bool = False):
     """Build context using RAG for project information.
@@ -173,6 +187,9 @@ Say so in your answer and stop. There is nothing for `wf done` to ship.
 """)
     # An unmeasured "faster build" PR was merged and its task treated as done.
     context_parts.append(MEASURE_FIRST)
+    # Runs called UI work done that they never saw work (port 8080 served
+    # another checkout); a test that never went red may test nothing.
+    context_parts.append(VERIFY_FIRST)
 
     # Agents used to stop once the code worked, leaving the branch unshipped.
     context_parts.append(f"""

@@ -216,6 +216,17 @@ def test_a_reworded_rejected_change_is_not_proposed_again(monkeypatch):
     assert "ALREADY PROPOSED" in prompts[0] and "[rejected] agent_rules: Use grep via Bash" in prompts[0]
 
 
+def test_proposals_are_filtered_to_what_lasts_and_changes_behaviour(monkeypatch):
+    """A rule pinned to a SHA or a count is stale within weeks; one that
+    changes nothing an agent does is noise in a note every run reads."""
+    prompts = []
+    monkeypatch.setattr("workflow.ladder._run_llm", lambda prompt, cfg: prompts.append(prompt) or "[]")
+    learn.propose([learn.Finding("stuck", "x", 3, ["a"])])
+    prompt = " ".join(prompts[0].split())
+    assert "will still hold in six months and would change what a future agent does" in prompt
+    assert "Leave commit SHAs, version numbers and counts out" in prompt
+
+
 def test_rejecting_an_accepted_rule_takes_it_out_of_agent_rules(tmp_path, monkeypatch):
     path = tmp_path / "proposals.json"
     learn.save_ledger([{"id": "L-abc123", "target": "agent_rules", "change": "Use grep via Bash",
