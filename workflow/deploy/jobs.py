@@ -1095,13 +1095,39 @@ def job_home(job: Job, strict: bool = False) -> Optional[tuple]:
         return None
 
 
+_LEADING_KEY_RE = re.compile(r"\s*([A-Z][A-Z0-9]*-\d+)\b")
+
+
+def _filed_task(backend, title: Optional[str]):
+    """The task a job's item already names, else None.
+
+    `wf task create --journal` (and the file-task-elsewhere flow) writes the
+    to-do with its key in front, "PERSONAL-512 verify ...". A run started on
+    that line is the task's run; creating another gave every refiled task a
+    twin, and the PR carried the twin's key (PERSONAL-520). Only a key the
+    job's backend has, answered as that same key, counts.
+    """
+    match = _LEADING_KEY_RE.match(title or "")
+    if not match:
+        return None
+    key = match.group(1)
+    try:
+        issue = backend.get(key)
+    except Exception:
+        return None
+    if issue is None or str(getattr(issue, "key", "")).upper() != key:
+        return None
+    return issue
+
+
 def start_job_task(job: Job, job_dir: Path, cwd: Path) -> tuple:
     """Start a workflow job the way `wf start` starts a task.
 
     Returns (issue, workdir, repo_path). The job becomes a task in the
     configured backend, moved to In Progress; it is created once and its
     key kept in the job directory, so a re-claimed job keeps its ticket.
-    In a configured repo the task's branch goes in a worktree beside the
+    An item that starts with a key the backend has is that task already,
+    and the job takes it instead (`_filed_task`). In a configured repo the task's branch goes in a worktree beside the
     repo (`session.start_in_worktree`) -- never the checkout the runner
     was started in. Outside one, the job runs in its job directory.
 
@@ -1131,6 +1157,10 @@ def start_job_task(job: Job, job_dir: Path, cwd: Path) -> tuple:
             issue = backend.get(json.loads(task_file.read_text())["key"])
         except Exception:
             issue = None
+    if issue is None:
+        issue = _filed_task(backend, job.title)
+        if issue is not None:
+            task_file.write_text(json.dumps({"key": issue.key}))
     if issue is not None and is_blocked(issue):
         raise TaskBlocked(issue.key)
     if issue is None:

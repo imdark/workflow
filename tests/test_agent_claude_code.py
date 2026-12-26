@@ -892,6 +892,63 @@ def test_a_reclaimed_job_keeps_its_ticket_and_worktree(repo, wf, tmp_path):
     assert again[0].key == first[0].key and again[1] == first[1]
 
 
+def test_a_job_on_a_keyed_item_works_under_that_key(repo, wf, tmp_path):
+    """A journal to-do filed by `wf task create --journal` starts with its
+    key; the run must take that task, not open a twin (PERSONAL-520)."""
+    filed = Issue("NG-7", "Fix the board", "")
+    wf.issues[filed.key] = filed
+    job_dir = tmp_path / "jobs" / "j1"
+    job_dir.mkdir(parents=True)
+
+    issue, workdir, _ = start_job_task(job(title="NG-7 Fix the board #repo:notes"), job_dir, repo)
+
+    assert issue.key == "NG-7" and wf.created == []
+    assert wf.in_progress == ["NG-7"]
+    assert json.loads((job_dir / "task.json").read_text()) == {"key": "NG-7"}
+    assert git(workdir, "branch", "--show-current").startswith("ng-7-")
+
+
+@pytest.mark.parametrize("title", [
+    "NG-99 Fix the board",       # a key this backend doesn't have
+    "OPS-7 Fix the board",       # another project's key
+    "Fix NG-7 on the board",     # a key, but not leading the item
+])
+def test_a_job_whose_item_names_no_task_here_gets_a_new_one(repo, wf, tmp_path, title):
+    wf.issues["NG-7"] = Issue("NG-7", "Fix the board", "")
+    job_dir = tmp_path / "jobs" / "j1"
+    job_dir.mkdir(parents=True)
+
+    issue, _, _ = start_job_task(job(title=title), job_dir, repo)
+
+    assert [i.title for i in wf.created] == [title]
+    assert issue.key == "NG-2"
+
+
+def test_a_backend_answering_with_another_task_is_not_reused(repo, wf, tmp_path, monkeypatch):
+    """A backend that resolves a key to some other task (a moved Jira issue)
+    is not taken as having the one the item names."""
+    monkeypatch.setattr(wf, "get", lambda key: Issue("NG-1", "Something else", ""))
+    job_dir = tmp_path / "jobs" / "j1"
+    job_dir.mkdir(parents=True)
+
+    issue, _, _ = start_job_task(job(title="NG-7 Fix the board"), job_dir, repo)
+
+    assert len(wf.created) == 1 and issue is wf.created[0]
+
+
+def test_a_keyed_item_whose_task_is_blocked_is_refused(repo, wf, tmp_path):
+    from workflow.session import TaskBlocked
+    blocked = Issue("NG-7", "Fix the board", "")
+    blocked.status = "BLOCKED"
+    wf.issues["NG-7"] = blocked
+    job_dir = tmp_path / "jobs" / "j1"
+    job_dir.mkdir(parents=True)
+
+    with pytest.raises(TaskBlocked, match="NG-7"):
+        start_job_task(job(title="NG-7 Fix the board"), job_dir, repo)
+    assert wf.created == [] and wf.in_progress == []
+
+
 def test_outside_a_configured_repo_it_runs_in_the_job_directory(wf, tmp_path, monkeypatch):
     monkeypatch.setattr("workflow.session.configured_repos", lambda project=None: {})
     job_dir = tmp_path / "jobs" / "j1"
@@ -1114,6 +1171,32 @@ def test_prepare_task_hands_a_cloud_runner_the_task_its_agent_works_in(repo, wf,
     assert git(handed["cwd"], "branch", "--show-current") == "ng-1-Find-a-show-to-watch-with-Cosmo"
     assert handed["prompt"] == "wf ai context for NG-1"
     assert handed["plugins"] == [str(tmp_path / "plugin")]
+
+
+def test_prepare_task_on_a_keyed_item_hands_over_that_task(repo, wf, tmp_path, monkeypatch):
+    """The cloud runner's path to a task takes the filed key too (PERSONAL-520)."""
+    from typer.testing import CliRunner
+
+    from workflow.cli_agent import agent_app
+
+    wf.issues["NG-7"] = Issue("NG-7", "Fix the board", "")
+    monkeypatch.setattr("workflow.deploy.jobs._job_context",
+                        lambda issue, job, workdir, wf_tools=False: "go")
+    monkeypatch.setattr("workflow.ai_providers.claude.skills_plugin_dir", lambda *a: None)
+    job_dir = tmp_path / "jobs" / "job-1234"
+    job_dir.mkdir(parents=True)
+    prompt = tmp_path / "prompt.md"
+    prompt.write_text("work through the list")
+    (job_dir / "title.txt").write_text("NG-7 Fix the board #repo:notes\n")
+    out = job_dir / "automation.json"
+
+    result = CliRunner().invoke(agent_app, [
+        "prepare-task", "--job-dir", str(job_dir), "--repo", str(repo),
+        "--prompt-file", str(prompt), "--out", str(out)])
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(out.read_text())["key"] == "NG-7"
+    assert wf.created == [] and wf.in_progress == ["NG-7"]
 
 
 def test_the_profiles_skills_are_fetched_and_loaded_as_a_plugin(tmp_path):
