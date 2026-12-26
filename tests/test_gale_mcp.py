@@ -1,5 +1,6 @@
 """Gale tools: a call goes through the gateway and its answer is waited for."""
 
+import base64
 import json
 from urllib.parse import unquote_plus
 
@@ -169,3 +170,25 @@ def test_a_button_gale_would_not_listen_to_is_said():
     deaf = FakeClient(made, by_op={"state": {"ok": False, "error": "busy"}})
     assert json.loads(tools_of(deaf)["gale_widget"]("Go", '<a href="gale:view?name=a">a</a>')) == {
         "gale": {"name": "laptop"}, "result": {"file": file}}
+
+
+def test_a_scene_is_built_in_gale_with_its_models_sent_along(tmp_path):
+    model = tmp_path / "part.glb"
+    model.write_bytes(b"glTF-bytes")
+    client = FakeClient({"ok": True, "data": {"scene": "Shop", "count": 2}})
+    tools = tools_of(client)
+    ops = [{"op": "add", "id": "bench", "shape": "box", "size": [2, 1, 1]},
+           {"op": "add", "id": "part", "model": str(model), "position": [0, 1, 0]}]
+    got = json.loads(tools["gale_scene"]("Shop", ops, side="right"))
+    assert got["result"] == {"scene": "Shop", "count": 2}
+    (event, body), = client.sent
+    assert (event, body["op"], body["args"]["name"], body["args"]["side"]) == ("gale:call", "scene", "Shop", "right")
+    sent = body["args"]["ops"]
+    assert sent[0] == ops[0]
+    assert "model" not in sent[1] and base64.b64decode(sent[1]["glb"]) == b"glTF-bytes" and sent[1]["position"] == [0, 1, 0]
+    # Only a .glb is a model; nothing is sent for one that is not.
+    (tmp_path / "part.stl").write_bytes(b"solid")
+    assert "glTF binary" in tools["gale_scene"]("Shop", [{"op": "add", "id": "x", "model": str(tmp_path / "part.stl")}])
+    assert len(client.sent) == 1
+    json.loads(tools["gale_scene_look"]("Shop"))
+    assert client.sent[-1][1]["args"] == {"name": "Shop", "ops": [], "look": True}

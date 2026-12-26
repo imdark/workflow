@@ -14,6 +14,12 @@ from workflow.deploy.terminal_serve import (
     Device, HarnessRefused, NotesGraphMcp, claude_launch, harness_argv, serve)
 
 
+@pytest.fixture(autouse=True)
+def no_sculta(monkeypatch):
+    """(Whether this machine could run sculta is not what these are about.)"""
+    monkeypatch.setattr("workflow.ai_context.sculta_server", lambda *a: None)
+
+
 # --- which command a harness runs ----------------------------------------------
 
 def test_harness_argv():
@@ -427,11 +433,21 @@ def test_a_dropped_connection_keeps_the_harness_and_its_output(tmp_path):
 
 def test_wfs_claude_gets_the_hooks_that_keep_its_place(tmp_path, monkeypatch):
     monkeypatch.setattr("workflow.session.apply_claude_env", lambda env, *a: env)
+    monkeypatch.setattr("workflow.ai_context.sculta_server", lambda *a: None)
     argv, env = claude_launch(["claude", "--resume", "c1"], tmp_path / "s", None, "/code/app", "sid-1")
     assert argv[:2] == ["claude", "--settings"] and argv[-2:] == ["--resume", "c1"]
     hooks = json.loads(Path(argv[2]).read_text())["hooks"]
     assert "SessionStart" in hooks and "Stop" in hooks
     assert env["WF_AI_SESSION_ID"] == "sid-1"
+
+
+def test_wfs_claude_can_build_3d_models_with_sculta(tmp_path, monkeypatch):
+    monkeypatch.setattr("workflow.session.apply_claude_env", lambda env, *a: env)
+    server = {"type": "stdio", "command": "/bin/npx", "args": ["-y", "-p", "sculta-3d@0.5.1", "sculta-mcp"]}
+    monkeypatch.setattr("workflow.ai_context.sculta_server", lambda *a: server)
+    argv, _ = claude_launch(["claude"], tmp_path / "s", NotesGraphMcp("https://ng", "w", "t"), "/code/app")
+    servers = json.loads(Path(argv[argv.index("--mcp-config") + 1]).read_text())["mcpServers"]
+    assert servers["sculta"] == server and "notesgraph" in servers
 
 
 def test_the_gateway_is_told_where_each_session_works_now(tmp_path):

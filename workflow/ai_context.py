@@ -1,4 +1,5 @@
 import sys
+from pathlib import Path
 from typing import Optional
 
 from workflow.recall import memory_block
@@ -230,6 +231,38 @@ def wf_tools_server() -> Optional[dict]:
     return {"type": "stdio", "command": sys.executable, "args": ["-m", "workflow.mcp"]}
 
 
+# sculta (github.com/wrong-nebula/sculta): 3D modelling for agents, its MCP server run as a process of its
+# own (it is GPL-3.0; nothing of it is linked into wf, Gale or NotesGraph). Pinned: a new version is taken
+# when it has been looked at, not whenever npm has one.
+SCULTA = "sculta"
+SCULTA_PACKAGE = "sculta-3d@0.5.1"
+SCULTA_ROOT = Path.home() / ".wf" / "3d"
+
+
+def sculta_server(config: Optional[dict] = None) -> Optional[dict]:
+    """sculta's MCP server as an mcpServers entry, its files (scripts it reads, models it exports) in
+    `ai.sculta_root` (default ~/.wf/3d); None when `ai.sculta` is false or there is no npx to run it with."""
+    import shutil
+    ai = (config or {}).get("ai") or {}
+    if ai.get("sculta", True) is False:
+        return None
+    npx = shutil.which("npx")
+    if not npx:
+        return None
+    root = Path(str(ai.get("sculta_root") or SCULTA_ROOT)).expanduser()
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return None
+    return {"type": "stdio", "command": npx, "args": ["-y", "-p", SCULTA_PACKAGE, "sculta-mcp", "--root", str(root)]}
+
+
+def agent_servers(config: Optional[dict] = None) -> dict:
+    """The MCP servers wf adds to a Claude session of its own: wf-tools and sculta, those that can run here."""
+    servers = {WF_TOOLS: wf_tools_server(), SCULTA: sculta_server(config)}
+    return {name: server for name, server in servers.items() if server}
+
+
 def wf_tools_section(task_key: str) -> str:
     return f"""
 AVAILABLE MCP TOOLS:
@@ -261,6 +294,11 @@ mcp__wf-tools__<name>). Pass task_key="{task_key}" to the search tools.
 - get_wf_commands: Get list of available wf commands
 - get_config_value: Get a configuration value
 - set_config_value: Set a configuration value
+- gale_scene / gale_scene_look: Build a live 3D scene in the person's Gale editor (things, models,
+  lights, ground, sky, camera), changed in place call after call; they can orbit, fly or walk in it.
+  For a real part or prop, model it with the sculta MCP server (mcp__sculta__eval, Z-up, metres),
+  export a .glb (out: ["name.glb"], written in ~/.wf/3d or ai.sculta_root), and add it to the
+  scene with "model": "<that file's full path>".
 
 Before redoing an investigation, search past conversations: an earlier
 session may already have the answer.

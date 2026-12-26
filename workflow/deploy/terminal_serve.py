@@ -165,19 +165,30 @@ def claude_launch(argv: list, session_dir: Path,
     from workflow.projects import project_for_path
 
     env: dict = {}
-    apply_claude_env(env, project_for_path(cwd) if cwd else None)
+    project = project_for_path(cwd) if cwd else None
+    apply_claude_env(env, project)
     if session_id and not any(a == "--settings" or a.startswith("--settings=") for a in argv):
         session_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         hooks = session_dir / "state-hooks.json"
         hooks.write_text(json.dumps(hook_settings()))
         argv = [argv[0], "--settings", str(hooks), *argv[1:]]
         env[ID_ENV] = session_id
-    if mcp:
+    servers = dict(mcp.config()["mcpServers"]) if mcp else {}
+    # (And sculta, for building 3D models, as `wf ai` has it.)
+    try:
+        from workflow.ai_context import SCULTA, sculta_server
+        from workflow.config import load_effective_config
+        sculta = sculta_server(load_effective_config(project))
+    except Exception:
+        sculta = None
+    if sculta:
+        servers[SCULTA] = sculta
+    if servers:
         session_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         path = session_dir / "mcp.json"
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w") as f:
-            json.dump(mcp.config(), f)
+            json.dump({"mcpServers": servers}, f)
         argv = [argv[0], "--mcp-config", str(path), *argv[1:]]
     return argv, env
 

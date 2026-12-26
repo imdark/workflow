@@ -254,6 +254,25 @@ def button_page(title: str, label: str, cmd: str, note: Optional[str] = None, co
 """
 
 
+# A scene's models go to Gale inside the call, which may not be bigger than the server lets through.
+MAX_MODEL = 6 * 1024 * 1024
+
+
+def _with_model(op: dict) -> dict:
+    """A scene change with its "model" file (a .glb on this machine) put in it, as Gale takes it ("glb")."""
+    if not isinstance(op, dict) or "model" not in op:
+        return op
+    path = Path(str(op["model"])).expanduser()
+    if path.suffix.lower() != ".glb":
+        raise RuntimeError(f"{path}: a model is a .glb file (glTF binary); export one as that")
+    data = path.read_bytes()
+    if len(data) > MAX_MODEL:
+        raise RuntimeError(f"{path} is {len(data) // 1024} KB; models over {MAX_MODEL // 1024 // 1024} MB are not sent")
+    out = {k: v for k, v in op.items() if k != "model"}
+    out["glb"] = base64.b64encode(data).decode()
+    return out
+
+
 def register(mcp, link: Optional[GaleLink] = None) -> None:
     """Add the Gale tools to `mcp`."""
     use = link or _link
@@ -359,6 +378,52 @@ def register(mcp, link: Optional[GaleLink] = None) -> None:
         """Bring back a saved Gale view (its panes, tabs and sessions), or save the
         current layout as one. Views are kept in NotesGraph, for every Gale."""
         return _said(lambda: use.call("view", {"name": name, "save": True if save else None}, gale))
+
+    @mcp.tool()
+    def gale_scene(
+        name: Annotated[str, "The scene's name: the same name again changes that scene where it is"],
+        ops: Annotated[list[dict], "The changes, in order (see above)"],
+        side: Side = None,
+        show: Annotated[bool, "Bring the scene to the front if it is not on show"] = True,
+        gale: GaleName = None,
+    ) -> str:
+        """Build a live 3D scene in Gale, which the person can orbit, fly or walk around in.
+
+        A scene opens in a tab or pane the first time; after that each call changes it in
+        place (no reload), so call it again and again as you build. Gale keeps what is in
+        it, across restarts too. Positions are [x, y, z] in metres, y up, the ground at y=0;
+        rotations are degrees about x, y, z; colours CSS ("#a0522d", "orange").
+        Each change is an object with an "op":
+        - {"op": "add", "id", "shape": "box|sphere|cylinder|cone|torus|plane", "size": [w, h, d]
+           (sphere [diameter], cylinder/cone [diameter, height], torus [diameter, thickness]),
+           "position", "rotation", "scale", "color", "metalness", "roughness", "opacity",
+           "emissive", "shadows", "spin": [degrees a second about x, y, z]}
+          or, for a model, "model": "/path/to/part.glb" (a glTF binary on this machine, e.g.
+          one sculta exported) instead of "shape".
+        - {"op": "set", "id", ...}: change only what it says of a thing (moves, colours...).
+        - {"op": "remove", "id"}
+        - {"op": "light", "id", "kind": "sun|point|spot|ambient|sky", "color", "intensity",
+           "position", "target", "distance", "angle", "shadows", "ground" (sky's lower colour)}.
+          A new scene has a "sun" and a "sky" light already.
+        - {"op": "ground", "size", "color", "grid": true|false, "visible"}
+        - {"op": "sky", "color"} or {"op": "sky", "top", "bottom"}; "fog": [near, far] or null.
+        - {"op": "camera", "position", "target", "mode": "orbit|fly|walk", "fov"}
+        - {"op": "clear"}: back to an empty scene (ground, sky, sun).
+        Use gale_scene_look to see what a scene holds."""
+        def build():
+            changes = [_with_model(op) for op in ops]
+            return use.call("scene", {"name": name, "ops": changes, "side": side,
+                                      "show": None if show else False}, gale)
+        return _said(build)
+
+    @mcp.tool()
+    def gale_scene_look(
+        name: Annotated[str, "The scene's name"],
+        gale: GaleName = None,
+    ) -> str:
+        """What a scene in Gale holds now: each thing, light, the ground, sky and camera, as
+        the change that would make it so (a model's file is given by its size)."""
+        return _said(lambda: use.call("scene", {"name": name, "ops": [], "look": True}, gale))
 
     @mcp.tool()
     def gale_send(

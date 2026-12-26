@@ -242,12 +242,20 @@ class ClaudeProvider(AIProvider):
         task_dir.mkdir(parents=True, exist_ok=True)
 
         # wf-tools, added to the servers Claude already has, so the prompt's
-        # search_task_facts / search_past_conversations are really there.
-        if self.loads_wf_tools(args):
-            from workflow.ai_context import WF_TOOLS, wf_tools_server
-            mcp_file = task_dir / "wf-tools-mcp.json"
-            mcp_file.write_text(json.dumps({"mcpServers": {WF_TOOLS: wf_tools_server()}}))
-            args = [f"--mcp-config={mcp_file}", *args]
+        # search_task_facts / search_past_conversations are really there; and
+        # sculta, for building 3D models (shown in Gale with gale_scene).
+        if "--strict-mcp-config" not in args:
+            from workflow.ai_context import agent_servers
+            from workflow.config import load_effective_config
+            try:
+                config = load_effective_config(project)
+            except Exception:
+                config = {}
+            servers = agent_servers(config)
+            if servers:
+                mcp_file = task_dir / "wf-tools-mcp.json"
+                mcp_file.write_text(json.dumps({"mcpServers": servers}))
+                args = [f"--mcp-config={mcp_file}", *args]
 
         # What the agent is doing (working, waiting on the person, done) goes
         # with the session's report, for its row and for notifications.
