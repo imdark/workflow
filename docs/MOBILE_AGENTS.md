@@ -2,6 +2,9 @@
 
 Status: design (PERSONAL-144, 2026-10-21). Phase 1 is built: checkpoints
 in the job directory and same-device resume (`workflow/deploy/checkpoint.py`).
+Phase 2 is built (PERSONAL-395 in notes-graph, PERSONAL-399 here, 2026-11-28):
+`wf agent serve` uploads each new checkpoint and hands a run over when it is
+moved; the server and the cloud runner restore it. See "Phase 2 as built".
 
 A run today lives and dies on the device that claimed it. If that device
 drops off the network, the server notes "Lost contact" once the lease runs
@@ -205,6 +208,37 @@ fail, saying why ("no checkout of notes-graph on gem4").
    access and budget carried over, device capabilities in the dialog.
 5. **Other providers.** opencode and flow have no session we restore;
    they continue from the transcript and handoff only.
+
+### Phase 2 as built: the laptop's side (`workflow/deploy/jobs.py`)
+
+- **Upload.** On each reporter tick, a checkpoint whose `seq` is newer than
+  the last one sent is packed (`checkpoint.pack`: a gzipped tar of the
+  top-level `manifest.json`, `work.bundle`, `session.jsonl`, `handoff.md`,
+  nothing else) and sent to `POST /jobs/<id>/checkpoint?seq=<n>` on a thread
+  of its own, one at a time. A network error is tried again on a later tick,
+  with the newest checkpoint by then. A 404 (a server from before
+  checkpoints) stops uploads for that job; a 400 (too big, or the job
+  stopped running) skips that one checkpoint.
+- **`moved`.** A report answered with status `moved` stops the agent like a
+  cancel, but keeps the worktree and the checkpoint ref.
+- **`moveTo`.** A report answered with `moveTo` stops the agent, takes a last
+  checkpoint (why `move`) from the serve process (`checkpoint.take_last`,
+  from base.json, session.json and the last manifest, since the run's own
+  checkpointer ended with job_exec), uploads it, and reports status `moved`
+  with the transcript not yet sent. If the checkpoint fails it reports
+  `moved` anyway; the server moves the run from the newest it has.
+- **Errors.** The checkpoint job_exec takes as a run fails is uploaded before
+  the error is reported, so Continue elsewhere starts from the latest.
+- **Manifest.** Adds `cwd` (where the agent worked), `repo.top` (the repo's
+  top level, so the cloud places `cwd` in the same subfolder) and
+  `repo.headBranch` (the branch checked out, absent on a detached HEAD).
+- **Bundle.** `refs/wf/checkpoints/<job> --not --remotes=origin`, so its
+  prerequisites are commits origin has (the base may be a local commit
+  never pushed); `base..ref` in a repo with no remote-tracking refs.
+
+Not built yet: the handoff turn (`handoff.md` is uploaded when present, but
+nothing writes it), and the orphan checkpoint a fenced runner would send
+(phase 3).
 
 ## Questions left open
 
