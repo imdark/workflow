@@ -445,6 +445,8 @@ POST .../jobs/:id/report                                    done | error
 wf agent serve              # claim and run jobs for this machine
 wf agent serve --once       # take at most one job, then exit
 wf agent jobs               # recent jobs and their outcomes
+wf agent worktrees          # what jobs left in their own worktrees
+wf agent worktrees --clean  # remove the merged ones nothing is using
 ```
 
 `serve` defaults to whichever registered agent target *is* this machine, so it
