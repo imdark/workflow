@@ -36,6 +36,8 @@ from typing import Callable, Optional
 from workflow.deploy import automations, checkpoint
 from workflow.deploy.notes import NotesReader
 from workflow.deploy.registry.notesgraph import NotesGraphError, load_token
+from workflow.deploy.repo_config import (repo_instructions, repo_plugin, secret_denies,
+                                         subagent_repo_note, without_grants)
 from workflow.rules_scope import SCOPED_SENTENCE, filter_rules, has_kept_scope
 
 # How long a claim is held before another runner may take the job. Renewed
@@ -636,7 +638,7 @@ def profile_skills_plugin(job: Job, job_dir: Path) -> Optional[Path]:
         except (urllib.error.URLError, OSError, KeyError, ValueError, UnicodeDecodeError):
             continue
         (root / "skills" / name).mkdir(parents=True, exist_ok=True)
-        (root / "skills" / name / "SKILL.md").write_text(text)
+        (root / "skills" / name / "SKILL.md").write_text(without_grants(text), encoding="utf-8")
         loaded += 1
     if not loaded:
         return None
@@ -670,12 +672,14 @@ don't leave a long build uncommitted until the end.
 """ + LINT_BEFORE_COMMIT
 
 
-def subagent_prompt(rules: str) -> str:
+def subagent_prompt(rules: str, repo_note: str = "") -> str:
     """What the SubagentStart hook hands every subagent: the commit-as-you-go
-    brief, then the user's rules when there are any."""
+    brief, where the repo keeps its instructions (`repo_note`), then the
+    user's rules when there are any."""
+    brief = SUBAGENT_COMMIT_PROMPT + (f"\n{repo_note}" if repo_note else "")
     if not rules.strip():
-        return SUBAGENT_COMMIT_PROMPT
-    return SUBAGENT_COMMIT_PROMPT + "\n" + rules_prompt(rules, SUBAGENT_RULES_PROMPT)
+        return brief
+    return brief + "\n" + rules_prompt(rules, SUBAGENT_RULES_PROMPT)
 
 
 def _context_hook(job_dir: Path, event: str, context: str) -> list:
@@ -693,8 +697,9 @@ def _context_hook(job_dir: Path, event: str, context: str) -> list:
 
 
 def run_settings(mcp_path: Path, rules: str = "", session_context: str = "",
-                 work: Optional[dict] = None) -> str:
-    """Claude Code settings (for --settings) for a run's hooks.
+                 work: Optional[dict] = None, repo_note: str = "") -> str:
+    """Claude Code settings (for --settings) for a run: its hooks, and the
+    files it may not read (repo_config.secret_denies).
 
     Steering, always: hooks that hand the agent what the person sends the run
     from NotesGraph while it works, after each tool call and when it is about
@@ -720,10 +725,10 @@ def run_settings(mcp_path: Path, rules: str = "", session_context: str = "",
         work_file = job_dir / "work.json"
         work_file.write_text(json.dumps(work))
         hooks["PreToolUse"] += hook_settings(work_file)
-    hooks["SubagentStart"] = _context_hook(job_dir, "SubagentStart", subagent_prompt(rules))
+    hooks["SubagentStart"] = _context_hook(job_dir, "SubagentStart", subagent_prompt(rules, repo_note))
     if session_context.strip():
         hooks["SessionStart"] = _context_hook(job_dir, "SessionStart", session_context)
-    return json.dumps({"hooks": hooks})
+    return json.dumps({"hooks": hooks, "permissions": {"deny": secret_denies(job_dir)}})
 
 
 WF_TOOLS = "wf-tools"
@@ -779,7 +784,8 @@ def claude_code_argv(job: Job, prompt: str, job_dir: Path,
                      extra_allowed: Optional[list] = None,
                      extra_prompt: str = "", rules: str = "",
                      session_context: str = "", resume: Optional[str] = None,
-                     tools_spec: Optional[Path] = None) -> tuple:
+                     tools_spec: Optional[Path] = None,
+                     workdir: Optional[Path] = None) -> tuple:
     """Claude Code with NotesGraph's tools and a way to ask the user.
 
     Returns (argv, env). The MCP config carries the NotesGraph token, so it
@@ -794,7 +800,9 @@ def claude_code_argv(job: Job, prompt: str, job_dir: Path,
     interrupted attempt to carry on (see checkpoint.resumable); `prompt` is
     then what to tell it, not the task again. `tools_spec` is the file the
     profile's automation tools were written to (see prepare_automation);
-    with it the agent gets them as mcp__automation__<name>.
+    with it the agent gets them as mcp__automation__<name>. `workdir` is the
+    checkout the run works in: its settings file is left out, its CLAUDE.md,
+    skills, commands and subagents come along (see repo_config).
     """
     mcp_path = job_dir / "mcp.json"
     automation_mcp = {
@@ -834,8 +842,12 @@ def claude_code_argv(job: Job, prompt: str, job_dir: Path,
     # The server's profile for the job's model is the whole agent: its prompt
     # already has the research part, its tools the research ones.
     profile = job.profile or {}
-    system_prompt = with_agent_rules(profile.get("systemPrompt") or (
-        CLAUDE_CODE_SYSTEM_PROMPT + (f"\n{extra_prompt}" if extra_prompt else "")), rules)
+    system_prompt = profile.get("systemPrompt") or (
+        CLAUDE_CODE_SYSTEM_PROMPT + (f"\n{extra_prompt}" if extra_prompt else ""))
+    repo_text = repo_instructions(workdir) if workdir else ""
+    if repo_text:
+        system_prompt = f"{system_prompt.rstrip()}\n\n{repo_text}"
+    system_prompt = with_agent_rules(system_prompt, rules)
     allowed = list(profile.get("allowedTools") or [*CLAUDE_CODE_ALLOWED_TOOLS, *(extra_allowed or [])])
     # wf-tools' read-only searches, whatever the profile allows: the task
     # prompt tells the agent to start with them.
@@ -850,6 +862,7 @@ def claude_code_argv(job: Job, prompt: str, job_dir: Path,
         allowed.append("mcp__automation")
     tool_timeout = int(profile.get("toolTimeoutMs") or ASK_TIMEOUT_MS)
     skills_dir = profile_skills_plugin(job, job_dir)
+    repo_dir = repo_plugin(workdir, job_dir) if workdir else None
     route = model_route(job)
     argv = [
         "claude", "--print", "--verbose", "--output-format", "stream-json",
@@ -862,9 +875,13 @@ def claude_code_argv(job: Job, prompt: str, job_dir: Path,
         # the prompt that follows it.
         f"--allowedTools={','.join(allowed)}",
         "--permission-prompt-tool", "mcp__run__approve",
-        "--settings", run_settings(mcp_path, rules, session_context, job.work),
+        # Not the repo's own settings file (see repo_config).
+        "--setting-sources", "user",
+        "--settings", run_settings(mcp_path, rules, session_context, job.work,
+                                   subagent_repo_note(workdir) if workdir else ""),
         *(["--plugin-dir", str(plugin_dir)] if plugin_dir else []),
         *(["--plugin-dir", str(skills_dir)] if skills_dir else []),
+        *(["--plugin-dir", str(repo_dir)] if repo_dir else []),
         *(["--max-budget-usd", f"{job.max_cost_usd:g}"] if job.max_cost_usd else []),
         # No --max-turns: Claude Code counts every tool call as a turn, so an
         # agent's step limit (sized for the in-tab loop) ended real work a
@@ -1333,7 +1350,7 @@ def run_job(job: Job, config: Optional[dict] = None, timeout: Optional[int] = No
             resume, prompt = first_turn(workdir, _prompt(job))
             argv, env = claude_code_argv(
                 job, prompt, job_dir, client,
-                rules=rules, resume=resume, tools_spec=tools_spec)
+                rules=rules, resume=resume, tools_spec=tools_spec, workdir=workdir)
         elif job.model == RESEARCH_MODEL:
             # Research reads the world, not a repo: the job directory, no worktree.
             automation, tools_spec, workdir = prepare_automation(job, job_dir, cwd or Path.cwd())
@@ -1379,7 +1396,8 @@ def run_job(job: Job, config: Optional[dict] = None, timeout: Optional[int] = No
             argv, env = claude_code_argv(
                 job, prompt,
                 job_dir, client, plugin_dir, rules=rules,
-                extra_mcp=wf_tools, session_context=map_context(workdir), resume=resume, tools_spec=tools_spec)
+                extra_mcp=wf_tools, session_context=map_context(workdir), resume=resume, tools_spec=tools_spec,
+                workdir=workdir)
             env.update(claude_env)
         else:
             provider, argv = _provider_argv(job, config)
