@@ -96,10 +96,15 @@ def start(config=None, foreground: bool = False) -> dict:
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
     log = LOG_FILE.open("a")
+    # Started from a session that already goes through the proxy, the daemon
+    # would inherit its own address and capture whatever it runs itself.
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("ANTHROPIC_BASE_URL", "OPENAI_BASE_URL", "ANTHROPIC_CUSTOM_HEADERS")}
     process = subprocess.Popen(
         [sys.executable, "-m", "workflow.proxy.daemon", "--serve"],
         stdout=log, stderr=log, stdin=subprocess.DEVNULL,
         start_new_session=True,  # survive the launching shell
+        env=env,
     )
     _write_pid(process.pid, host, port)
 
