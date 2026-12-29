@@ -1,6 +1,7 @@
 import json
 import subprocess
 import os
+import re
 import uuid
 import sys
 import threading
@@ -90,6 +91,37 @@ def resumes_session(args) -> bool:
         if arg in RESUME_FLAGS or arg.split("=", 1)[0] in RESUME_FLAGS:
             return True
     return False
+
+
+CONVERSATION_ID = re.compile(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.IGNORECASE)
+
+
+def without_lost_resume(args, config_dir=None) -> tuple:
+    """(args, lost): `args` without resuming a conversation that Claude has no
+    transcript of, and that conversation's id; (args, None) when there is
+    nothing to leave out.
+
+    Claude writes a transcript from the first message on, so a session nobody
+    wrote to has an id that `--resume` refuses ("No conversation found with
+    session ID"). Only a full id is looked up: `--resume` takes a search term
+    too. `config_dir` is the account's CLAUDE_CONFIG_DIR (none: ~/.claude).
+    """
+    args = list(args or [])
+    for i, arg in enumerate(args):
+        flag, eq, value = arg.partition("=")
+        if flag not in ("-r", "--resume"):
+            continue
+        end = i + 1
+        if not eq:
+            value = args[end] if end < len(args) else ""
+            end += 1
+        if not CONVERSATION_ID.fullmatch(value):
+            return args, None
+        config = Path(config_dir).expanduser() if config_dir else Path.home() / ".claude"
+        if any((config / "projects").glob(f"*/{value}.jsonl")):
+            return args, None
+        return [a for a in args[:i] + args[end:] if a != "--fork-session"], value
+    return args, None
 
 
 # Verbs of the claude CLI (`claude --help`, plus remote-control, which it
