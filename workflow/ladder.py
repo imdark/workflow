@@ -310,6 +310,8 @@ def _parse_facts(raw: str) -> list:
             "type": ftype if ftype in FACT_TYPES else "fact",
             "content": content,
             "confidence": _confidence(item.get("confidence")),
+            # Facts read from git history say which change they came from.
+            **{k: item[k] for k in ("source", "date") if item.get(k)},
         })
     return facts
 

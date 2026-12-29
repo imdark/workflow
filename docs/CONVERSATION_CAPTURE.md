@@ -136,6 +136,27 @@ Summaries run through the configured `ai.provider` in non-interactive mode. If
 the provider is missing the ladder degrades to a no-op: the raw transcript is
 the durable artifact and summaries are a convenience on top.
 
+### Facts from git history
+
+```bash
+wf mem import --git                  # the 50 newest PRs and commits not read yet
+wf mem import --git --passes 6       # down to the newest 300
+wf mem facts --task repo:owner/name  # what was learned
+```
+
+A merged pull request counts as one change (description, commit messages and
+diff); a commit that belongs to no pull request is one on its own. Each pass
+asks the provider for the decisions in them and what caused each, and saves
+those as facts under `repo:owner/name`, with the PR number or commit they came
+from. `search_task_facts` with a query searches them next to the task's own
+facts, from any checkout of the repository.
+
+A re-run starts with what was merged since, then goes deeper. What was read is
+kept in `~/.wf/memory/git/`. `--repo` picks another checkout, `--branch` the
+branch PRs merge into when it is not origin's default. It reads what is
+already fetched, so `git fetch` first. Without `gh`, PR descriptions are
+missing and only commit messages and diffs are read.
+
 ## Configuration reference
 
 ```yaml

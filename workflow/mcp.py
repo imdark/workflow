@@ -40,14 +40,17 @@ def _task_key_or_current(task_key):
 
 @mcp.tool()
 def search_task_facts(
-    query: Annotated[str, "Words the fact must contain; empty lists every fact"] = "",
-    task_key: Annotated[str, "Task key (optional, defaults to the current task)"] = None,
+    query: Annotated[str, "Words the fact must contain; empty lists every fact of the task"] = "",
+    task_key: Annotated[str, "Task key (optional, defaults to the current task), or repo:owner/name "
+                             "for only a repository's facts"] = None,
     limit: Annotated[int, "Maximum facts to return"] = 20,
 ) -> str:
-    """Search durable facts (decisions, constraints, preferences) recorded for a task"""
+    """Search durable facts (decisions, constraints, preferences) recorded for a task, and, with a query, the decisions and their causes found in this repository's merged PRs and commits"""
+    import os
+    from workflow.git_facts import repo_key
     from workflow.recall import search_facts
     try:
-        hits = search_facts(query, _task_key_or_current(task_key), limit=limit)
+        hits = search_facts(query, _task_key_or_current(task_key), limit=limit, repo=repo_key(os.getcwd()))
     except Exception as e:
         return f"Error: {str(e)}"
     if not hits:
