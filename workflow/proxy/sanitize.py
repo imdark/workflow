@@ -63,6 +63,10 @@ def clean_turns(turns, drop_tools: bool = False, max_tool_chars: int = 800) -> l
     """
     out = []
     for turn in turns:
+        # The agent's own system prompt: about 50k characters of Claude Code
+        # instructions, up to half of what a summary was given to read.
+        if turn.role == "system":
+            continue
         if turn.role in ("tool_call", "tool_result"):
             if drop_tools:
                 continue
