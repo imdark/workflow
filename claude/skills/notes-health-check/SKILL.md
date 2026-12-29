@@ -36,10 +36,26 @@ note is slow and rarely needed.
 2. **Dangling links.** A `[[wikilink]]` or link whose target does not exist.
    Say which note has it and what it points at; suggest the nearest existing
    title if there is one.
-3. **Near-duplicates.** Two notes whose titles differ only by case, spacing,
-   punctuation, a plural, or a prefix like `Summary:` or `Re:`; and pairs
-   `semantic_search` ranks very close whose first paragraphs say the same
-   thing. Propose which to keep and offer the merge as a to-do. Do not merge.
+3. **Near-duplicates.** Start from `duplicateTitles` in `notes_health`, then
+   pairs `semantic_search` ranks very close whose first paragraphs say the
+   same thing. Sharing a title does not make two notes duplicates, so split
+   each group:
+   - **Copies.** `copies` names notes whose text a fuller note already has.
+     Without that field, or for notes under 100 words (the tool doesn't
+     compare those), read them. Offer the merge as a to-do, on the Duplicates
+     page. Keep the note with the most files or the one other notes link to,
+     and name any video, image or link only the other copy has.
+   - **Different notes, same title.** Two meetings, two products, two pages of
+     one site. Offer a clearer title for each, from what it says: the video or
+     post it holds, the meeting's date. Leave `conversations` notes and
+     journal days alone; the app finds them by title.
+   - **Two pages for one journal day.** Offer to move one page's tasks to the
+     other.
+   - **Unfinished clips** that only say "Clipping the page…". Offer to clip
+     again or delete.
+
+   Do not merge or rename. Never suggest "Merge all" on the Duplicates page:
+   it also combines different notes that share a title.
 4. **Stale facts.** In the `Agent memory` note and the notes linked under it,
    a fact dated `as of <date>` more than six months ago, or that names an age
    or a plan with a date now past. List each with the note and the line.
