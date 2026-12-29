@@ -173,3 +173,16 @@ def test_cli_runs_a_claude_verb_untouched_under_the_project_account():
     call.assert_called_once_with(["claude", "remote-control", "--name", "x"])
     env.assert_called_once_with(project="acme")
     assert p.calls == []  # no session: nothing piped, no wf-tools config
+
+
+def test_a_resume_of_a_conversation_without_a_transcript_is_left_out(tmp_path):
+    from workflow.ai_providers.claude import without_lost_resume
+    lost, kept = "ab849e0c-18bb-48f4-8b0e-35cae5ba6805", "e633a1cb-419e-4975-a999-a3c3cb59d8cf"
+    (tmp_path / "projects" / "-code-app").mkdir(parents=True)
+    (tmp_path / "projects" / "-code-app" / f"{kept}.jsonl").write_text("{}")
+    assert without_lost_resume(["--model", "opus", "--resume", lost], tmp_path) == (["--model", "opus"], lost)
+    assert without_lost_resume(["-r", lost, "--fork-session", "hi"], tmp_path) == (["hi"], lost)
+    assert without_lost_resume([f"--resume={lost}"], tmp_path) == ([], lost)
+    # One it has, the picker, a search term, and no resume at all: as they are.
+    for args in (["--resume", kept], ["-r"], ["--resume", "the login bug"], ["-c"], []):
+        assert without_lost_resume(args, tmp_path) == (args, None)

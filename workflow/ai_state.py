@@ -116,7 +116,7 @@ def state_of(event: dict) -> Optional[tuple]:
 def place_of(event: dict) -> dict:
     """Where the agent of a hook's input works now, and in which conversation: those of its keys it says."""
     place = {}
-    for key, field in (("cwd", "cwd"), ("conversation", "session_id")):
+    for key, field in (("cwd", "cwd"), ("conversation", "session_id"), ("transcript", "transcript_path")):
         value = event.get(field)
         if isinstance(value, str) and value and len(value) <= 1024:
             place[key] = value
@@ -178,9 +178,13 @@ def read_state(session_id: str, folder: Path = STATE_DIR) -> Optional[dict]:
 
 def read_place(session_id: str, folder: Path = STATE_DIR) -> dict:
     """Where the session's agent was last said to work ("cwd"), its conversation ("conversation") and the folder
-    that began in ("conversationCwd"), as NotesGraph is told them: those it has been said."""
+    that began in ("conversationCwd"), as NotesGraph is told them: those it has been said. A conversation nobody
+    has written in yet is not told: Claude has no transcript of it, and so could not resume it."""
     path = state_path(session_id, folder)
     record = _record(path) if path else {}
+    transcript = record.get("transcript")
+    if isinstance(transcript, str) and transcript and not os.path.exists(transcript):
+        record = {k: v for k, v in record.items() if k not in ("conversation", "conversation_cwd")}
     keys = (("cwd", "cwd"), ("conversation", "conversation"), ("conversationCwd", "conversation_cwd"))
     return {out: record[k] for out, k in keys if isinstance(record.get(k), str) and record[k]}
 

@@ -130,3 +130,15 @@ def test_a_change_of_state_is_reported_at_once_not_at_the_heartbeat():
         assert len(client.sent) == 2
     finally:
         report._stop.set()
+
+
+def test_a_conversation_is_told_once_claude_has_a_transcript_of_it(tmp_path):
+    """Resuming one nobody wrote in is refused: "No conversation found with session ID"."""
+    from workflow.ai_state import read_place
+    transcript = tmp_path / "conv-1.jsonl"
+    states = tmp_path / "states"
+    said = {"cwd": "/code/app", "session_id": "conv-1", "transcript_path": str(transcript)}
+    run_hook(states, {"hook_event_name": "SessionStart", **said})
+    assert read_place("abc123", states) == {"cwd": "/code/app"}
+    transcript.write_text("{}\n")
+    assert read_place("abc123", states) == {"cwd": "/code/app", "conversation": "conv-1", "conversationCwd": "/code/app"}

@@ -3418,7 +3418,7 @@ def ai(
     """
     # Use configurable AI provider
     from workflow.ai import get_ai_provider
-    from workflow.ai_providers.claude import resumes_session, prints_once, runs_command
+    from workflow.ai_providers.claude import resumes_session, prints_once, runs_command, without_lost_resume
     from workflow.memory import save_session, save_summary, save_meta
     from workflow.pid_manager import create_ai_pid_file, remove_ai_pid_file
     from workflow.projects import (get_default_repo, get_project, get_current_project,
@@ -3480,6 +3480,14 @@ def ai(
         from workflow.session import apply_claude_env
         apply_claude_env(project=session_project)
         raise typer.Exit(subprocess.call(["claude", *claude_args]))
+
+    if resumes_session(claude_args):
+        from workflow import claude_accounts
+        account = dict(os.environ)
+        claude_accounts.apply(account, session_project)
+        claude_args, lost = without_lost_resume(claude_args, account.get(claude_accounts.ENV_VAR))
+        if lost:
+            say(f"ℹ️  Conversation {lost} has nothing in it to resume; starting a new one")
 
     # Create PID file to track this AI session
     pid_file = None

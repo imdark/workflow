@@ -441,6 +441,17 @@ def test_wfs_claude_gets_the_hooks_that_keep_its_place(tmp_path, monkeypatch):
     assert env["WF_AI_SESSION_ID"] == "sid-1"
 
 
+def test_wfs_claude_starts_afresh_when_the_conversation_has_no_transcript(tmp_path, monkeypatch):
+    monkeypatch.setattr("workflow.session.apply_claude_env",
+                        lambda env, *a: env.update({"CLAUDE_CONFIG_DIR": str(tmp_path / "account")}))
+    conversation = "ab849e0c-18bb-48f4-8b0e-35cae5ba6805"
+    start = lambda: claude_launch(["claude", "--resume", conversation], tmp_path / "s", None, "/code/app", "sid-1")[0]
+    assert "--resume" not in start() and conversation not in start()
+    (tmp_path / "account" / "projects" / "-code-app").mkdir(parents=True)
+    (tmp_path / "account" / "projects" / "-code-app" / f"{conversation}.jsonl").write_text("{}")
+    assert start()[-2:] == ["--resume", conversation]
+
+
 def test_wfs_claude_can_build_3d_models_with_sculta(tmp_path, monkeypatch):
     monkeypatch.setattr("workflow.session.apply_claude_env", lambda env, *a: env)
     server = {"type": "stdio", "command": "/bin/npx", "args": ["-y", "-p", "sculta-3d@0.5.1", "sculta-mcp"]}

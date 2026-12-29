@@ -158,6 +158,7 @@ def claude_launch(argv: list, session_dir: Path,
     Returns (argv, env). The MCP config carries the token, so it is written
     owner-only into the session's own folder, removed when the session ends.
     """
+    from workflow.ai_providers.claude import without_lost_resume
     from workflow.ai_sessions import ID_ENV
     from workflow.ai_state import hook_settings
     from workflow.session import apply_claude_env
@@ -167,6 +168,8 @@ def claude_launch(argv: list, session_dir: Path,
     env: dict = {}
     project = project_for_path(cwd) if cwd else None
     apply_claude_env(env, project)
+    # (A conversation nobody wrote in has no transcript to resume: a new one, not a refusal.)
+    argv, _ = without_lost_resume(argv, env.get("CLAUDE_CONFIG_DIR"))
     if session_id and not any(a == "--settings" or a.startswith("--settings=") for a in argv):
         session_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         hooks = session_dir / "state-hooks.json"
