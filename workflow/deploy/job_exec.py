@@ -39,7 +39,8 @@ from pathlib import Path
 from typing import Optional, TextIO
 
 from workflow.deploy.checkpoint import Checkpointer, run_base
-from workflow.deploy.api_key import ENV_VAR as API_KEY_ENV, agent_env
+from workflow.deploy.api_key import (
+    ENV_VAR as API_KEY_ENV, agent_env, is_out_of_credit, mark_out_of_credit)
 from workflow.deploy.profile_automation import (SECRET_ENV, TOOLS_FILE, handed_over,
                                                 kill_running, retarget_tools, run_steps,
                                                 write_private)
@@ -185,6 +186,31 @@ class Narrator:
             self.say(f"✗ failed after {self.steps} turns{tail}: {_short(self.error, 300)}")
         elif self.result is not None:
             self.say(f"✓ finished in {self.steps} turns{tail}")
+
+
+OUT_OF_CREDIT_LINE = (
+    "! Billing: the Anthropic API key is out of credit, so this run goes on with "
+    "the Claude subscription. Add credit in the Anthropic Console to bill runs "
+    "to the key again.")
+
+OUT_OF_CREDIT_PROMPT = (
+    "The run was cut off by a billing error, not by anything you did. It is "
+    "sorted out: go on with the task from where you stopped.")
+
+
+def _after_credit_argv(argv: list, narrator: "Narrator") -> list:
+    """The command for the run's second go, on the subscription. A Claude run
+    that had got somewhere resumes its session, so its work is kept; one
+    refused on its first turn has nothing to resume and is started again."""
+    if not (argv[0] == "claude" and "--print" in argv
+            and narrator.session_id and narrator.steps > 1):
+        return argv
+    argv = list(argv[:-1])  # The prompt is last (jobs.claude_code_argv).
+    if "--resume" in argv:
+        argv[argv.index("--resume") + 1] = narrator.session_id
+    else:
+        argv += ["--resume", narrator.session_id]
+    return argv + [OUT_OF_CREDIT_PROMPT]
 
 
 class _SetupFailed(Exception):
@@ -367,17 +393,31 @@ def run(job_dir: Path, out: TextIO = sys.stdout) -> int:
                 raise _SetupFailed()
             if stop.requested:
                 raise _Stopped()
-            proc = subprocess.Popen(
-                argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                text=True, bufsize=1, env=agent_env(dict(os.environ), extra_env),
-                cwd=cwd,
-            )
-            for line in proc.stdout:
-                narrator.feed(line)
-                checkpoints.note_session(narrator.session_id)
-                checkpoints.maybe(narrator)
-            code = proc.wait()
-            narrator.finish()
+            base_env = dict(os.environ)
+            while True:
+                proc = subprocess.Popen(
+                    argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    text=True, bufsize=1, env=agent_env(base_env, extra_env),
+                    cwd=cwd,
+                )
+                for line in proc.stdout:
+                    narrator.feed(line)
+                    checkpoints.note_session(narrator.session_id)
+                    checkpoints.maybe(narrator)
+                code = proc.wait()
+                narrator.finish()
+                if not (extra_env.get(API_KEY_ENV) and is_out_of_credit(narrator.error)):
+                    break
+                # The key's balance is its own: the subscription may still
+                # work, so the run goes on with it, and the next ones start
+                # on it (api_key.task_api_key).
+                mark_out_of_credit()
+                narrator.say(OUT_OF_CREDIT_LINE)
+                extra_env = {k: v for k, v in extra_env.items() if k != API_KEY_ENV}
+                # The runner's own environment may be where the key came from.
+                base_env.pop(API_KEY_ENV, None)
+                argv = _after_credit_argv(argv, narrator)
+                narrator.error = None
         except FileNotFoundError:
             narrator.error = f"'{argv[0]}' is not on PATH on this device"
             narrator.say(f"✗ {narrator.error}")
