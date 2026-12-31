@@ -277,3 +277,23 @@ def test_build_context_asks_for_measurements_before_done(monkeypatch, tmp_path):
     assert "set the task to BLOCKED" in context
     # It comes before the shipping steps, so it is read before `wf done`.
     assert context.index("MEASURE BEFORE CALLING IT DONE") < context.index("WHEN YOU ARE DONE")
+
+
+def test_build_context_asks_to_see_each_check_fail_and_never_pass_inconclusive(monkeypatch, tmp_path):
+    """Runs called UI work done that they never saw work; every session is told a
+    check counts only once seen red, and that inconclusive is not a pass."""
+    from workflow import ai_context
+
+    monkeypatch.setattr(ai_context, "memory_block", lambda key, project=None, **kw: "")
+    monkeypatch.setattr(ai_context, "get_rag", lambda: None)
+    monkeypatch.setattr(ai_context, "get_ai_instructions", lambda issue, repo: [])
+    issue = SimpleNamespace(key="T-1", title="Add a filter", description="d")
+
+    context = " ".join(ai_context.build_context(issue, repo_path=str(tmp_path)).split())
+
+    assert "VERIFY BEFORE CALLING IT DONE" in context
+    assert "break the code it covers on a scratch change, watch the check go red" in context
+    assert "see the wrong one happen before you fix it" in context
+    assert "Inconclusive is not a pass." in context
+    assert "a skipped or disabled test, a raised limit or a new allowlist entry" in context
+    assert context.index("VERIFY BEFORE CALLING IT DONE") < context.index("WHEN YOU ARE DONE")
