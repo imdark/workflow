@@ -601,6 +601,17 @@ def test_claude_code_gets_notesgraph_and_a_way_to_ask(tmp_path):
     assert "Bearer" not in argv[argv.index("--settings") + 1]
 
 
+def test_the_agent_knows_its_run_and_notesgraph_hears_which_run_is_calling(tmp_path):
+    """What it files can link back to this run (PERSONAL-499), and its edits' stamps do too."""
+    argv, env = claude_code_argv(job(title="Find a show"), "Do it", tmp_path, client())
+
+    assert env["NOTESGRAPH_RUN"] == "job-1234abcd"
+    assert env["NOTESGRAPH_RUN_URL"] == "https://app.notesgraph.com/workspace/ws-1/agents?job=job-1234abcd"
+    assert env["NOTESGRAPH_RUN_TITLE"] == "Find a show"
+    config = json.loads((tmp_path / "mcp.json").read_text())["mcpServers"]
+    assert config["notesgraph"]["headers"]["x-notesgraph-run"] == "job-1234abcd"
+
+
 def test_rules_reach_subagents_and_the_code_map_reaches_the_session(tmp_path):
     argv, _ = claude_code_argv(job(), "Do it", tmp_path, client(),
                                rules="Tag tasks #work.", session_context="workflow/x.py: f")
