@@ -4,7 +4,8 @@
 
 The agent builds its gap ledger from this instead of from memory (the
 `query_log` tool of agent_mcp.py), and the person gets it as query-log.md on
-the run (jobs._run_claimed). The cloud runner's
+the run (jobs._run_claimed). It also says when the research is over: a run
+that stops with `open_gaps` is sent back (loop_gate.py). The cloud runner's
 tools/agent-runner/src/query-log.ts does the same; keep the two alike.
 
 Filled from the PostToolUse and PostToolUseFailure hooks, which see helper
@@ -274,6 +275,35 @@ def is_gap(lookup: dict) -> bool:
     return "failed" in lookup or lookup.get("hits") == 0 or "note" in lookup
 
 
+def _is_miss(lookup: dict) -> bool:
+    """Whether a lookup outside the person's notes got nothing. A note search
+    with no hits is an answer (it isn't written down), and one slow source
+    among many isn't worth another round."""
+    return (not lookup["source"].startswith("notes")
+            and ("failed" in lookup or lookup.get("hits") == 0))
+
+
+def _is_find(lookup: dict) -> bool:
+    """Whether it brought something back, so it can answer an earlier miss."""
+    return "failed" not in lookup and (lookup["kind"] == "fetch" or bool(lookup.get("hits")))
+
+
+def _same_query(a: dict, b: dict) -> bool:
+    return a["kind"] == b["kind"] and a["query"].lower() == b["query"].lower()
+
+
+def open_gaps(lookups: list, closed_gaps: set) -> list:
+    """The misses nothing has answered yet, as (number in the log, lookup).
+
+    A later lookup of the same query or URL answers one by itself; any other
+    has to be named (`close`). The same query missed twice is one gap, its
+    latest."""
+    return [(n, lookup) for n, lookup in enumerate(lookups, 1)
+            if _is_miss(lookup) and n not in closed_gaps
+            and not any(_same_query(later, lookup) and (_is_find(later) or _is_miss(later))
+                        for later in lookups[n:])]
+
+
 def _cell(value: str) -> str:
     # The backslash too: one before a pipe would undo the pipe's own.
     return re.sub(r"([\\|])", r"\\\1", value)
@@ -294,6 +324,11 @@ def _found(lookup: dict) -> str:
     return f"{what} ({lookup['note']})" if "note" in lookup else what
 
 
+def describe(lookup: dict) -> str:
+    """One lookup on one line."""
+    return f"{lookup['source']}: {lookup['query']} ({_found(lookup)})"
+
+
 def _table(rows: list) -> str:
     return "\n".join([
         "| # | Source | Query or URL | Result |",
@@ -302,7 +337,7 @@ def _table(rows: list) -> str:
           f"{_cell(row['query'])} | {_cell(_found(row))} |" for n, row in rows)])
 
 
-def render(lookups: list, moved: bool = False) -> str:
+def render(lookups: list, moved: bool = False, closed_gaps: Optional[set] = None) -> str:
     """The log as Markdown, the gaps first. `moved`: the run began on another
     device, whose lookups aren't here."""
     rows = list(enumerate(lookups, 1))
@@ -319,6 +354,9 @@ def render(lookups: list, moved: bool = False) -> str:
         parts.append(f"## Found nothing, failed or incomplete\n\n{_table(gaps)}")
     if rest:
         parts.append(f"## Returned something\n\n{_table(rest)}")
+    still_open = open_gaps(lookups, closed_gaps or set())
+    if still_open:
+        parts.append(f"Still open: {', '.join(str(n) for n, _ in still_open)}.")
     return "\n\n".join(parts)
 
 
@@ -336,14 +374,43 @@ def append(job_dir: Path, lookups: list) -> None:
         os.close(fd)
 
 
-def read(job_dir: Path) -> list:
-    """The rows so far, in the order their calls finished."""
+def _rows(job_dir: Path, *keys: str) -> list:
     try:
         lines = (job_dir / FILE_NAME).read_text(encoding="utf-8", errors="replace").split("\n")
     except OSError:
         return []
     rows = map(_parsed, lines)
-    return [row for row in rows if isinstance(row, dict) and {"kind", "source", "query"} <= row.keys()]
+    return [row for row in rows if isinstance(row, dict) and set(keys) <= row.keys()]
+
+
+def read(job_dir: Path) -> list:
+    """The lookups so far, in the order their calls finished."""
+    return _rows(job_dir, "kind", "source", "query")
+
+
+def closed(job_dir: Path) -> set:
+    """The numbers of the gaps the agent closed (`close`)."""
+    return {row["closed"] for row in _rows(job_dir, "closed", "by")}
+
+
+def close(job_dir: Path, pairs: Any) -> list:
+    """Close gaps by the lookup that answered each: [{gap, by}], their numbers
+    in the log. Returns what was refused, and why: the log has to show that
+    the answer came after the miss and brought something back."""
+    lookups, accepted, refused = read(job_dir), [], []
+    for pair in map(_fields, pairs if isinstance(pairs, list) else []):
+        gap, by = pair.get("gap"), pair.get("by")
+        if not all(type(n) is int and 1 <= n <= len(lookups) for n in (gap, by)):
+            refused.append(f"{gap} by {by}: no such lookup")
+        elif by <= gap:
+            refused.append(f"{gap} by {by}: {by} came before the miss")
+        elif not _is_find(lookups[by - 1]):
+            refused.append(f"{gap} by {by}: {by} found nothing")
+        else:
+            # Kept in the log itself, so they are cleared and resumed with it.
+            accepted.append({"closed": gap, "by": by})
+    append(job_dir, accepted)
+    return refused
 
 
 def clear(job_dir: Path) -> None:
@@ -359,7 +426,7 @@ def save(job_dir: Path, upload: Callable[[str], Any], moved: bool = False) -> Op
         lookups = read(job_dir)
         if lookups:
             path = job_dir / ARTIFACT_NAME
-            path.write_text(f"# Query log\n\n{render(lookups, moved)}\n", encoding="utf-8")
+            path.write_text(f"# Query log\n\n{render(lookups, moved, closed(job_dir))}\n", encoding="utf-8")
             upload(str(path))
     except Exception as e:
         return str(e) or type(e).__name__
