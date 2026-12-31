@@ -10,10 +10,11 @@ import signal
 import subprocess
 import sys
 import time
-import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Optional
+
+from workflow.net import NETWORK_ERRORS
 
 STATE_DIR = Path.home() / ".wf" / "state"
 PID_FILE = STATE_DIR / "proxy.pid"
@@ -55,7 +56,7 @@ def status() -> dict:
     try:
         with urllib.request.urlopen(url, timeout=2) as r:
             info["health"] = json.loads(r.read().decode())
-    except (urllib.error.URLError, OSError, json.JSONDecodeError):
+    except (*NETWORK_ERRORS, json.JSONDecodeError):
         info["health"] = None  # process is up but not answering yet
     return info
 

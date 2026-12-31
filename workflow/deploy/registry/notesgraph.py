@@ -31,6 +31,7 @@ from workflow.deploy.registry.base import (
     DeviceStatus,
     DeploymentRegistry,
 )
+from workflow.net import NETWORK_ERRORS
 
 KEYCHAIN_SERVICE = "workflow-notesgraph"
 KEYCHAIN_USER = "pat"
@@ -109,7 +110,7 @@ class NotesGraphClient:
                     "Re-run 'wf deploy notes-login <token>'."
                 ) from e
             raise NotesGraphError(f"NotesGraph {method} {path} failed: {e.code} {detail}") from e
-        except (urllib.error.URLError, OSError) as e:
+        except NETWORK_ERRORS as e:
             raise NotesGraphError(f"NotesGraph unreachable at {self.url}: {e}") from e
         except json.JSONDecodeError as e:
             raise NotesGraphError(f"NotesGraph returned invalid JSON: {e}") from e
