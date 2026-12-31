@@ -32,6 +32,7 @@
 
 - `runner/agent-run-interaction`: the `run` MCP server (`ask_user`, `approve`, `set_title`, `upload_artifact`), the `waiting-*` files and the steering hooks.
 - `runner/agent-rules`: the "Agent rules" note added to the system prompt and to each subagent.
+- `runner/agent-run-loops`: when a run is sent back before it may end, what is added to its result, and a research run's query log.
 - `runner/agent-run-checkpoints`: `base.json`, `session.json`, checkpoints and their upload, resuming an interrupted attempt, follow-up jobs (`continues`), and a run that is moved (`moved`, `moveTo`).
 - `runner/agent-run-records`: the `changes` a run reports, the loop and context warnings, and `wf agent worktrees`.
 - `runner/agent-service`: `wf agent install`, `--exit-on-update`, the API key a run signs in with and the fall back to the subscription when it is out of credit.

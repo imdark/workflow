@@ -431,12 +431,12 @@ The run's settings SHALL hold a `SubagentStart` hook that hands each subagent, f
 
 ### Requirement: The run's settings carry its hooks
 
-The `--settings` value SHALL hold hooks for `PostToolUse` and `Stop` (steering, 30 seconds), `PreToolUse` (a fetch guard on `WebFetch`, the push guard on `Bash` and, for a plan step, a path guard), `SubagentStart` and `SessionStart`, and deny rules for files that hold secrets. It SHALL NOT hold the NotesGraph token: hooks read the connection from `mcp.json`.
+The `--settings` value SHALL hold hooks for `PostToolUse` and `PostToolUseFailure` (30 seconds) and `Stop` (60 seconds) for steering and the run's loops, `PreToolUse` (a fetch guard on `WebFetch`, the push guard on `Bash` and, for a plan step, a path guard), `SubagentStart` and `SessionStart`, and deny rules for files that hold secrets. It SHALL NOT hold the NotesGraph token: hooks read the connection from `mcp.json`.
 
 #### Scenario: the hooks of a run
 
 - **WHEN** the command is built for a claude-code job
-- **THEN** the settings' hooks are exactly `PostToolUse`, `Stop`, `PreToolUse`, `SubagentStart` and `SessionStart`, the `PostToolUse` command names `workflow.deploy.steer_hook` and `mcp.json`, and the settings do not contain "Bearer"
+- **THEN** the settings' hooks are exactly `PostToolUse`, `PostToolUseFailure`, `Stop`, `PreToolUse`, `SubagentStart` and `SessionStart`, the `PostToolUse` command names `workflow.deploy.steer_hook` and `mcp.json`, and the settings do not contain "Bearer"
 
 ### Requirement: The runner says which job it took and where to watch it
 
