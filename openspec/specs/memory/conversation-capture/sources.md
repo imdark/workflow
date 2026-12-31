@@ -20,6 +20,7 @@
 ## Tests
 
 - `tests/test_proxy_capture.py`: protocols, turns, the rebuilt reply, forwarding and capture through a fake provider, the changing system prompt.
+- `tests/test_ssh_files.py`: the `fetch` op.
 - `tests/test_agent_watch.py`: the watch ops, the link file, the `x-wf-session` header kept from the provider, `/_wf/watch` through the proxy.
 - `tests/test_ladder_calls.py`: the background proxy's environment (`test_the_daemon_does_not_inherit_its_own_address`).
 
