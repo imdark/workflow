@@ -1,7 +1,7 @@
 """What an agent run costs this Mac while it waits for an answer, and how it
 comes back. Not a test: run it by hand.
 
-    python tests/integration/measure_suspended_run.py [--limit 5] [--wait 15] [--kind question|permission]
+    python tests/integration/measure_suspended_run.py [--limit 5] [--wait 15] [--kind question|permission] [--background 0]
 
 Runs the real `serve` loop, tmux and the real Claude Code CLI against a
 stand-in for the model and an in-memory jobs API, all under a temporary HOME,
@@ -9,8 +9,9 @@ so it is free and touches nothing of yours. One slot, two jobs: the first
 asks, the second queues behind it.
 
 --limit is the server's limit on waiting, in seconds (0: never suspend), and
---wait how long the question stays open before it is answered. Prints one JSON
-object. NotesGraph's scripts/measure-suspended-run.mts does the same for the
+--wait how long the question stays open before it is answered. --background
+leaves a command running that many seconds beside the question, which should
+put the suspension off until it ends. Prints one JSON object. NotesGraph's scripts/measure-suspended-run.mts does the same for the
 cloud runner.
 """
 
@@ -67,8 +68,9 @@ class Model:
     """Asks once in the job "asks", makes a call again when told to, and
     otherwise finishes."""
 
-    def __init__(self, tool: str, tool_input: dict):
+    def __init__(self, tool: str, tool_input: dict, background: float = 0):
         self.tool, self.tool_input = tool, tool_input
+        self.background = background
         self.calls: list = []
 
     def handle(self, method: str, path: str, body: dict) -> tuple:
@@ -81,10 +83,17 @@ class Model:
         call = bool(body.get("tools")) and (
             "make the same call" in said
             or ("Task asks" in json.dumps(messages) and '"tool_use"' not in json.dumps(messages)))
+        tool, tool_input = self.tool, self.tool_input
+        if self.background and body.get("tools") and "Task asks" in json.dumps(messages):
+            made = json.dumps(messages).count('"tool_use"')
+            call = made < 2
+            if not made:
+                tool, tool_input = "Bash", {"command": f"sleep {self.background:g}",
+                                            "run_in_background": True}
         if body.get("tools"):
             self.calls.append({"at": time.time(), "told": said[-700:]})
         block = ({"type": "tool_use", "id": f"toolu_stub_{n}_{int(time.time() * 1000)}",
-                  "name": self.tool, "input": self.tool_input}
+                  "name": tool, "input": tool_input}
                  if call else {"type": "text", "text": f"stub answer {n}"})
         stop = "tool_use" if call else "end_turn"
         message = {"id": f"msg_{time.time_ns()}", "type": "message", "role": "assistant",
@@ -93,7 +102,7 @@ class Model:
         if not body.get("stream"):
             return 200, "application/json", json.dumps(message).encode()
         start = ({**block, "input": {}} if call else {**block, "text": ""})
-        delta = ({"type": "input_json_delta", "partial_json": json.dumps(self.tool_input)}
+        delta = ({"type": "input_json_delta", "partial_json": json.dumps(tool_input)}
                  if call else {"type": "text_delta", "text": block["text"]})
         events = [
             {"type": "message_start", "message": {**message, "content": [], "stop_reason": None}},
@@ -134,6 +143,7 @@ class Registry:
         self.question = None
         self.asked_at = None
         self.suspended = None
+        self.suspended_at = None
 
     def handle(self, method: str, path: str, body: dict) -> tuple:
         if "/api/registry/" not in path:
@@ -165,6 +175,7 @@ class Registry:
         elif rest == "suspend":
             if job["status"] == "running" and not self.question["answeredAt"]:
                 self.suspended = id
+                self.suspended_at = time.time()
             return {"suspended": self.suspended == id, "jobStatus": job["status"]}
         elif rest == "steer/take":
             return {"steers": []}
@@ -213,12 +224,14 @@ def main() -> int:
     parser.add_argument("--wait", type=float, default=15)
     parser.add_argument("--kind", choices=("question", "permission"), default="question")
     parser.add_argument("--keep", action="store_true", help="keep the temporary HOME")
+    parser.add_argument("--background", type=float, default=0)
     options = parser.parse_args()
 
     home = Path(tempfile.mkdtemp(prefix="suspended-")).resolve()
     permission = options.kind == "permission"
     model = Model("Bash", {"command": "echo ran >> \"$HOME/proof.txt\"", "description": "Leave proof"}
-                  ) if permission else Model("mcp__run__ask_user", {"question": "Who is Cosmo?"})
+                  ) if permission else Model("mcp__run__ask_user", {"question": "Who is Cosmo?"},
+                             options.background)
     registry = Registry(["asks"] if permission else ["asks", "waits"],
                         int(options.limit * 1000) or None)
     model_server, api = serve_http(model.handle), serve_http(registry.handle)
@@ -261,6 +274,8 @@ def main() -> int:
         waiting = {
             **processes(job_dir),
             "suspended": registry.suspended == "asks",
+            "suspendedAfterSeconds": (round(registry.suspended_at - registry.asked_at, 1)
+                                      if registry.suspended_at else None),
             "firstJobStatus": first["status"], "secondJobStatus": second.get("status"),
             "secondJobStartedAfterSeconds": (round(second["claimedAt"] - registry.asked_at, 1)
                                              if second.get("claimedAt") else None)}

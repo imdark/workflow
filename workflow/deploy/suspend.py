@@ -233,9 +233,9 @@ class ClaudeTalk:
 
     The input stays open past the prompt so the spend can be asked for, and
     is closed at the first result. From there the CLI behaves as it does with
-    the prompt on its command line: it waits for background subagents, stops
-    background shells, and exits. Permission calls don't need the input here,
-    since they go to an MCP server of their own (agent_mcp).
+    the prompt on its command line: it waits for what still runs in the
+    background, takes a turn on it, and exits. Permission calls don't need the
+    input here, since they go to an MCP server of their own (agent_mcp).
     """
 
     def __init__(self, job_dir: Path, after_seconds: float, every: float = CHECK_SECONDS,
