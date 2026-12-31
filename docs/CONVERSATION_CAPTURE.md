@@ -264,7 +264,10 @@ settings file out, so a committed hook or allow rule has no effect on it, and
 takes the repo's CLAUDE.md, skills, commands and subagents without the tools
 their headers grant (`workflow/deploy/repo_config.py`). It also asks you before
 it pushes a change to `.claude/`, `.mcp.json`, `.vscode/tasks.json`, a
-`hooks.json` or `.github/workflows/` (`workflow/deploy/push_guard.py`).
+`hooks.json` or `.github/workflows/` (`workflow/deploy/push_guard.py`). A tool
+the agent's profile gates, such as a video render, is refused until you answer
+one of the run's questions with the option the gate names
+(`workflow/deploy/approval_gate.py`).
 
 ## Verifying
 
