@@ -302,12 +302,12 @@ The Claude provider SHALL keep a session's files in `~/.wf/tasks/<task key in lo
 
 ### Requirement: Claude is run through a shell with the context piped in
 
-wf SHALL run `claude <arguments>` through `bash -c`, each argument quoted for the shell, with `cat <prompt file> |` in front when there is a context, and with standard input left to the terminal when there is none. The terminal SHALL be recorded with `script -q <transcript file>`, unless the session shares its terminal through a socket. Before it runs the command, wf SHALL print it on standard error as "DEBUG: Running: <command>", with or without `WF_DEBUG`.
+wf SHALL run `claude <arguments>` through `bash -c`, each argument quoted for the shell, with `cat <prompt file> |` in front when there is a context, and with standard input left to the terminal when there is none. The terminal SHALL be recorded by running that under `workflow.ai_attach --transcript <transcript file>`. Before it runs the command, wf SHALL print it on standard error as "DEBUG: Running: <command>", with or without `WF_DEBUG`.
 
 #### Scenario: a context and an argument with a space
 
 - **WHEN** the context is in `/t/p.prompt` and the arguments are `--model opus -p "say hi"`
-- **THEN** the command is `script -q <transcript file> bash -c <script>`, and the script is `cat /t/p.prompt | claude --model opus -p 'say hi'`
+- **THEN** the command ends `--transcript <transcript file> -- bash -c <script>`, and the script is `cat /t/p.prompt | claude --model opus -p 'say hi'`
 
 #### Scenario: no context
 

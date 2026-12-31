@@ -157,22 +157,23 @@ def claude_command(transcript_file: Path, prompt_file=None, args=None,
 
     `args` go to the claude CLI verbatim (after wf's own --plugin-dir).
     With a `prompt_file` its content is piped in as the first message.
+    It runs under workflow.ai_attach, which passes on this terminal's later
+    changes of size: `script` keeps the size it started with, so a session in
+    a resizable pane went on drawing for a width the pane no longer had.
     With an `attach_socket` the session can also be seen and typed into from
-    this machine (see workflow.ai_attach); without one it runs under `script`.
+    this machine.
     """
     import shlex
+    from workflow.own_module import module_args
     claude = shlex.join(["claude", *(args or [])])
     if prompt_file is not None:
         inner = f"cat {shlex.quote(str(prompt_file))} | {claude}"
     else:
         inner = claude
+    command = [sys.executable, *module_args("workflow.ai_attach"), "--transcript", str(transcript_file)]
     if attach_socket is not None:
-        from workflow.own_module import module_args
-        return (shlex.join([sys.executable, *module_args("workflow.ai_attach")]) +
-                f" --transcript {shlex.quote(str(transcript_file))}"
-                f" --socket {shlex.quote(str(attach_socket))}"
-                f" -- bash -c {shlex.quote(inner)}")
-    return f"script -q {shlex.quote(str(transcript_file))} bash -c {shlex.quote(inner)}"
+        command += ["--socket", str(attach_socket)]
+    return shlex.join([*command, "--", "bash", "-c", inner])
 
 
 def attach_socket_for(project=None):
@@ -313,7 +314,7 @@ class ClaudeProvider(AIProvider):
 
             # Route this session's model traffic through the capture proxy so
             # the real conversation is recorded, rather than the ANSI terminal
-            # transcript `script` produces below; log it in as the current
+            # transcript recorded below; log it in as the current
             # project's Claude account.
             from workflow.session import apply_claude_env
             for name, value in apply_claude_env(project=project).items():
