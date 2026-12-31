@@ -32,6 +32,61 @@ DEFAULT_URL = "https://app.notesgraph.com"
 _MCP_STAMP = re.compile(r"\n*>\s*Edited via MCP by [^\n]*(\n>\s*)*\s*$")
 
 
+# NotesGraph puts text people wrote between tags carrying a nonce made for that
+# answer, for a model to read as data. Its header names the tags.
+_OPEN_TAG = re.compile(r'<untrusted_(\w+) nonce="(\w+)">')
+
+
+def _unwrapped(texts: list) -> list:
+    """An answer's texts without NotesGraph's untrusted tags and their header.
+
+    wf parses these answers and writes notes back, so it needs the text as it
+    is stored. Only tags the header names are taken off: a note that holds
+    such a tag of its own keeps it.
+    """
+    # The header is the first text, or a field of the JSON in it. The tags
+    # it names come before anything a note says.
+    head = texts[0] if texts else ""
+    fields = None
+    try:
+        fields = json.loads(head)
+    except ValueError:
+        pass
+    said = fields.get("untrusted") if isinstance(fields, dict) else head.split("\n", 1)[0]
+    if not isinstance(said, str) or not said.startswith("Each <untrusted_"):
+        return texts
+    tags = [(f'<untrusted_{kind} nonce="{nonce}">', f'</untrusted_{kind} nonce="{nonce}">')
+            for kind, nonce in _OPEN_TAG.findall(said)]
+
+    def bare(value):
+        if isinstance(value, str):
+            for opened, closed in tags:
+                if value.startswith(opened + "\n") and value.endswith("\n" + closed):
+                    return value[len(opened) + 1:-len(closed) - 1]
+            return value
+        if isinstance(value, list):
+            return [bare(v) for v in value]
+        if isinstance(value, dict):
+            return {k: bare(v) for k, v in value.items() if k != "untrusted"}
+        return value
+
+    if isinstance(fields, dict):
+        return [json.dumps(bare(fields), ensure_ascii=False), *texts[1:]]
+    if any(head.endswith("\n" + opened) for opened, _ in tags):
+        # A whole note, its closing tag a text of its own: leave it as it is.
+        closing = {closed for _, closed in tags}
+        return [text for text in texts[1:] if text not in closing]
+    out = []
+    for text in texts[1:]:
+        try:
+            value = json.loads(text)
+        except ValueError:
+            value = None
+        out.append(json.dumps(bare(value), ensure_ascii=False)
+                   if isinstance(value, dict) else bare(text))
+    return out
+
+
 def strip_mcp_stamp(markdown: str) -> str:
     """The note's text without the "Edited via MCP by …" trailer."""
     return _MCP_STAMP.sub("", markdown or "").rstrip()
@@ -85,10 +140,14 @@ class NotesReader:
 
     def call(self, tool: str, arguments: Optional[dict] = None) -> str:
         """Call one MCP tool; returns the text it answered with."""
+        return "".join(self._texts(tool, arguments))
+
+    def _texts(self, tool: str, arguments: Optional[dict] = None) -> list:
+        """Call one MCP tool; returns the texts it answered with, unwrapped."""
         result = self._rpc("tools/call", {"name": tool, "arguments": arguments or {}}, tool)
         if result.get("isError"):
-            raise NotesGraphError(f"NotesGraph {tool} failed: {_text_of(result)[:300]}")
-        return _text_of(result)
+            raise NotesGraphError(f"NotesGraph {tool} failed: {''.join(_texts_of(result))[:300]}")
+        return _unwrapped(_texts_of(result))
 
     def tools(self) -> list:
         """The tools the endpoint offers: [{name, description, inputSchema}]."""
@@ -205,13 +264,20 @@ class NotesReader:
         return None
 
     def read(self, doc_id: str) -> str:
-        """A note's markdown, without the MCP edit stamp."""
-        return strip_mcp_stamp(self.call("read_document", {"docId": doc_id}))
+        """A note's markdown, without the MCP edit stamp.
+
+        The revision NotesGraph adds after it is a text of its own, and not
+        part of the note: written back, it would end up in it.
+        """
+        texts = self._texts("read_document", {"docId": doc_id})
+        if len(texts) > 1 and texts[-1].startswith("revision: "):
+            texts = texts[:-1]
+        return strip_mcp_stamp("".join(texts))
 
 
-def _text_of(result: dict) -> str:
-    return "".join(item.get("text", "") for item in result.get("content") or []
-                   if isinstance(item, dict) and item.get("type") == "text")
+def _texts_of(result: dict) -> list:
+    return [item.get("text", "") for item in result.get("content") or []
+            if isinstance(item, dict) and item.get("type") == "text"]
 
 
 def upsert_note(reader, title: str, content, agent: str,
