@@ -150,6 +150,53 @@ def test_a_reviewer_may_report_a_failing_test_but_not_pass_the_work_on_it(gate):
     assert "yarn test" in gate.stop("Looks good.\n\nVERDICT: PASS")
 
 
+PASS = "Looks good.\n\nVERDICT: PASS"
+
+
+@pytest.fixture
+def review(gate):
+    """The gate of a plan step that reads code merged in for it."""
+    loop_gate.reviews_code(gate.job_dir)
+    return gate
+
+
+def test_a_review_passing_code_it_never_saw_a_check_pass_on_is_sent_back_each_time(review):
+    review.ok("Read", review.edit)
+    for n, answer in enumerate((PASS, f"Not verified: no docker here.\n\n{PASS}", PASS), 1):
+        said = review.stop(answer)
+        assert f"round {n} of 3" in said
+        assert "your verdict is PASS but no test, typecheck or lint command has passed in this run" in said
+    assert review.stop(PASS) == ""
+    assert "your verdict is PASS" in loop_gate.unbacked_pass(review.job_dir, PASS)
+    assert loop_gate.unbacked_pass(review.job_dir, "VERDICT: FAIL") == ""
+
+
+def test_a_review_may_pass_the_code_once_a_check_of_its_own_passed(review):
+    run = Background(review, "yarn test")
+    assert "your verdict is PASS" in run.stop(PASS)
+    run.ends("completed", "completed (exit code 0)", "12 passed")
+    assert run.stop(PASS) == "" and loop_gate.unbacked_pass(review.job_dir, PASS) == ""
+
+
+def test_a_check_that_passed_before_the_review_was_interrupted_still_counts(review):
+    review.ok("Bash", {"command": "pytest"}, GREEN)
+    loop_gate.start(review.job_dir, review.checkout, resumed=True)
+    assert review.stop(PASS) == "" and review.state()["reviews"]
+
+
+def test_a_reviews_last_verdict_is_the_one_that_counts_as_the_server_reads_it(review):
+    was_passed = "The last review said:\nVERDICT: PASS\n\nIt breaks now.\n\nVERDICT: FAIL"
+    assert review.stop(was_passed) == ""
+    review.fail("Bash", {"command": "yarn test"})
+    review.ok("Read", review.edit)
+    assert review.stop(was_passed) == ""
+    assert "yarn test" in review.stop("I first wrote VERDICT: FAIL.\nVERDICT: FAIL\n\nVERDICT: PASS")
+
+
+def test_a_run_that_is_no_review_of_code_may_pass_without_a_check(gate):
+    assert gate.stop(PASS) == "" and loop_gate.unbacked_pass(gate.job_dir, PASS) == ""
+
+
 def test_code_edited_since_the_last_passing_check_is_sent_back_then_marked(gate):
     gate.ok("Bash", {"command": "pytest"}, GREEN)
     gate.ok("Edit", gate.edit)

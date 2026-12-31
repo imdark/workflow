@@ -44,7 +44,7 @@ from workflow.deploy.api_key import (
 from workflow.deploy.profile_automation import (SECRET_ENV, TOOLS_FILE, handed_over,
                                                 kill_running, retarget_tools, run_steps,
                                                 write_private)
-from workflow.deploy import plan_work, push_guard
+from workflow.deploy import loop_gate, plan_work, push_guard
 from workflow.deploy.run_changes import ChangeRecorder, git_changes
 
 # How long a finished session stays open for someone to read. The runner
@@ -379,7 +379,13 @@ def run(job_dir: Path, out: TextIO = sys.stdout) -> int:
             try:
                 work = plan_work.work_of(spec.get("work"))
                 if work and not spec.get("resumed"):
-                    plan_work.prepare(cwd or os.getcwd(), work, narrator.say)
+                    repo = cwd or os.getcwd()
+                    unmerged = plan_work.head(repo)
+                    plan_work.prepare(repo, work, narrator.say)
+                    # Only Claude Code runs the hooks that see a check pass.
+                    if (spec.get("claude") and work.merge and not work.branch
+                            and plan_work.merged_code(repo, unmerged)):
+                        loop_gate.reviews_code(job_dir)
             except plan_work.WorkError as e:
                 narrator.error = str(e)
                 narrator.say(f"✗ {narrator.error}")

@@ -149,6 +149,20 @@ def test_a_reading_step_gets_the_code_and_no_branch(tmp_path, origin):
     assert "stray.txt" in sh(reader, "status", "--porcelain")
 
 
+def test_whether_merged_work_changed_code_and_when_it_cannot_tell_it_did(tmp_path, origin):
+    done(checkout(tmp_path, origin, "a"), Work(branch="plan/abc/docs"), "docs/guía.md", "hola\n")
+    done(checkout(tmp_path, origin, "b"), Work(branch="plan/abc/backend"), "server.ts", "api\n")
+    reader = checkout(tmp_path, origin, "reader")
+    start = plan_work.head(str(reader))
+    plan_work.prepare(str(reader), Work(merge=["plan/abc/docs"]), say)
+    assert plan_work.merged_code(str(reader), start) is False
+    plan_work.prepare(str(reader), Work(merge=["plan/abc/backend"]), say)
+    assert plan_work.merged_code(str(reader), start) is True
+    assert plan_work.merged_code(str(reader), "gone") is True
+    assert plan_work.merged_code(str(reader), None) is True
+    assert plan_work.head(str(tmp_path)) is None
+
+
 def test_branches_that_do_not_merge_are_named_and_no_merge_is_left_half_done(tmp_path, origin):
     for name in ("a", "b"):
         done(checkout(tmp_path, origin, name), Work(branch=f"plan/abc/{name}"), "README.md", f"from {name}\n")

@@ -138,6 +138,24 @@ def _fetch(cwd: str, branch: str) -> bool:
     return _git(cwd, "fetch", "origin", f"+refs/heads/{branch}:{_remote_ref(branch)}")[0] == 0
 
 
+def head(cwd: str) -> Optional[str]:
+    """The commit the checkout is on, or None outside one."""
+    code, out = _git(cwd, "rev-parse", "HEAD")
+    return out if code == 0 else None
+
+
+def merged_code(cwd: str, start: Optional[str]) -> bool:
+    """Whether the work merged in since the commit `start` changed code, not
+    prose alone. True when git can't say."""
+    from workflow.deploy.loop_gate import is_code
+
+    if not start:
+        return True
+    # -z: a name that isn't ASCII would come quoted, its suffix with it.
+    code, out = _git(cwd, "diff", "--name-only", "-z", f"{start}...HEAD")
+    return code != 0 or any(is_code(path) for path in out.split("\0") if path)
+
+
 def prepare(cwd: str, work: Work, say: Callable[[str], None]) -> str:
     """Put the checkout where the step starts: on its branch, with the earlier
     steps' branches merged. Returns the repo's top folder. Raises WorkError."""

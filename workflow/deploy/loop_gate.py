@@ -7,6 +7,8 @@ run is about to stop. It is sent back to work when
   that failed has not passed since;
 - it edited code in its checkout and no such command passed after the last
   edit;
+- its answer passes code of other steps ("VERDICT: PASS") that no such
+  command passed on in this run;
 - its last tool call that changes something failed (once only);
 - a search or fetch of a research run got nothing and nothing has answered it
   since (query_log.open_gaps).
@@ -14,11 +16,12 @@ run is about to stop. It is sent back to work when
 After MAX_ROUNDS, counted over all of these, the stop is let through, and
 `left_over` has what is still open for the run's result. "Not verified:
 <why>" ends the first three sooner, but only once sent back and with no
-check failing: that is for checks that can't run here.
+check failing: that is for checks that can't run here. It does not end a
+review that passes code unchecked. Such a run fails instead (`unbacked_pass`):
+its plan would take the verdict and go on.
 
 A check left running in the background counts when it ends, with the exit
-code Claude Code gives it, not when it starts. The cloud runner does not do
-this yet.
+code Claude Code gives it, not when it starts.
 
 The rules are the cloud runner's (tools/agent-runner/src/verify-gate.ts and
 query-log.ts); keep the two alike. There each loop counts its own rounds.
@@ -65,8 +68,7 @@ WRITE_VERB = re.compile(
 CHECK_TOOL = re.compile(r"__(run_tests|typecheck|lint|test)$")
 
 NOT_VERIFIED = re.compile(r"\bnot verified\b\W*:", re.I)
-# A plan's check step passing the work.
-PASSES_REVIEW = re.compile(r"^\W*VERDICT:\s*PASS\b", re.I | re.M)
+VERDICT = re.compile(r"^\W*VERDICT:\s*(PASS|FAIL)\b", re.I | re.M)
 # The check never ran: its tool isn't installed here.
 NOT_INSTALLED = re.compile(r"\bcommand not found\b|\bexit code 127\b", re.I)
 
@@ -80,6 +82,8 @@ START = {
     "edited": False,  # whether the run changed code at all
     "edited_since_check": None,  # the last code file edited since a check last passed
     "failing": [],  # checks that failed and have not passed since
+    "reviews": False,  # whether it is a plan step judging code of other steps
+    "checked": False,  # whether any check passed in this run
     "background": {},  # checks still running, by task: {checks, output, edited}
     "last_failure": None,  # [tool, error] when the last call that matters failed
     "rounds": 0,  # times it was sent back
@@ -136,6 +140,16 @@ def start(job_dir: Path, workdir: Optional[Path], resumed: bool = False) -> None
         state["background"] = {}  # these ended with the process that started them
 
 
+def reviews_code(job_dir: Path) -> None:
+    """Note that this run judges code other steps wrote, so a PASS needs a check."""
+    with _changing(job_dir) as state:
+        state["reviews"] = True
+
+
+def is_code(path: str) -> bool:
+    return Path(path).suffix.lower() not in NOT_CODE
+
+
 def _text(response: Any) -> str:
     """A tool's output as hooks get it: a string, a shell result or an MCP one."""
     if isinstance(response, dict) and ("stdout" in response or "stderr" in response):
@@ -166,7 +180,7 @@ def _code_file(tool_input: dict, checkout: Optional[str]) -> Optional[str]:
         return None
     root = Path(checkout).resolve()
     full = (root / path).resolve()
-    if not full.is_relative_to(root) or full.suffix.lower() in NOT_CODE:
+    if not full.is_relative_to(root) or not is_code(str(full)):
         return None
     return str(full.relative_to(root))
 
@@ -181,6 +195,11 @@ def _failure_counts(tool: str, tool_input: dict) -> bool:
 
 def _drop_covered(state: dict, checks: list) -> None:
     state["failing"] = [old for old in state["failing"] if not any(covers(now, old) for now in checks)]
+
+
+def _passed(state: dict, checks: list) -> None:
+    _drop_covered(state, checks)
+    state["edited_since_check"], state["checked"] = None, True
 
 
 def _ended_tasks(transcript: str, tasks: dict) -> Iterator[tuple]:
@@ -223,8 +242,7 @@ def _settle(state: dict, transcript: Any) -> None:
             _drop_covered(state, checks)
             state["failing"] += checks
         elif passed and not run["edited"]:
-            _drop_covered(state, checks)
-            state["edited_since_check"] = None
+            _passed(state, checks)
 
 
 def _succeeded(state: dict, tool: str, tool_input: dict, response: Any, helper: bool) -> None:
@@ -239,12 +257,11 @@ def _succeeded(state: dict, tool: str, tool_input: dict, response: Any, helper: 
     elif checks and task:
         state["background"][task] = {"checks": checks, "edited": False,
                                      "output": response.get("backgroundOutputPath")}
-    elif checks:
+    elif checks and FAILED_OUTPUT.search(_text(response)):
         _drop_covered(state, checks)
-        if FAILED_OUTPUT.search(_text(response)):
-            state["failing"] += checks
-        else:
-            state["edited_since_check"] = None
+        state["failing"] += checks
+    elif checks:
+        _passed(state, checks)
     # A subagent's calls don't say how the main run's last step went.
     if not helper:
         state["last_failure"] = None
@@ -284,11 +301,22 @@ def record(job_dir: Path, hook_input: dict) -> None:
             _failed(state, tool, tool_input, str(hook_input.get("error") or ""), helper)
 
 
+def _passes_review(answer: str) -> bool:
+    """A plan's check step passing the work: its last verdict, as the server reads it."""
+    verdicts = VERDICT.findall(answer)
+    return bool(verdicts) and verdicts[-1].upper() == "PASS"
+
+
+def _unbacked(state: dict, answer: str) -> bool:
+    """Whether `answer` passes code no check of this run has passed on."""
+    return state["reviews"] and not state["checked"] and _passes_review(answer)
+
+
 def _red(state: dict, answer: str) -> list:
     """Failing checks that count: the run's own once it changed code, and a
     reviewer's when it passes the work. A run that only reports on failing
     tests has done its job."""
-    return state["failing"] if state["edited"] or PASSES_REVIEW.search(answer) else []
+    return state["failing"] if state["edited"] or _passes_review(answer) else []
 
 
 def _problems(state: dict, answer: str) -> str:
@@ -297,6 +325,8 @@ def _problems(state: dict, answer: str) -> str:
     if state["edited_since_check"]:
         found.append(f"you edited {state['edited_since_check']} and no test, typecheck or lint "
                      "command has passed since your last code edit")
+    if _unbacked(state, answer):
+        found.append("your verdict is PASS but no test, typecheck or lint command has passed in this run")
     if state["last_failure"]:
         tool, error = state["last_failure"]
         found.append(f"your last {tool} call failed ({_short(error)})")
@@ -305,15 +335,19 @@ def _problems(state: dict, answer: str) -> str:
 
 def _fix_note(state: dict, answer: str) -> str:
     """What to send the run back with over its checks; "" to let it stop."""
-    problems, red = _problems(state, answer), _red(state, answer)
-    cap = MAX_ROUNDS if red or state["edited_since_check"] else 1
-    cannot_check = not red and state["fixes"] > 0 and NOT_VERIFIED.search(answer)
+    problems, red, unbacked = _problems(state, answer), _red(state, answer), _unbacked(state, answer)
+    cap = MAX_ROUNDS if red or unbacked or state["edited_since_check"] else 1
+    cannot_check = not red and not unbacked and state["fixes"] > 0 and NOT_VERIFIED.search(answer)
     if not problems or state["fixes"] >= cap or cannot_check:
         return ""
     if red:
         return (f"{problems}. Fix the cause and run the failed command again, the same way: another "
                 "check passing does not count for it. Do not weaken or skip a test to get there. If "
                 "you cannot fix it, your answer must say what still fails.")
+    if unbacked:
+        return (f"{problems}. Run the checks for this work yourself and wait for them to end. If one "
+                "fails because of the work, the verdict is FAIL. If none can run here, do not pass the "
+                "work: say why.")
     return (f"{problems}. Run the tests or typecheck for what you changed and fix what fails, or retry "
             "the failed step. If it can't be checked here, say so plainly in your answer "
             '("Not verified: <why>") and stop.')
@@ -355,6 +389,12 @@ def sent_back(job_dir: Path, hook_input: dict) -> str:
         # Only its last message is the run's result.
         return (f"Before you stop (round {state['rounds']} of {MAX_ROUNDS}): {notes}\n\n"
                 "Then give your full answer again.")
+
+
+def unbacked_pass(job_dir: Path, answer: str) -> str:
+    """What is wrong with a review that ended passing code it never checked; "" when nothing is."""
+    state = _load(job_dir)
+    return _problems(state, answer) if _unbacked(state, answer) else ""
 
 
 def left_over(job_dir: Path, answer: str) -> list:

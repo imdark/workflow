@@ -1,7 +1,7 @@
 # agent-run-loops Specification
 
 ## Purpose
-When a Claude Code run on a device may end. A run that says it is done is sent back to work while a test, typecheck or lint command that failed has not passed again, while code it edited is unchecked, or while a search or fetch of a research run is unanswered. It is sent back 3 times at most, and what is still open then is written with its result. A research run's searches and fetches are kept in a query log, which the research half reads. NotesGraph's cloud runner keeps the same rules.
+When a Claude Code run on a device may end. A run that says it is done is sent back to work while a test, typecheck or lint command that failed has not passed again, while code it edited is unchecked, while it passes the code of other plan steps without a check of its own, or while a search or fetch of a research run is unanswered. It is sent back 3 times at most, and what is still open then is written with its result. A research run's searches and fetches are kept in a query log, which the research half reads. NotesGraph's cloud runner keeps the same rules.
 
 ## Requirements
 
@@ -110,7 +110,7 @@ A failed check SHALL stop counting only when a check of the same kind passes tha
 
 ### Requirement: "Not verified" ends a run early only when no check is failing
 
-An answer that holds "Not verified:" SHALL be let through before the third round only when the run was already sent back over its checks and no check is failing.
+An answer that holds "Not verified:" SHALL be let through before the third round only when the run was already sent back over its checks, no check is failing, and it is not a review passing code unchecked.
 
 #### Scenario: nothing to run the check with
 
@@ -133,12 +133,36 @@ When the last call of the main agent that counts failed, the run SHALL be sent b
 
 ### Requirement: A PASS verdict is sent back while a check the run made is failing
 
-A run that edited no code SHALL be let through with a check failing, unless a line of its answer starts "VERDICT: PASS": then it SHALL be sent back over that check.
+A run that edited no code SHALL be let through with a check failing, unless the last line of its answer that starts "VERDICT:" says PASS: then it SHALL be sent back over that check.
 
 #### Scenario: a reviewer
 
 - **WHEN** a run that edited nothing sees `yarn test` fail
 - **THEN** it may end with "VERDICT: FAIL" and is sent back with "VERDICT: PASS"
+
+### Requirement: A review passes code only on a check of its own
+
+A plan step with no branch of its own that has code of earlier steps merged in SHALL be sent back, up to the same 3 times, when the last verdict of its answer is PASS and no check has passed in the run. "Not verified:" SHALL NOT end it sooner. If its final answer is still such a PASS, the run SHALL fail. Merged work that changed no code file needs no check.
+
+#### Scenario: never checked
+
+- **WHEN** such a step runs no check and stops four times with "VERDICT: PASS"
+- **THEN** three stops are sent back with "your verdict is PASS but no test, typecheck or lint command has passed in this run", and the run is reported as an error, with the error "the review passed code it did not check"
+
+#### Scenario: checked after the send-back
+
+- **WHEN** a test passes after the first send-back and it stops with "VERDICT: PASS" again
+- **THEN** the run is done with that answer
+
+#### Scenario: the work is rejected
+
+- **WHEN** its answer quotes an earlier "VERDICT: PASS" and ends "VERDICT: FAIL"
+- **THEN** it may stop with no check run
+
+#### Scenario: prose
+
+- **WHEN** the merged work changed only `docs/guía.md` and the answer is "VERDICT: PASS"
+- **THEN** it may stop with no check run
 
 ### Requirement: A research run is sent back while a gap is open, 3 times at most
 

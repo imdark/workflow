@@ -1886,6 +1886,11 @@ def _run_claimed(client: JobClient, job: Job, config, emit) -> bool:
                               use_tmux=session is not None, client=client)
         finally:
             _send_query_log(client, job, reporter)
+        # The plan would take the verdict and go on: it has to fail here.
+        unbacked = loop_gate.unbacked_pass(JOB_ROOT / job.id, outcome["result"])
+        if unbacked:
+            raise RunFailed(f"the review passed code it did not check: {unbacked}",
+                            outcome.get("usage", {}), outcome.get("changes"))
         result = _with_left_over(job, reporter, outcome["result"])
         client.report(job.id, status="done", result=result,
                       steps=outcome["steps"], **outcome.get("usage", {}),
