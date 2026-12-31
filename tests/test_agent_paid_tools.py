@@ -63,7 +63,7 @@ class FakeNotesGraph:
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.url = f"http://127.0.0.1:{self.server.server_port}"
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        threading.Thread(target=self.server.serve_forever, args=(0.02,), daemon=True).start()
 
     def answer(self, index, **answer):
         self.questions[index].update(answer, answeredAt=1.0)
@@ -77,9 +77,12 @@ def ng():
 
 
 @pytest.fixture
-def pool():
+def pool(ng):
     with ThreadPoolExecutor(4) as executor:
         yield executor
+        # A failed test can leave a call waiting for its answer: end it, or
+        # leaving the pool would hang instead of reporting the failure.
+        ng.status = "cancelled"
 
 
 def tool(**over):
@@ -283,6 +286,8 @@ def test_a_paid_call_through_the_real_server_asks_then_runs(ng, tmp_path):
                               # The runner's flags leave the directory out of the import path;
                               # without this it would serve another checkout's code.
                               env={**os.environ, "PYTHONPATH": str(ROOT), "NG_NOTIFY": "0", **config["env"]})
+    watchdog = threading.Timer(20, server.kill)  # so a missing reply fails the test, not hangs it
+    watchdog.start()
     try:
         server.stdin.write(json.dumps({
             "jsonrpc": "2.0", "id": 1, "method": "tools/call",
@@ -297,6 +302,7 @@ def test_a_paid_call_through_the_real_server_asks_then_runs(ng, tmp_path):
     finally:
         server.stdin.close()
         server.wait(timeout=10)
+        watchdog.cancel()
     assert result["isError"] is False, result
     assert "token=." in result["content"][0]["text"], "the tool's command never sees the token"
     assert len(ng.decisions) == 1
