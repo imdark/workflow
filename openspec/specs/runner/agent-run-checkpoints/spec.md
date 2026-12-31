@@ -301,7 +301,7 @@ When a report's answer has status `moved`, the runner SHALL stop the agent and S
 
 ### Requirement: A report's answer is read as cancelled, then moved, then asked to move
 
-The runner SHALL read each answer to a report in this order: status `cancelled` stops the run as a cancel; else status `moved` stops it as already moved, taking `movedTo` as where it went; else a `moveTo` value stops it to be handed over to that device. Any other answer, and a report that fails, SHALL let the run go on.
+The runner SHALL read each answer to a report in this order: status `cancelled` stops the run as a cancel; else status `moved` stops it as already moved, taking `movedTo` as where it went; else a `moveTo` value stops it to be handed over to that device. Any other answer, and a report that fails, SHALL let the run go on, except a report refused because another runner claimed the job (`runner/agent-job-runner`).
 
 #### Scenario: four answers
 
@@ -319,7 +319,7 @@ When the answer that asks to stop arrives on the tick at which the run has alrea
 
 ### Requirement: A run that finished or was cancelled drops its checkpoint
 
-After a job is reported `done`, and when a job is cancelled, the runner SHALL delete `refs/wf/checkpoints/<job id>` from the repository, remove `checkpoint/`, `checkpoint.new/`, `checkpoint.old/`, `ckpt.index` and `checkpoint.upload.tar.gz` from the job's folder, and rename `session.json` to `ended-session.json`. A run that failed or moved SHALL keep its checkpoint.
+After a job is reported `done`, and when a job is cancelled, the runner SHALL delete `refs/wf/checkpoints/<job id>` from the repository, remove `checkpoint/`, `checkpoint.new/`, `checkpoint.old/`, `ckpt.index` and `checkpoint.upload.tar.gz` from the job's folder, and rename `session.json` to `ended-session.json`. A run that failed, moved or lost its claim to another runner SHALL keep its checkpoint.
 
 #### Scenario: a finished run
 

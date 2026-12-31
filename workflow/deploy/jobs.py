@@ -116,6 +116,15 @@ class Job:
         )
 
 
+class ClaimLost(NotesGraphError):
+    """A report was refused: the job's lease lapsed and another runner claimed
+    it, so the run is that runner's now and this one is to stop."""
+
+
+# Past the end of any transcript: reads a job without its text.
+NO_LOG = 2 ** 53 - 1
+
+
 class JobClient:
     """Claim and report jobs against the registry."""
 
@@ -125,6 +134,10 @@ class JobClient:
         self.workspace = workspace
         self.token = token or load_token()
         self.timeout = timeout
+        # The claim held on each job (its `claimSeq`), sent with its reports,
+        # and the runner that claimed them. An older server gives no claimSeq.
+        self._claims: dict = {}
+        self._runner_id: Optional[str] = None
 
     def _request(self, method: str, path: str, payload: Optional[dict] = None,
                  raw=None, raw_size: Optional[int] = None) -> dict:
@@ -212,7 +225,17 @@ class JobClient:
         # Absent from an older server: the runner's own setting holds.
         self._note_max_jobs(payload.get("maxJobs"))
         job = payload.get("job")
-        return Job.from_payload(job) if job else None
+        if not job:
+            return None
+        self._runner_id = runner_id
+        # A job still running here can come back under a new claim (see
+        # serve): the running copy reports with that one from now on.
+        self._note_claim(job)
+        return Job.from_payload(job)
+
+    def _note_claim(self, job: dict) -> None:
+        if isinstance(job.get("claimSeq"), int):
+            self._claims[job["id"]] = job["claimSeq"]
 
     def refresh_max_jobs(self, device_key: str) -> Optional[int]:
         """Read the device's jobs at once without claiming (see serve)."""
@@ -221,9 +244,33 @@ class JobClient:
         return self.max_jobs_set
 
     def report(self, job_id: str, **fields) -> Optional[dict]:
-        """Report on a job; returns the job as the server now has it."""
+        """Report on a job with the claim held on it; returns the job as the
+        server now has it. Raises ClaimLost once another runner has the job."""
+        claim = self._claims.get(job_id)
+        try:
+            return self._send_report(job_id, claim, fields)
+        except NotesGraphError as e:
+            if claim is None or getattr(e, "status", None) != 409:
+                raise
+            if not self._claimed_again_here(job_id, claim):
+                raise ClaimLost(str(e)) from e
+        return self._send_report(job_id, self._claims[job_id], fields)
+
+    def _send_report(self, job_id: str, claim: Optional[int], fields: dict) -> Optional[dict]:
         return self._request("POST", f"{self._base()}/jobs/{job_id}/report",
-                             {"leaseSeconds": LEASE_SECONDS, **fields}).get("job")
+                             {"leaseSeconds": LEASE_SECONDS, **fields,
+                              **({} if claim is None else {"claim": claim})}).get("job")
+
+    def _claimed_again_here(self, job_id: str, refused: int) -> bool:
+        """Whether the claim that replaced `refused` is this runner's own: the
+        server hands a job back to the runner still running it, and a report
+        can overtake the answer that says so."""
+        if self._claims.get(job_id) == refused:
+            job = self.get_job(job_id, NO_LOG)
+            if job.get("claimedBy") != self._runner_id:
+                return False
+            self._note_claim(job)
+        return self._claims.get(job_id) != refused
 
     def upload_checkpoint(self, job_id: str, seq: int, path: Path) -> dict:
         """Send a running job's checkpoint (a gzipped tar, see checkpoint.pack);
@@ -1336,15 +1383,18 @@ def _stop(session: Optional[str], proc: Optional[subprocess.Popen],
 
 class JobCancelled(Exception):
     """The job was stopped from NotesGraph while it ran: `reason` is
-    "cancelled", or "move"/"moved" for a run going on elsewhere (see _Reporter)."""
+    "cancelled", or "move"/"moved"/"lost" for a run going on elsewhere (see
+    _Reporter)."""
 
     def __init__(self, reason: str = "cancelled"):
         super().__init__(reason)
         self.reason = reason
 
     @property
-    def moving(self) -> bool:
-        return self.reason in ("move", "moved")
+    def keeps_work(self) -> bool:
+        """Its worktree and checkpoint stay: they may hold more than the run
+        that goes on elsewhere started from."""
+        return self.reason in ("move", "moved", "lost")
 
 
 def run_job(job: Job, config: Optional[dict] = None, timeout: Optional[int] = None,
@@ -1532,17 +1582,17 @@ def run_job(job: Job, config: Optional[dict] = None, timeout: Optional[int] = No
             from workflow.session import task_branch_name
             # So `wf start` sees this repo is busy, as it does for `wf ai`.
             create_ai_pid_file(repo_path, issue.key, task_branch_name(issue))
-    moving = False
+    keep = False
     try:
         return _watch(job, job_dir, timeout, on_tick, use_tmux, tick_seconds)
     except JobCancelled as stopped:
-        moving = stopped.moving
+        keep = stopped.keeps_work
         raise
     finally:
         # Holds the NotesGraph token; nothing needs it once the run is over.
         (job_dir / "mcp.json").unlink(missing_ok=True)
         with _SETUP_LOCK:
-            if job.model == CLAUDE_CODE_MODEL and not moving:
+            if job.model == CLAUDE_CODE_MODEL and not keep:
                 _drop_worktree_if_empty(tree_dir)
             if issue is not None:
                 _save_session(issue, job_dir, workdir)
@@ -1550,7 +1600,7 @@ def run_job(job: Job, config: Optional[dict] = None, timeout: Optional[int] = No
                 from workflow.pid_manager import remove_ai_pid_file
                 remove_ai_pid_file(repo_path)
             if (job.model == WORKFLOW_MODEL and workdir is not None and workdir != job_dir
-                    and not moving):
+                    and not keep):
                 _drop_task_worktree(workdir)
 
 
@@ -1724,8 +1774,9 @@ class _Reporter:
 
     Returns True to stop the run, and says why in `stop_reason`: the job was
     "cancelled", it already "moved" to another device (the server moved it
-    without waiting), or the person asked to "move" it (`move_to`, the
-    device), which this runner hands over (see _hand_over).
+    without waiting), the person asked to "move" it (`move_to`, the
+    device), which this runner hands over (see _hand_over), or its claim was
+    "lost" to another runner, after which no report of this run is taken.
     """
 
     def __init__(self, client: JobClient, job_id: str, session: Optional[str],
@@ -1751,6 +1802,9 @@ class _Reporter:
             fields["tmuxSession"] = self.session
         try:
             job = self.client.report(self.job_id, **fields)
+        except ClaimLost:
+            self.stop_reason = "lost"
+            return True
         except NotesGraphError:
             # Keep the text for the next tick. A lost heartbeat is survivable:
             # the lease lapses and the job becomes claimable again, which is
@@ -1780,15 +1834,29 @@ def _run_automation(client: JobClient, job: Job, config, emit) -> bool:
         emit("done", job)
         return True
     except automations.AutomationCancelled:
-        emit("cancelled", job)
+        emit("lost" if reporter.stop_reason == "lost" else "cancelled", job)
+    except ClaimLost:
+        emit("lost", job)
     except Exception as e:
-        try:
-            client.report(job.id, status="error", error=str(e)[:2000],
-                          **({"logAppend": reporter.pending} if reporter.pending else {}))
-        except NotesGraphError:
-            pass
-        emit("failed", job, str(e))
+        _report_failure(client, job, reporter, e, emit)
     return False
+
+
+def _report_failure(client: JobClient, job: Job, reporter: _Reporter, error: Exception,
+                    emit, **fields) -> None:
+    """Report a run that ended in `error`, unless it is another runner's now."""
+    if reporter.stop_reason == "lost":
+        emit("lost", job)
+        return
+    try:
+        client.report(job.id, status="error", error=str(error)[:2000], **fields,
+                      **({"logAppend": reporter.pending} if reporter.pending else {}))
+    except ClaimLost:
+        emit("lost", job)
+        return
+    except NotesGraphError:
+        pass
+    emit("failed", job, str(error))
 
 
 def _hand_over(client: JobClient, job: Job, reporter: _Reporter, reason: str) -> None:
@@ -1810,6 +1878,8 @@ def _hand_over(client: JobClient, job: Job, reporter: _Reporter, reason: str) ->
         client.report(job.id, status="moved",
                       **({"logAppend": reporter.pending} if reporter.pending else {}))
         reporter.pending = ""
+    except ClaimLost:
+        reporter.stop_reason = "lost"
     except NotesGraphError:
         # The server moves it anyway once it has waited long enough.
         pass
@@ -1836,28 +1906,30 @@ def _run_claimed(client: JobClient, job: Job, config, emit) -> bool:
         emit("done", job)
         return True
     except JobCancelled as stopped:
-        if stopped.moving:
+        if stopped.keeps_work:
             # It goes on elsewhere from its checkpoint; the worktree and the
             # checkpoint ref stay, for whatever this run got further than that.
             _hand_over(client, job, reporter, stopped.reason)
-            emit("moved", job, reporter.moved_to or reporter.move_to or "")
+            if reporter.stop_reason == "lost":
+                emit("lost", job)
+            else:
+                emit("moved", job, reporter.moved_to or reporter.move_to or "")
         else:
             # Stopped on purpose: nothing will continue it.
             checkpoint.discard(JOB_ROOT / job.id)
             emit("cancelled", job)
+    except ClaimLost:
+        # The run ended, but another runner has the job: that one reports it.
+        emit("lost", job)
     except Exception as e:
-        # The checkpoint job_exec took as it failed, so Continue elsewhere
-        # starts from the latest; the server takes none once the job ended.
-        uploader.flush()
-        try:
-            client.report(job.id, status="error", error=str(e)[:2000],
-                          **(e.usage if isinstance(e, RunFailed) else {}),
-                          **({"changes": e.changes}
-                             if isinstance(e, RunFailed) and e.changes else {}),
-                          **({"logAppend": reporter.pending} if reporter.pending else {}))
-        except NotesGraphError:
-            pass
-        emit("failed", job, str(e))
+        if reporter.stop_reason != "lost":
+            # The checkpoint job_exec took as it failed, so Continue elsewhere
+            # starts from the latest; the server takes none once the job ended.
+            uploader.flush()
+        _report_failure(client, job, reporter, e, emit,
+                        **(e.usage if isinstance(e, RunFailed) else {}),
+                        **({"changes": e.changes}
+                           if isinstance(e, RunFailed) and e.changes else {}))
     return False
 
 
@@ -1964,7 +2036,8 @@ def serve(client: JobClient, device_key: str, runner_id: Optional[str] = None,
             if not duplicate:
                 live.add(job.id)
         if duplicate:
-            # The copy already running keeps reporting, which renews the lease.
+            # The copy already running keeps reporting, now with the new claim
+            # (see JobClient.claim), which renews the lease.
             release()
             emit("error", f"{job.id[:8]} was claimed again while running here; left running")
             continue

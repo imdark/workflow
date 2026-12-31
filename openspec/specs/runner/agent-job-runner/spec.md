@@ -103,6 +103,39 @@ When a claim returns a job that this runner is still running (its lease lapsed a
 - **WHEN** the queue returns `j1`, then `j1` again while it runs, then `j2`
 - **THEN** `j1` is started once and `j2` once
 
+### Requirement: Every report carries the claim the runner holds
+
+When a claim's answer gives the job a `claimSeq`, the runner SHALL send it as `claim` with every report on that job, of kind `automation` too, whatever its status. When the same runner is given the job again while it runs, the running copy SHALL report with the new `claimSeq`. An answer without `claimSeq`, from an older server, SHALL leave `claim` out.
+
+#### Scenario: a claimed job
+
+- **WHEN** a claim is answered with `claimSeq` 7 and the run writes text twice and finishes
+- **THEN** the two `running` reports and the `done` report each carry `claim` 7
+
+#### Scenario: the job is given to its own runner again
+
+- **WHEN** the lease lapses during the run and this runner's next claim returns the job with `claimSeq` 2
+- **THEN** the run goes on, and its later reports carry `claim` 2
+
+### Requirement: A run whose claim is lost stops and reports nothing more
+
+When a report that carried a claim is answered 409, the runner SHALL read the job. If `claimedBy` is this runner, it SHALL send the report again with the job's current `claimSeq`. If it is another runner, it SHALL stop the run as a cancel does, send no further report, `error` included, keep the job's worktree and checkpoint, and print "<agent> was claimed by another runner; stopped here, its files stay". If the job cannot be read, the report SHALL count as failed.
+
+#### Scenario: another runner claimed the job
+
+- **WHEN** another runner claims the job during the run and the next report is answered 409
+- **THEN** the agent is stopped, no further report is sent, and the job's worktree and checkpoint are still there
+
+#### Scenario: the last report is refused
+
+- **WHEN** the run finished and its `done` report is answered 409 because another runner has the job
+- **THEN** no `error` report follows and the job does not count as run
+
+#### Scenario: a report overtakes the answer to this runner's own claim
+
+- **WHEN** a report with `claim` 1 is answered 409 and the job is read as claimed by this runner with `claimSeq` 2
+- **THEN** the report is sent again with `claim` 2 and the run goes on
+
 ### Requirement: Each job has its own folder
 
 A job SHALL keep its files in `~/.wf/agent-jobs/<job id>/`: `cmd.json` (what to run, readable by the owner only), `log.txt` (the transcript), `result.json`, and `exit_code`, written last and by rename, whose presence means the run is over. A new attempt at the same job SHALL first delete `log.txt`, `result.json`, `exit_code`, `stopped` and every `waiting-*` file. `mcp.json`, which holds the NotesGraph token, SHALL be mode 0600 and SHALL be deleted when the run ends.
