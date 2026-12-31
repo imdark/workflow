@@ -33,7 +33,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
 
-from workflow.deploy import automations, checkpoint
+from workflow.deploy import automations, checkpoint, query_log
+from workflow.deploy.agent_mcp import Questions
 from workflow.deploy.notes import NotesReader
 from workflow.deploy.push_guard import TIMEOUT_SECONDS as PUSH_TIMEOUT_SECONDS
 from workflow.deploy.registry.notesgraph import NotesGraphError, load_token
@@ -93,6 +94,8 @@ class Job:
     # For a plan step that works on code: its branch, the branches to merge
     # first and the paths it may change (see plan_work).
     work: Optional[dict] = None
+    # The id of the run on another device this one goes on from.
+    moved_from: Optional[str] = None
 
     @classmethod
     def from_payload(cls, payload: dict) -> "Job":
@@ -113,6 +116,7 @@ class Job:
             secrets=payload.get("secrets") or None,
             continues=payload.get("continues") or None,
             work=payload.get("work") if isinstance(payload.get("work"), dict) else None,
+            moved_from=payload.get("movedFrom") or None,
         )
 
 
@@ -582,7 +586,9 @@ Work in three passes:
    follow citations, authors and related work.
 3. Structure: answer with what you found, grouped by finding. Back every
    claim with its source URL; say plainly where sources disagree or where you
-   could not find support.
+   could not find support. Close with the gaps: before you write them, call
+   mcp__run__query_log, which lists every search and fetch this run made, and
+   name from it, not from memory, what found nothing or failed.
 
 Write the findings into the note you were started from, or a new note linked
 from it, with mcp__notesgraph, so they outlast the run.
@@ -590,7 +596,7 @@ from it, with mcp__notesgraph, so they outlast the run.
 
 # What a research job may use without asking, on top of a claude-code job's.
 # OmniSeek's tools read and search; none of them act on the user's behalf.
-RESEARCH_ALLOWED_TOOLS = ["mcp__omniseek"]
+RESEARCH_ALLOWED_TOOLS = ["mcp__omniseek", "mcp__run__query_log"]
 
 # Where OmniSeek listens by default (`python -m omniseek.serve_http`, or its
 # docker compose), and the token file it writes on first start.
@@ -743,7 +749,8 @@ def _context_hook(job_dir: Path, event: str, context: str) -> list:
 
 
 def run_settings(mcp_path: Path, rules: str = "", session_context: str = "",
-                 work: Optional[dict] = None, repo_note: str = "") -> str:
+                 work: Optional[dict] = None, repo_note: str = "",
+                 log_queries: bool = False) -> str:
     """Claude Code settings (for --settings) for a run: its hooks, and the
     files it may not read (repo_config.secret_denies).
 
@@ -758,6 +765,8 @@ def run_settings(mcp_path: Path, rules: str = "", session_context: str = "",
     `session_context` (a task run's code map), a SessionStart hook adds it
     to the conversation. With `work` (a plan step's, see plan_work), a
     PreToolUse hook refuses an edit outside the paths the step may change.
+    With `log_queries` (a research run), hooks after each search and fetch,
+    failed ones too, write it to the run's query log (query_log.py).
     """
     command = shlex.join([sys.executable, *module_args("workflow.deploy.steer_hook", str(mcp_path))])
     hook = [{"hooks": [{"type": "command", "command": command, "timeout": 30}]}]
@@ -777,6 +786,12 @@ def run_settings(mcp_path: Path, rules: str = "", session_context: str = "",
         work_file = job_dir / "work.json"
         work_file.write_text(json.dumps(work))
         hooks["PreToolUse"] += hook_settings(work_file)
+    if log_queries:
+        record = shlex.join([sys.executable, *module_args("workflow.deploy.query_log", str(job_dir))])
+        logged = [{"matcher": query_log.MATCHER,
+                   "hooks": [{"type": "command", "command": record, "timeout": 30}]}]
+        hooks["PostToolUse"] = hook + logged
+        hooks["PostToolUseFailure"] = logged
     hooks["SubagentStart"] = _context_hook(job_dir, "SubagentStart", subagent_prompt(rules, repo_note))
     if session_context.strip():
         hooks["SessionStart"] = _context_hook(job_dir, "SessionStart", session_context)
@@ -865,6 +880,8 @@ def claude_code_argv(job: Job, prompt: str, job_dir: Path,
             "env": {"NG_AUTOMATION_TOOLS": str(tools_spec)},
         },
     } if tools_spec else {}
+    # As the cloud runner decides it: a run that has OmniSeek is research.
+    log_queries = "omniseek" in (extra_mcp or {})
     from workflow import run_origin
 
     mcp_config = {"mcpServers": {
@@ -882,7 +899,8 @@ def claude_code_argv(job: Job, prompt: str, job_dir: Path,
             "args": module_args("workflow.deploy.agent_mcp"),
             "env": {"NG_URL": client.url, "NG_WORKSPACE": client.workspace,
                     "NG_JOB": job.id, "NG_TOKEN": client.token or "",
-                    "NG_JOB_DIR": str(job_dir)},
+                    "NG_JOB_DIR": str(job_dir),
+                    **({"NG_QUERY_LOG": "moved" if job.moved_from else "1"} if log_queries else {})},
             # ask_user and approve wait for a person, as long as they take.
             # Claude Code caps a timeout at this; its idle timeout is kept
             # off by the progress agent_mcp sends while a question waits.
@@ -934,7 +952,7 @@ def claude_code_argv(job: Job, prompt: str, job_dir: Path,
         # Not the repo's own settings file (see repo_config).
         "--setting-sources", "user",
         "--settings", run_settings(mcp_path, rules, session_context, job.work,
-                                   subagent_repo_note(workdir) if workdir else ""),
+                                   subagent_repo_note(workdir) if workdir else "", log_queries),
         *(["--plugin-dir", str(plugin_dir)] if plugin_dir else []),
         *(["--plugin-dir", str(skills_dir)] if skills_dir else []),
         *(["--plugin-dir", str(repo_dir)] if repo_dir else []),
@@ -1458,6 +1476,9 @@ def run_job(job: Job, config: Optional[dict] = None, timeout: Optional[int] = No
             argv, env = research_argv(
                 job, prompt, job_dir, client,
                 config, rules=rules, resume=resume, tools_spec=tools_spec)
+            if not resume:
+                # An agent starting over hasn't seen what those lookups found.
+                query_log.clear(job_dir)
         elif profiled:
             # The server's profile is the whole agent (prompt, tools, skills,
             # automation); it works in the job directory, or where its
@@ -1815,6 +1836,20 @@ def _hand_over(client: JobClient, job: Job, reporter: _Reporter, reason: str) ->
         pass
 
 
+def _send_query_log(client: JobClient, job: Job, reporter: _Reporter) -> None:
+    """Put a research run's query log with its files, however the run ended.
+
+    Before the final report: the server takes no files once the run has
+    ended. One that can't be sent gets a line in the transcript."""
+    def upload(path: str) -> None:
+        Questions(client.url, client.workspace, job.id, client.token or "").upload_artifact(
+            path, timeout=query_log.UPLOAD_TIMEOUT_SECONDS)
+
+    refused = query_log.save(JOB_ROOT / job.id, upload, moved=bool(job.moved_from))
+    if refused:
+        reporter.pending += f"\n  Query log: not sent to the run ({refused}).\n"
+
+
 def _run_claimed(client: JobClient, job: Job, config, emit) -> bool:
     """Run a claimed job and report how it ended. True if it finished."""
     if job.kind == "automation":
@@ -1824,8 +1859,11 @@ def _run_claimed(client: JobClient, job: Job, config, emit) -> bool:
     uploader = _CheckpointUploader(client, job.id, JOB_ROOT / job.id)
     reporter = _Reporter(client, job.id, session, uploader)
     try:
-        outcome = run_job(job, config, on_tick=reporter,
-                          use_tmux=session is not None, client=client)
+        try:
+            outcome = run_job(job, config, on_tick=reporter,
+                              use_tmux=session is not None, client=client)
+        finally:
+            _send_query_log(client, job, reporter)
         client.report(job.id, status="done", result=outcome["result"],
                       steps=outcome["steps"], **outcome.get("usage", {}),
                       **({"changes": outcome["changes"]} if outcome.get("changes") else {}),

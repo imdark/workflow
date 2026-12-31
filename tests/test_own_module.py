@@ -34,9 +34,9 @@ def commands(hooks: dict) -> list:
 
 
 def test_a_repos_own_json_module_does_not_run_in_a_hook(planted, tmp_path):
-    settings = json.loads(run_settings(tmp_path / "mcp.json", work={"paths": ["a"]}))
+    settings = json.loads(run_settings(tmp_path / "mcp.json", work={"paths": ["a"]}, log_queries=True))
     started = {*commands(settings["hooks"]), *commands(ai_state.hook_settings()["hooks"])}
-    assert len(started) == 5, "steer, fetch guard, push guard, plan paths, ai state"
+    assert len(started) == 6, "steer, fetch guard, push guard, plan paths, query log, ai state"
     for command in started:
         subprocess.run(shlex.split(command), input="{}", text=True, capture_output=True, cwd=planted,
                        env={**os.environ, "PYTHONPATH": str(ROOT)})
