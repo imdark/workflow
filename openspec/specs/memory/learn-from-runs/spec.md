@@ -1,13 +1,13 @@
 # learn-from-runs Specification
 
 ## Purpose
-`wf learn` looks through the agent runs that the capture proxy recorded for mistakes that repeat: a tool failing the same way again and again, a question put to the user in more than one run, a file read over and over. Counting finds the patterns, with no model. One model call then turns them into small proposed changes: a line for the Agent rules note, a skill, or a fact to remember. Nothing is applied until the user accepts a proposal, and a rejected one is not proposed again.
+`wf learn` looks through the agent runs that the capture proxy recorded for mistakes that repeat: a tool failing the same way again and again, a tool or option called that does not exist, a question put to the user in more than one run, a file read over and over. Counting finds the patterns, with no model. One model call then turns them into small proposed changes: a line for the Agent rules note, a skill, or a fact to remember. Nothing is applied until the user accepts a proposal, and a rejected one is not proposed again.
 
 ## Requirements
 
 ### Requirement: wf learn run looks at recently captured runs
 
-`wf learn run` SHALL scan the captured sessions updated in the last `--days` days (default 14), at most the 200 newest, and print `Looked at <n> runs from the last <d> days: <k> findings`, then one line per finding with its id, kind and summary, and `[read web content]` when it is flagged. A session that cannot be scanned SHALL be skipped and the rest still scanned.
+`wf learn run` SHALL scan the captured sessions updated in the last `--days` days (default 14), at most the 200 newest, and print `Looked at <n> runs from the last <d> days: <k> findings`, then one line per finding with its id, kind, summary and time lost, and `[read web content]` when it is flagged. A session that cannot be scanned SHALL be skipped and the rest still scanned.
 
 #### Scenario: one recent session
 
@@ -89,6 +89,102 @@ When the same tool fails with the same signature in 3 or more different runs, th
 - **WHEN** three runs each fail three times with `command not found: adb`
 - **THEN** the only finding is `stuck`
 
+### Requirement: A name that does not exist is an invented api
+
+When 2 or more failures, in one run or several, say that the same tool was given the same name that does not exist, there SHALL be a finding of kind `invented_api` with the summary `<tool> was given <name>, which does not exist, <N> times in <one run or N runs>`. When the name is the tool's own, the summary SHALL be `The tool <name> does not exist: called <N> times in <one run or N runs>`.
+
+#### Scenario: names called twice
+
+- **WHEN** two runs each fail once with `No such tool available: Grepp`, an unexpected parameter `lines`, `unrecognized arguments: --fast`, `docs.fetchAll is not a function`, or `'Store' object has no attribute 'get_all'`
+- **THEN** each gives one `invented_api` finding that names it, and one run alone gives none
+
+### Requirement: The name is read from the start of the error
+
+The name SHALL be that of a tool, option, argument, command, method, attribute, import, export or query field, read from the first 400 characters of the failed result, without its `Exit code <n>` lines and for a traceback from its last line only. `command not found`, a missing attribute of `NoneType`, and the output of `tsc` or `mypy` SHALL NOT count as an invented name.
+
+#### Scenario: failures that are not an invented name
+
+- **WHEN** two runs each fail with `command not found: adb`, `'NoneType' object has no attribute 'get'`, or a `tsc` or `mypy` error about a missing name
+- **THEN** there is no finding
+
+### Requirement: An invented name is reported only as that
+
+A failure that is part of an `invented_api` finding SHALL NOT also count towards a `stuck`, `recurring_error` or `repeated_failure` finding.
+
+#### Scenario: an invented name in a loop
+
+- **WHEN** three runs each make the same call three times and it fails with `docs.fetchAll is not a function`
+- **THEN** the only finding is one `invented_api` with a count of 9
+
+### Requirement: The same call failing again with nothing changed is a repeated failure
+
+When a run makes a call with the same tool and input 2 or more times, each fails, and nothing changed in between, there SHALL be a finding of kind `repeated_failure` with the summary `The same <tool> call failed <N> times in <one run or N runs>, nothing changed in between, with: <signature>`. A failure whose tool and signature have a `stuck` finding SHALL NOT be reported here.
+
+#### Scenario: the same command twice
+
+- **WHEN** `make` fails twice in a row in one run
+- **THEN** there is a `repeated_failure` finding, and none when the second command was `make all`
+
+#### Scenario: three in a row
+
+- **WHEN** the same call fails three times in a row in one run
+- **THEN** the only finding is `stuck`
+
+### Requirement: Any successful call but a read or search is a change
+
+For a repeated failure, a successful call SHALL count as a change unless its tool is `Read`, `Grep`, `Glob`, `ToolSearch`, `WebFetch`, `WebSearch`, or an MCP tool whose own name starts with `read`, `search`, `list`, `get`, `keyword_search`, `semantic_search` or `doc_outline`. A user turn SHALL count as a change unless it starts with `<system-reminder>`.
+
+#### Scenario: a retry with only reads in between
+
+- **WHEN** `make` fails, the run reads a file and a note and gets a reminder, and `make` fails again
+- **THEN** there is a `repeated_failure` finding
+
+#### Scenario: a retry after a change
+
+- **WHEN** `make` fails, then an edit, another command or a question to the user succeeds, or the user says something, and `make` fails again
+- **THEN** there is no finding
+
+### Requirement: A call recorded twice counts once
+
+When a run holds two calls with the same call id, only the first SHALL count.
+
+#### Scenario: a call stored under two spellings
+
+- **WHEN** one failing call is stored twice with the same id and different text
+- **THEN** it counts as one failure
+
+### Requirement: Each finding carries the time it cost
+
+A finding SHALL carry the seconds it cost, from the times of the recorded turns: for each call, from the call to the run's next assistant turn or tool call after its result, at most 15 minutes. Calls of one run that overlap SHALL count their shared time once.
+
+#### Scenario: three calls at once
+
+- **WHEN** a run makes three calls at the same moment and each fails after 60 seconds
+- **THEN** the finding cost 60 seconds
+
+#### Scenario: a laptop asleep
+
+- **WHEN** three calls in turn each take 8 hours to fail
+- **THEN** the finding cost 45 minutes
+
+### Requirement: Only the time that was wasted counts
+
+A `reread` SHALL cost only the reads that repeat an earlier one, a `repeated_failure` only the failures after the first, and a `repeated_question` only the wait for the answer.
+
+#### Scenario: a slow first read and a slow first failure
+
+- **WHEN** a file is read in 100, 5 and 5 seconds, and in another run a call fails in 100 and then 7 seconds
+- **THEN** the `reread` cost 10 seconds and the `repeated_failure` 7
+
+### Requirement: A finding says when it could not be timed
+
+A call whose result was recorded less than 2 milliseconds after it SHALL count as not timed: both came from the history of a later request. `wf learn run` SHALL print the time after the summary as `[<time> lost]`, with `in <N> of <M> runs` when only some runs could be timed, or `[not timed]` when none could. The findings given to the model SHALL carry it as `lost_seconds`, null when not timed.
+
+#### Scenario: a question timed in one run of two
+
+- **WHEN** one run waits 120 seconds for an answer and acts on it later, and in the other the question came from history
+- **THEN** the finding prints `2 min lost in 1 of 2 runs`
+
 ### Requirement: A question asked in two runs is a repeated question
 
 Questions put to the user with `mcp__run__ask_user` or `AskUserQuestion` SHALL be compared by their words of 3 or more characters, ignoring case and punctuation. Two questions SHALL count as the same when the words they share are at least 0.7 of all their words. A question asked in 2 or more runs SHALL give a finding of kind `repeated_question` with the summary `Asked the user in <N> runs:` and the question.
@@ -141,14 +237,19 @@ A run that called `WebFetch`, `WebSearch`, or a tool whose name starts with `mcp
 - **WHEN** run `b` calls `WebFetch` and asks the question run `a` asked
 - **THEN** the `repeated_question` finding is flagged
 
-### Requirement: At most 25 findings are kept, the most widespread first
+### Requirement: At most 25 findings are kept, the costliest first
 
-Findings SHALL be ordered by the number of runs they were seen in, then by their count, both highest first, and only the first 25 SHALL be kept. A finding's id SHALL be `F-` and 6 hex characters computed from its kind and summary, so the same pattern has the same id in a later scan.
+Findings SHALL be ordered by the time they cost, then by the number of runs they were seen in, then by their count, all highest first, with those that could not be timed after all others, and only the first 25 SHALL be kept. A finding's id SHALL be `F-` and 6 hex characters computed from its kind and summary, so the same pattern has the same id in a later scan.
 
-#### Scenario: a pattern in three runs and one in a single run
+#### Scenario: a cheap pattern in three runs and a dear one in a single run
 
-- **WHEN** one failure recurs in three runs and one file is reread in one run
-- **THEN** the recurring failure is listed first
+- **WHEN** one failure cost 9 seconds over three runs and another 5 minutes in one run
+- **THEN** the one that cost 5 minutes is listed first
+
+#### Scenario: a pattern that could not be timed
+
+- **WHEN** one failure in three runs has no times and another cost less than a second in one run
+- **THEN** the timed one is listed first
 
 ### Requirement: One model call turns findings into proposals
 
