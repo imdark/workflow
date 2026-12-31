@@ -75,6 +75,25 @@ A check SHALL count as failed when its tool call failed, or when the output of a
 - **WHEN** `yarn test` prints "12 passed, 0 failed"
 - **THEN** it passed
 
+### Requirement: A check in the background counts when it ends
+
+A check Claude Code runs in the background SHALL count as neither passed nor failed until the session's transcript says it ended. Exit code 0 with no failures in its output SHALL then pass it, and a "failed" status SHALL fail it; one that was killed counts as neither. A pass SHALL NOT count when code was edited while it ran. A check the shell detached with a single `&` SHALL NOT count at all.
+
+#### Scenario: still running, then green
+
+- **WHEN** the run edits code and starts `yarn test` in the background
+- **THEN** starting it does not make the edit checked, and its end with exit code 0 does
+
+#### Scenario: red in the background
+
+- **WHEN** that `yarn test` ends with exit code 1 and the run says it is done
+- **THEN** it is sent back with "`yarn test` failed and has not passed since"
+
+#### Scenario: detached by the shell
+
+- **WHEN** the run edits code, executes `yarn test > out.log &` and stops
+- **THEN** it is sent back over the unchecked edit
+
 ### Requirement: A failed check is made good only by the same check
 
 A failed check SHALL stop counting only when a check of the same kind passes that covers all it covered: with no targets or with targets that hold every one of the failed check's, and with no filter the failed one did not have.

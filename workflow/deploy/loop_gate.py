@@ -16,6 +16,10 @@ After MAX_ROUNDS, counted over all of these, the stop is let through, and
 <why>" ends the first three sooner, but only once sent back and with no
 check failing: that is for checks that can't run here.
 
+A check left running in the background counts when it ends, with the exit
+code Claude Code gives it, not when it starts. The cloud runner does not do
+this yet.
+
 The rules are the cloud runner's (tools/agent-runner/src/verify-gate.ts and
 query-log.ts); keep the two alike. There each loop counts its own rounds.
 Here every hook is a process of its own, and two can run at once, so the
@@ -66,11 +70,17 @@ PASSES_REVIEW = re.compile(r"^\W*VERDICT:\s*PASS\b", re.I | re.M)
 # The check never ran: its tool isn't installed here.
 NOT_INSTALLED = re.compile(r"\bcommand not found\b|\bexit code 127\b", re.I)
 
+# How Claude Code tells of a background command that ended.
+TASK_ID = re.compile(r"<task-id>([^<]+)</task-id>")
+TASK_PASSED = re.compile(r"<status>completed</status>[\s\S]*\(exit code 0\)")
+TASK_FAILED = re.compile(r"<status>failed</status>")
+
 START = {
     "checkout": None,  # where an edit to code needs a check; None for a run without one
     "edited": False,  # whether the run changed code at all
     "edited_since_check": None,  # the last code file edited since a check last passed
     "failing": [],  # checks that failed and have not passed since
+    "background": {},  # checks still running, by task: {checks, output, edited}
     "last_failure": None,  # [tool, error] when the last call that matters failed
     "rounds": 0,  # times it was sent back
     "fixes": 0,  # of those, over its checks
@@ -89,7 +99,7 @@ def _load(job_dir: Path) -> dict:
         state = {**START, **state}
         return {**state, "failing": [Check(*check) for check in state["failing"]]}
     except (OSError, ValueError, TypeError):
-        return {**START, "failing": []}
+        return {**START, "failing": [], "background": {}}
 
 
 @contextmanager
@@ -123,6 +133,7 @@ def start(job_dir: Path, workdir: Optional[Path], resumed: bool = False) -> None
         # In the job directory itself there is no project to check, only scratch files.
         own = workdir is None or workdir.resolve() == job_dir.resolve()
         state["checkout"] = None if own else str(workdir)
+        state["background"] = {}  # these ended with the process that started them
 
 
 def _text(response: Any) -> str:
@@ -172,12 +183,62 @@ def _drop_covered(state: dict, checks: list) -> None:
     state["failing"] = [old for old in state["failing"] if not any(covers(now, old) for now in checks)]
 
 
+def _ended_tasks(transcript: str, tasks: dict) -> Iterator[tuple]:
+    """(task, what was said of it) for each of `tasks` that has ended, in order.
+
+    Claude Code queues a notice with the exit code for the model; the
+    transcript has it whether the run was waiting or at work."""
+    with open(transcript, "rb") as f:
+        for line in f:
+            if b"<task-notification>" not in line or b'"queue-operation"' not in line:
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue  # half written
+            told = str(row.get("content") or "") if row.get("type") == "queue-operation" else ""
+            task = TASK_ID.search(told)
+            if task and task[1] in tasks:
+                yield task[1], told
+
+
+def _settle(state: dict, transcript: Any) -> None:
+    """Count the background checks that have ended since the last hook."""
+    if not state["background"] or not isinstance(transcript, str):
+        return
+    try:
+        ended = dict(_ended_tasks(transcript, state["background"]))
+    except OSError:
+        return
+    for task, told in ended.items():
+        run = state["background"].pop(task)
+        checks = [Check(*check) for check in run["checks"]]
+        try:
+            printed = Path(run["output"] or "").read_text(errors="replace")
+        except OSError:
+            printed = ""
+        passed = TASK_PASSED.search(told)
+        if (passed and FAILED_OUTPUT.search(printed)) or (
+                TASK_FAILED.search(told) and not NOT_INSTALLED.search(told)):
+            _drop_covered(state, checks)
+            state["failing"] += checks
+        elif passed and not run["edited"]:
+            _drop_covered(state, checks)
+            state["edited_since_check"] = None
+
+
 def _succeeded(state: dict, tool: str, tool_input: dict, response: Any, helper: bool) -> None:
     checks = _checks_of(tool, tool_input)
+    task = response.get("backgroundTaskId") if isinstance(response, dict) else None
     if tool in FILE_TOOLS:
         edited = _code_file(tool_input, state["checkout"])
         if edited:
             state["edited_since_check"], state["edited"] = edited, True
+            for run in state["background"].values():
+                run["edited"] = True  # it may have read the code before this edit
+    elif checks and task:
+        state["background"][task] = {"checks": checks, "edited": False,
+                                     "output": response.get("backgroundOutputPath")}
     elif checks:
         _drop_covered(state, checks)
         if FAILED_OUTPUT.search(_text(response)):
@@ -216,6 +277,7 @@ def record(job_dir: Path, hook_input: dict) -> None:
     if not tool or hook_input.get("is_interrupt"):
         return
     with _changing(job_dir) as state:
+        _settle(state, hook_input.get("transcript_path"))
         if event == "PostToolUse":
             _succeeded(state, tool, tool_input, hook_input.get("tool_response"), helper)
         elif event == "PostToolUseFailure":
@@ -280,6 +342,7 @@ def sent_back(job_dir: Path, hook_input: dict) -> str:
         return ""
     answer = str(hook_input.get("last_assistant_message") or "")
     with _changing(job_dir) as state:
+        _settle(state, hook_input.get("transcript_path"))
         if state["rounds"] >= MAX_ROUNDS:
             return ""
         fix, gaps = _fix_note(state, answer), _gaps_note(job_dir)

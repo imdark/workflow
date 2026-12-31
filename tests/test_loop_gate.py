@@ -81,6 +81,9 @@ def gate(tmp_path, monkeypatch):
     ('rg -n "jest|vitest" src', []),
     ('git commit -m "fix vitest; yarn test"', []),
     ("cat > a.sh <<'EOF'\nyarn test\nEOF", []),
+    ("yarn dev & yarn test", ["yarn test"]),
+    ("tsc; yarn test && yarn lint & mypy .", ["tsc", "mypy"]),
+    ("yarn test |& tail -5", ["yarn test"]),
 ])
 def test_a_check_is_a_command_that_runs_one_not_one_that_names_it(command, kinds):
     # `python -m pytest` may be named by either pattern; what matters is one check.
@@ -222,6 +225,88 @@ def test_a_run_paused_for_background_work_is_not_judged_yet(gate):
     gate.ok("Edit", gate.edit)
     assert gate.stop("Waiting.", background_tasks=[{"id": "b1", "status": "running"}]) == ""
     assert gate.state()["rounds"] == 0
+
+
+class Background:
+    """A command left running, told of as Claude Code 2.1.358 tells it."""
+
+    def __init__(self, gate, command, task="b1"):
+        self.gate, self.task = gate, task
+        self.output = gate.job_dir / f"{task}.output"
+        self.transcript = gate.job_dir / "transcript.jsonl"
+        self.transcript.touch()
+        gate.ok("Bash", {"command": command, "run_in_background": True},
+                {"stdout": "", "stderr": "", "backgroundTaskId": task, "backgroundOutputPath": str(self.output)},
+                transcript_path=str(self.transcript))
+
+    def ends(self, status, summary, printed=""):
+        self.output.write_text(printed)
+        told = (f"<task-notification>\n<task-id>{self.task}</task-id>\n<status>{status}</status>\n"
+                f"<summary>Background command \"Run it\" {summary}</summary>\n</task-notification>")
+        with open(self.transcript, "a") as f:
+            f.write(json.dumps({"type": "queue-operation", "operation": "enqueue", "content": told}) + "\n")
+
+    def stop(self, answer="Done."):
+        return self.gate.stop(answer, transcript_path=str(self.transcript))
+
+
+def test_a_check_in_the_background_passes_only_once_it_ended_well(gate):
+    gate.ok("Edit", gate.edit)
+    run = Background(gate, "yarn test")
+    assert "you edited src/a.py" in run.stop()
+    run.ends("completed", "completed (exit code 0)", "12 passed, 0 failed")
+    assert run.stop() == "" and gate.left() == {}
+
+
+@pytest.mark.parametrize("status, summary, printed", [
+    ("failed", "failed with exit code 1", ""),
+    ("completed", "completed (exit code 0)", "2 failed, 3 passed"),
+])
+def test_a_check_that_failed_in_the_background_is_a_failing_check(gate, status, summary, printed):
+    gate.ok("Edit", gate.edit)
+    run = Background(gate, "yarn test | tail -5")
+    run.ends(status, summary, printed)
+    for _ in range(3):
+        assert "`yarn test` failed" in run.stop("Not verified: flaky.")
+    assert run.stop() == "" and "`yarn test` failed" in gate.left()["Not verified"]
+
+
+def test_a_check_killed_in_the_background_neither_passed_nor_failed(gate):
+    gate.ok("Edit", gate.edit)
+    run = Background(gate, "yarn test")
+    run.ends("killed", "was stopped")
+    said = run.stop()
+    assert "you edited src/a.py" in said and "failed" not in said.split(". ")[0]
+
+
+def test_code_edited_while_a_check_ran_is_not_checked_by_it(gate):
+    run = Background(gate, "yarn test")
+    gate.ok("Edit", gate.edit, transcript_path=str(run.transcript))
+    run.ends("completed", "completed (exit code 0)")
+    assert "you edited src/a.py" in run.stop()
+
+
+def test_a_background_failure_is_made_good_by_the_check_passing_after_it(gate):
+    gate.ok("Edit", gate.edit)
+    run = Background(gate, "yarn test")
+    run.ends("failed", "failed with exit code 1")
+    gate.ok("Bash", {"command": "yarn test"}, GREEN, transcript_path=str(run.transcript))
+    assert run.stop() == ""
+
+
+def test_a_resumed_run_waits_for_no_background_check_of_the_last_one(gate):
+    gate.ok("Edit", gate.edit)
+    Background(gate, "yarn test")
+    loop_gate.start(gate.job_dir, gate.checkout, resumed=True)
+    assert gate.state()["background"] == {} and "src/a.py" in gate.stop()
+
+
+@pytest.mark.parametrize("command", [
+    "yarn test > out.log 2>&1 &", "yarn test | tee out.log & sleep 1", "cd x && yarn test & echo started"])
+def test_a_check_the_shell_left_running_did_not_pass(gate, command):
+    gate.ok("Edit", gate.edit)
+    gate.ok("Bash", {"command": command}, {"stdout": "[1] 4242"})
+    assert "you edited src/a.py" in gate.stop()
 
 
 def test_what_the_person_stopped_is_not_the_models_to_fix(gate):

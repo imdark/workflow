@@ -48,10 +48,12 @@ REDIRECT = re.compile(r"[<>]+&?\s*[^\s|;&]*")
 
 def _commands_in(line: str) -> list:
     """The simple commands in a shell line, as words: split at pipes, `&&`,
-    `;` and newlines outside quotes, without redirects. Stops at a heredoc,
-    whose body is data."""
+    `;` and newlines outside quotes, without redirects. Leaves out what a
+    single `&` detaches: the shell says nothing of how that went. Stops at a
+    heredoc, whose body is data."""
     commands: list = [[]]
     word, quote, i = None, "", 0
+    began = 0  # the first command that an `&` here would detach
 
     def end_word() -> None:
         nonlocal word
@@ -84,7 +86,13 @@ def _commands_in(line: str) -> list:
             end_word()
         elif char in "|;&\n()":
             end_word()
+            if char == "&" and line[i + 1:i + 2] == "&":
+                i += 1
+            elif char == "&" and line[i - 1:i] != "|":  # `|&` is a pipe
+                del commands[began:]
             commands.append([])
+            if char in ";&\n" and line[i - 1:i + 1] not in ("&&", "|&"):
+                began = len(commands) - 1
         elif char.isspace():
             end_word()
         else:
