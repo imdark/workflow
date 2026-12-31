@@ -12,12 +12,17 @@ and working directory on stdout and stderr; the reader splits output on it.
 Commands in one session run one at a time; open more sessions to run in
 parallel.
 
+When a command has finished, a second one over the same connection looks for the
+files it made or changed (workflow/ssh_files.py); the result lists them as
+`files`, with `remote`, the `user@host` they are on. `fetch` brings one here.
+
 Protocol: one JSON object per line each way, `{"op": ..., ...}` in and
 `{"ok": true, ...}` or `{"ok": false, "error": ...}` out, then the connection
 closes.
 """
 
 import asyncio
+import base64
 import fcntl
 import json
 import os
@@ -27,12 +32,16 @@ import shutil
 import sys
 import time
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Set
+
+from workflow import ssh_files
 
 STATE_DIR = Path.home() / ".wf" / "ssh"
 SOCKET_PATH = STATE_DIR / "daemon.sock"
 LOCK_PATH = STATE_DIR / "daemon.lock"
 LOG_PATH = STATE_DIR / "daemon.log"
+# How each `user@host` was reached, never with a password: a file there can be fetched after its session is closed.
+HOSTS_PATH = STATE_DIR / "hosts.json"
 
 # The remote login shell runs this, so it is written for any POSIX-ish shell.
 REMOTE_SHELL = "command -v bash >/dev/null 2>&1 && exec bash -l; exec sh -l"
@@ -61,6 +70,8 @@ class Job:
         self.marker = {"stdout": None, "stderr": None}
         self.found = {"stdout": None, "stderr": None}
         self.done = asyncio.Event()
+        # The files the command made or changed, once they have been looked for.
+        self.files: Optional[dict] = None
 
     def feed(self, stream: str, data: bytes):
         if self.marker[stream] is not None:
@@ -140,6 +151,15 @@ class Session:
         self.reconnects = 0
         self.last_reconnect_error: Optional[str] = None
         self.closed_by_user = False
+        # `user@host`, once a look for files has told the user.
+        self.remote: Optional[str] = None
+        # How the session was opened, without its password.
+        self.opened: dict = {}
+        # When, and where, a command was started that may still be writing files behind later ones.
+        self.background: Optional[tuple] = None
+        # Folders that take long to go through; and path -> (mtime, size) of the files already told of.
+        self.shallow: Set[str] = set()
+        self.told: Dict[str, tuple] = {}
 
     @property
     def alive(self) -> bool:
@@ -160,6 +180,73 @@ class Session:
             "reconnects": self.reconnects,
             "last_reconnect_error": None if self.alive else self.last_reconnect_error,
         }
+
+    async def beside(self, command: str, seconds: float) -> bytes:
+        """What `command` prints, run beside the session's shell over the same multiplexed connection."""
+        proc = await asyncio.create_subprocess_exec(
+            *self.argv[:-1], command,
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+            env=self.env,
+        )
+        try:
+            out, _ = await asyncio.wait_for(proc.communicate(), seconds)
+        finally:
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+        return out
+
+    async def look(self, job: Job, before: Optional[str]) -> dict:
+        """The files `job` made or changed, looked for in the folders it had to do with. Never fails: a machine that
+        cannot be looked at gives none."""
+        if ssh_files.starts_background(job.command) and self.background is None:
+            self.background = (job.started, before)
+        if self.background is None and ssh_files.only_reads(job.command):
+            return {}
+        since, behind = self.background or (job.started, None)
+        folders = [f for f in dict.fromkeys([before, self.cwd, behind]) if f] or ["/"]
+        named = ssh_files.named_paths(job.command)
+        token = "__WF_LOOK_" + secrets.token_hex(8) + "__"
+        began = time.time()
+        script = ssh_files.look_script(token, int((began - since) // 60) + 2, folders, named, self.shallow)
+        try:
+            out = await self.beside(script, ssh_files.LOOK_SECONDS)
+        except (asyncio.TimeoutError, OSError):
+            self.shallow.update(folders + named)
+            return {}
+        ended = time.time()
+        if ended - began > ssh_files.SLOW_SECONDS:
+            self.shallow.update(folders + named)
+        user, files = ssh_files.parse_look(token, out.decode(errors="replace"), ended - since, folders[0])
+        if user:
+            self.remote = f"{user}@{self.host.rpartition('@')[2]}"
+            remember_host(self.remote, self.opened)
+        files = [f for f in files if self.told.get(f[0]) != (f[3], f[2])]
+        self.told.update({f[0]: (f[3], f[2]) for f in files})
+        if not files or not self.remote:
+            return {}
+        found = {"remote": self.remote, "files": ssh_files.lines_of(files)}
+        if len(files) > ssh_files.MAX_FILES:
+            found["files_not_listed"] = len(files) - ssh_files.MAX_FILES
+        return found
+
+    async def fetch(self, path: str, most: int) -> dict:
+        """The file at `path` there: its size and its bytes, at most `most` of them."""
+        token = "__WF_FETCH_" + secrets.token_hex(8) + "__"
+        try:
+            out = await self.beside(ssh_files.fetch_script(token, path, most), ssh_files.FETCH_SECONDS)
+        except asyncio.TimeoutError:
+            raise SessionError(f"{self.host} did not send it within {ssh_files.FETCH_SECONDS} s")
+        said, data = ssh_files.parse_fetch(token, out)
+        if not said.isdigit():
+            why = {"folder": "it is a folder", "missing": "it is no longer there", "special": "it is not a plain file",
+                   "unreadable": "it may not be read there"}.get(said, f"{self.host} cannot be reached")
+            raise SessionError(why)
+        if len(data) < min(int(said), most):
+            raise SessionError("the connection ended before all of it came")
+        return {"path": path, "size": int(said), "data": base64.b64encode(data).decode("ascii")}
 
     async def start(self, cwd: Optional[str]):
         if self.start_cwd is None:
@@ -255,10 +342,15 @@ class Session:
         except asyncio.TimeoutError:
             pass
         self.last_used = time.time()
-        result = self.job.take(max_output)
+        job = self.job
+        result = job.take(max_output)
         if result["running"] is False and result.get("cwd"):
-            self.cwd = result["cwd"]
-        if self.job.done.is_set() and result.get("exit_code") is None:
+            before, self.cwd = self.cwd, result["cwd"]
+            if job.files is None:
+                job.files = {}
+                job.files = await self.look(job, before or self.cwd)
+            result.update(job.files)
+        if job.done.is_set() and result.get("exit_code") is None:
             result["error"] = f"session closed: {self.closed_reason}"
         result["session_id"] = self.id
         return result
@@ -349,6 +441,29 @@ def ssh_argv(host: str, user: Optional[str], port: Optional[int], identity_file:
     return argv + [host, REMOTE_SHELL]
 
 
+def known_hosts() -> dict:
+    try:
+        known = json.loads(HOSTS_PATH.read_text())
+    except (OSError, ValueError):
+        return {}
+    return known if isinstance(known, dict) else {}
+
+
+def remember_host(remote: str, opened: dict) -> None:
+    known = known_hosts()
+    if not opened or known.get(remote) == opened:
+        return
+    known[remote] = opened
+    try:
+        HOSTS_PATH.parent.mkdir(parents=True, exist_ok=True)
+        beside = HOSTS_PATH.with_suffix(".new")
+        beside.write_text(json.dumps(known, indent=2))
+        os.chmod(beside, 0o600)
+        beside.replace(HOSTS_PATH)
+    except OSError:
+        pass
+
+
 class Daemon:
     def __init__(self):
         self.sessions: Dict[str, Session] = {}
@@ -369,6 +484,8 @@ class Daemon:
         argv = ssh_argv(host, user, port, identity_file, options, bool(password))
         session = Session(session_id, host, argv, label,
                           env={"SSHPASS": password} if password else None)
+        session.opened = {"host": host, "user": user, "port": port, "identity_file": identity_file,
+                          "options": options, "password": bool(password)}
         await session.start(cwd)
         self.sessions[session_id] = session
         return session.describe()
@@ -378,6 +495,23 @@ class Daemon:
 
     async def op_read(self, session_id, timeout=30, max_output=MAX_OUTPUT):
         return await self._get(session_id).read(float(timeout), int(max_output))
+
+    async def op_fetch(self, remote, path, most=ssh_files.MAX_FETCH):
+        """The file `path` of `remote` (`user@host`, as a result names it), over a session there that is open, or else
+        the way the last one was opened."""
+        if not isinstance(path, str) or not path.startswith("/") or "\0" in path:
+            raise SessionError("a file to fetch is named by its absolute path")
+        most = min(int(most), ssh_files.MAX_FETCH)
+        there = [s for s in self.sessions.values() if s.remote == remote]
+        for session in sorted(there, key=lambda s: not s.alive):
+            return await session.fetch(path, most)
+        opened = known_hosts().get(remote)
+        if not opened:
+            raise SessionError(f"no ssh session to {remote} is open")
+        if opened.get("password"):
+            raise SessionError(f"the ssh session to {remote} is closed, and it was opened with a password, which is not kept")
+        argv = ssh_argv(opened["host"], opened.get("user"), opened.get("port"), opened.get("identity_file"), opened.get("options"))
+        return await Session("fetch", opened["host"], argv, None).fetch(path, most)
 
     async def op_interrupt(self, session_id):
         return await self._get(session_id).interrupt()

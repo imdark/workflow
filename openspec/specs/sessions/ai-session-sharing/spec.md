@@ -288,7 +288,7 @@ When a viewer is first sent `r`, wf SHALL make the harness draw its screen again
 
 ### Requirement: A viewer that came in through one session is answered about that session only
 
-A watcher bound to one wf session SHALL be answered only about that session. Its `sessions` request lists that session's conversations whatever `wf` it names. A `transcript`, `changes`, `file` or `log` request about another conversation SHALL get the error `not a conversation of this session`, and a `peek` or `pasted` request that names another `wf` SHALL get `not a session that can be asked about here`. A watcher bound to no session MAY ask about any session on the machine.
+A watcher bound to one wf session SHALL be answered only about that session. Its `sessions` request lists that session's conversations whatever `wf` it names. A `transcript`, `changes`, `file` or `log` request about another conversation SHALL get the error `not a conversation of this session`, and a `peek`, `pasted` or `fetch` request that names another `wf` SHALL get `not a session that can be asked about here`. A watcher bound to no session MAY ask about any session on the machine.
 
 #### Scenario: two sessions on one machine
 
