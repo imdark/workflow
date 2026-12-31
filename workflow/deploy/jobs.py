@@ -33,7 +33,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
 
-from workflow.deploy import automations, checkpoint
+from workflow.deploy import approval_gate, automations, checkpoint
 from workflow.deploy.notes import NotesReader
 from workflow.deploy.push_guard import TIMEOUT_SECONDS as PUSH_TIMEOUT_SECONDS
 from workflow.deploy.registry.notesgraph import NotesGraphError, load_token
@@ -743,7 +743,8 @@ def _context_hook(job_dir: Path, event: str, context: str) -> list:
 
 
 def run_settings(mcp_path: Path, rules: str = "", session_context: str = "",
-                 work: Optional[dict] = None, repo_note: str = "") -> str:
+                 work: Optional[dict] = None, repo_note: str = "",
+                 gates: Optional[list] = None) -> str:
     """Claude Code settings (for --settings) for a run: its hooks, and the
     files it may not read (repo_config.secret_denies).
 
@@ -758,6 +759,8 @@ def run_settings(mcp_path: Path, rules: str = "", session_context: str = "",
     `session_context` (a task run's code map), a SessionStart hook adds it
     to the conversation. With `work` (a plan step's, see plan_work), a
     PreToolUse hook refuses an edit outside the paths the step may change.
+    With `gates` (the agent profile's, see approval_gate), one refuses each
+    gated tool until the person picked the option that opens it.
     """
     command = shlex.join([sys.executable, *module_args("workflow.deploy.steer_hook", str(mcp_path))])
     hook = [{"hooks": [{"type": "command", "command": command, "timeout": 30}]}]
@@ -777,6 +780,7 @@ def run_settings(mcp_path: Path, rules: str = "", session_context: str = "",
         work_file = job_dir / "work.json"
         work_file.write_text(json.dumps(work))
         hooks["PreToolUse"] += hook_settings(work_file)
+    hooks["PreToolUse"] += approval_gate.hook_settings(mcp_path, gates or [])
     hooks["SubagentStart"] = _context_hook(job_dir, "SubagentStart", subagent_prompt(rules, repo_note))
     if session_context.strip():
         hooks["SessionStart"] = _context_hook(job_dir, "SessionStart", session_context)
@@ -898,6 +902,8 @@ def claude_code_argv(job: Job, prompt: str, job_dir: Path,
     # The server's profile for the job's model is the whole agent: its prompt
     # already has the research part, its tools the research ones.
     profile = job.profile or {}
+    if not resume:
+        approval_gate.forget_answers(job_dir)
     system_prompt = profile.get("systemPrompt") or (
         CLAUDE_CODE_SYSTEM_PROMPT + (f"\n{extra_prompt}" if extra_prompt else ""))
     repo_text = repo_instructions(workdir) if workdir else ""
@@ -934,7 +940,8 @@ def claude_code_argv(job: Job, prompt: str, job_dir: Path,
         # Not the repo's own settings file (see repo_config).
         "--setting-sources", "user",
         "--settings", run_settings(mcp_path, rules, session_context, job.work,
-                                   subagent_repo_note(workdir) if workdir else ""),
+                                   subagent_repo_note(workdir) if workdir else "",
+                                   approval_gate.gates_of(profile)),
         *(["--plugin-dir", str(plugin_dir)] if plugin_dir else []),
         *(["--plugin-dir", str(skills_dir)] if skills_dir else []),
         *(["--plugin-dir", str(repo_dir)] if repo_dir else []),

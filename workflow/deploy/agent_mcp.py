@@ -46,6 +46,7 @@ import urllib.request
 from pathlib import Path
 from typing import Callable, Optional
 
+from workflow.deploy.approval_gate import record_answer
 from workflow.net import NETWORK_ERRORS
 
 PROTOCOL_VERSION = "2025-06-18"
@@ -578,6 +579,8 @@ def call_tool(questions: Questions, name: str, args: dict,
                            if isinstance(attachments, list) else [])
             answer = questions.ask("question", asked, options=options, attachments=attachments,
                                    heartbeat=heartbeat)
+            # What the profile's gates wait for (approval_gate.py).
+            record_answer(questions.job_dir, answer.get("answer"), args.get("to"))
             return with_steers(answer.get("answer") or "")
 
         if name == "upload_artifact":
