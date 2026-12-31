@@ -285,7 +285,7 @@ def wf_tools_section(task_key: str) -> str:
 AVAILABLE MCP TOOLS:
 The wf-tools MCP server is loaded in this session (tools named
 mcp__wf-tools__<name>). Pass task_key="{task_key}" to the search tools.
-- search_task_facts: Search durable facts (decisions, constraints, preferences) recorded for this task
+- search_task_facts: Search durable facts (decisions, constraints, preferences) recorded for this task; with a query, also why things were decided in this repository's merged PRs and commits
 - search_past_conversations: Full-text search over earlier captured agent sessions
 - pr_status: A pull request in one call (repo_path, pr?: number, branch or task key): mergeable, review, checks, its task, and a one-line verdict. Use it instead of several `gh pr view`s
 - pr_checks: Why a pull request's checks fail: each failing job, the step that failed, the end of its log
