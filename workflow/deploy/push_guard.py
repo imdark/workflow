@@ -297,7 +297,12 @@ def refusal(found: List[Push], uncommitted: bool, mcp_config: Path) -> Optional[
         answer = questions.ask(
             "question", f"This push changes {what}\nPush it?",
             detail=(diff[:MAX_DIFF] + "\n(cut here; the rest is in the branch)" if len(diff) > MAX_DIFF else diff) or None,
-            options=[APPROVE, REFUSE]).get("answer") or ""
+            options=[APPROVE, REFUSE],
+            # Should the run be suspended while it waits: approved then, they
+            # are added to APPROVED_FILE and the push is made again.
+            waiting={"approveWith": APPROVE,
+                     "approvals": sorted(f"{path} {i}" for path, ids in asking.items() for i in ids)},
+        ).get("answer") or ""
     except JobCancelled as e:
         return f"Not pushed, and stop here: {e}."
     except Exception as e:  # noqa: BLE001 - whatever went wrong, nobody said yes
@@ -307,9 +312,15 @@ def refusal(found: List[Push], uncommitted: bool, mcp_config: Path) -> Optional[
     if answer.strip() != APPROVE:
         return (f"The user did not approve this push. It changes {what}\nTheir answer: "
                 f"{answer.strip() or 'none'}\nTake those changes out, or do what they say, before pushing again.")
-    approved |= {f"{path} {i}" for path, ids in asking.items() for i in ids}
-    approved_file.write_text(json.dumps(sorted(approved)))
+    approve(mcp_config.parent, {f"{path} {i}" for path, ids in asking.items() for i in ids})
     return None
+
+
+def approve(job_dir: Path, keys) -> None:
+    """Let these files, as they are ("<path> <blob id>"), be pushed for the
+    rest of the run."""
+    path = job_dir / APPROVED_FILE
+    path.write_text(json.dumps(sorted(_load(path) | set(keys))))
 
 
 def main(argv: Optional[list] = None, stdin=None, stdout=None) -> int:

@@ -102,6 +102,9 @@ def agent_serve(
             console.print(f"   [green]✓[/green] {job.agent_name} finished")
         elif kind == "cancelled":
             console.print(f"   [dim]■ {job.agent_name} cancelled from NotesGraph[/dim]")
+        elif kind == "suspended":
+            console.print(f"   [dim]⏸ {job.agent_name} waits for an answer; its slot is free "
+                          "and it goes on once answered[/dim]")
         elif kind == "moved":
             where = f" to {detail}" if detail else ""
             console.print(f"   [cyan]↪[/cyan] {job.agent_name} moved{where}; "

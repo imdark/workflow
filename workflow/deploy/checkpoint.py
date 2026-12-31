@@ -40,6 +40,7 @@ from types import SimpleNamespace
 from typing import Callable, Optional
 
 from workflow.deploy.run_changes import git_base
+from workflow.deploy.suspend import read_suspended
 
 # A checkpoint is taken at most this often while a run goes, and only when
 # something moved since the last one.
@@ -632,7 +633,8 @@ If they only ask a question, answer it and change nothing.
 
 
 def prune(job_root: Path, days: float = KEEP_DAYS, now: Optional[float] = None) -> int:
-    """Discard checkpoints not touched for `days`; returns how many."""
+    """Discard checkpoints not touched for `days`; returns how many. A
+    suspended run's is kept: it goes on whenever its question is answered."""
     cutoff = (time.time() if now is None else now) - days * 86400
     dropped = 0
     try:
@@ -642,7 +644,7 @@ def prune(job_root: Path, days: float = KEEP_DAYS, now: Optional[float] = None) 
     for job_dir in job_dirs:
         marker = job_dir / "checkpoint" / "manifest.json"
         try:
-            if marker.stat().st_mtime >= cutoff:
+            if marker.stat().st_mtime >= cutoff or read_suspended(job_dir):
                 continue
         except OSError:
             continue

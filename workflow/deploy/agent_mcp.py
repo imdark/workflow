@@ -17,10 +17,11 @@ and one returns at once:
 
 While a tool is blocked it keeps a `waiting-<question id>` file in the job
 directory, so the runner can stop counting that time against the job's
-time limit. On a Mac it also shows a desktop notification once a question
-has waited a few seconds unanswered, so a run waiting on its person doesn't
-sit unnoticed; NG_NOTIFY=0 turns that
-off. Clicking it opens a dialog to answer right there, like the phone's
+time limit, and can suspend a run that has waited too long (see suspend).
+The file says what was asked and since when. On a Mac it also shows a
+desktop notification once a question has waited a few seconds unanswered,
+so a run waiting on its person doesn't sit unnoticed; NG_NOTIFY=0 turns
+that off. Clicking it opens a dialog to answer right there, like the phone's
 notification pane (ask_notifier.swift, built on first use); without swiftc
 it falls back to a plain notification.
 
@@ -46,6 +47,7 @@ import urllib.request
 from pathlib import Path
 from typing import Callable, Optional
 
+from workflow.deploy.suspend import take_granted, write_owner_only
 from workflow.net import NETWORK_ERRORS
 
 PROTOCOL_VERSION = "2025-06-18"
@@ -468,12 +470,15 @@ class Questions:
 
     def ask(self, kind: str, text: str, detail: Optional[str] = None,
             options: Optional[list] = None, attachments: Optional[list] = None,
-            heartbeat: Optional[Callable[[], None]] = None) -> dict:
+            heartbeat: Optional[Callable[[], None]] = None,
+            waiting: Optional[dict] = None) -> dict:
         """Post a question and block until it is answered; returns it.
         `attachments` are artifact keys (see upload_artifact) shown with it.
         `heartbeat` is called on every poll while it waits: Claude Code
         aborts a tool call that sends nothing for a few minutes, and a
-        person can take hours to answer."""
+        person can take hours to answer. `waiting` is what else the run needs
+        to act on the answer should it be suspended meanwhile (see suspend):
+        the call waiting for permission, or the approvals a push asks for."""
         question = self._request("POST", self.base,
                                  {"kind": kind, "text": text, "detail": detail,
                                   "options": options or [],
@@ -486,7 +491,8 @@ class Questions:
             return question
         marker = self.job_dir / f"waiting-{question['id']}" if self.job_dir else None
         if marker:
-            marker.write_text(text)
+            write_owner_only(marker, {"id": question["id"], "kind": kind, "text": text,
+                                      "askedAt": time.time(), **(waiting or {})})
         heading = "Agent needs permission" if kind == "permission" else "Agent has a question"
         notifier, shown = None, False
         asked_at = time.monotonic()
@@ -618,12 +624,15 @@ def call_tool(questions: Questions, name: str, args: dict,
         if name == "approve":
             tool = str(args.get("tool_name") or "a tool")
             tool_input = args.get("input") or {}
+            if take_granted(questions.job_dir, tool, tool_input):
+                # Allowed while the run was suspended: this is that call again.
+                return text(json.dumps({"behavior": "allow", "updatedInput": tool_input}))
             answer = questions.ask(
                 "permission", f"Allow {tool}?",
                 # Compact and uncut up to the server's cap: NotesGraph parses it
                 # to show an edit as a diff, and clipped JSON does not parse.
                 json.dumps(tool_input, ensure_ascii=False)[:MAX_DETAIL],
-                heartbeat=heartbeat,
+                heartbeat=heartbeat, waiting={"tool": {"name": tool, "input": tool_input}},
             )
             # The shape Claude Code expects back from a permission prompt tool.
             if answer.get("allowed"):

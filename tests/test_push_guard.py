@@ -193,7 +193,7 @@ def test_the_person_sees_what_changed(repo, push):
     seen = []
 
     class Reader(Person):
-        def ask(self, kind, text, detail=None, options=None):
+        def ask(self, kind, text, detail=None, options=None, **kw):
             seen.append(detail)
             return {"answer": "Push it"}
     commit(repo, ".github/workflows/ci.yml", "on: pull_request_target")
