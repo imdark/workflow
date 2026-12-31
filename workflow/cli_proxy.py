@@ -113,7 +113,7 @@ def _print_summarizer_status() -> None:
         when = time.strftime("%Y-%m-%d %H:%M", time.localtime(status["at"]))
         console.print(f"   ⚠️  summarizer failed at {when}{backlog}: {status.get('message')}")
     if missed:
-        console.print("   💡 'wf mem summarize --missed' catches up now; the proxy also does it a few at a time")
+        console.print("   💡 'wf mem summarize --missed' summarizes and publishes them")
 
 
 @proxy_app.command("env")

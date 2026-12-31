@@ -72,7 +72,9 @@ class CaptureProxy:
         ladder_cfg = proxy_cfg.get("ladder") or {}
         # Re-summarize sessions an earlier failure left without a summary:
         # a few per sweep, so a backlog drains without flooding the provider.
-        self.backfill_every = int(ladder_cfg.get("backfill_every", 600))
+        # Off unless `backfill_every` (seconds) is set: each summary is also
+        # published as a note, and a backlog can be hundreds of test runs.
+        self.backfill_every = int(ladder_cfg.get("backfill_every", 0))
         self.backfill_batch = int(ladder_cfg.get("backfill_batch", 5))
         self._next_backfill = time.time() + 60
         self._backfill_failures = {}
