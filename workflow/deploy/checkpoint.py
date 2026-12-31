@@ -1,11 +1,12 @@
 """Checkpoints: what a run carries if it has to start again (docs/MOBILE_AGENTS.md).
 
 A run is packed while it is healthy, because a device that has lost the
-network can pack nothing. This is phase 1 of that design: checkpoints are
-written into the job directory, and a job that is claimed again on the same
-device resumes its Claude session (`claude --resume`) in the worktree its
-first attempt left, instead of starting over. Uploading them, so a run can
-move to another device, comes later.
+network can pack nothing. Checkpoints are written into the job directory,
+and a job that is claimed again on the same device resumes its Claude
+session (`claude --resume`) in the worktree its first attempt left, instead
+of starting over (phase 1). The runner also sends each new one to the server
+(`pack`, and jobs._CheckpointUploader), so a run can move to another device
+and go on there (phase 2).
 
 Files in <job-dir>:
     base.json        where the repo stood before the first attempt
@@ -15,9 +16,10 @@ Files in <job-dir>:
     session.json     the provider's session {"id", "cwd", "file"?},
                      written as soon as the session starts
     checkpoint/      the newest checkpoint, replaced whole each time:
-        manifest.json    job, seq, when, why, device, session, repo,
-                         spent, outside
-        work.bundle      git bundle base..snapshot (see `snapshot`)
+        manifest.json    job, seq, when, why, device, cwd, session, repo
+                         (base, branch, remote, top, head, checkpoint,
+                         headBranch), spent, outside
+        work.bundle      git bundle of the snapshot (see `bundle_range`)
         session.jsonl    a copy of Claude's session transcript
 
 A checkpoint holds no secrets: mcp.json (the NotesGraph token) is never in
@@ -29,10 +31,12 @@ import os
 import shutil
 import socket
 import subprocess
+import tarfile
 import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Callable, Optional
 
 from workflow.deploy.run_changes import git_base
@@ -264,9 +268,27 @@ def snapshot(top: str, job_id: str, scratch: Path) -> Optional[dict]:
     return {**staged, "commit": made} if made else None
 
 
+def head_branch(top: str) -> Optional[str]:
+    """The branch checked out at `top`, or None on a detached HEAD."""
+    return _git(top, "symbolic-ref", "--short", "-q", "HEAD") or None
+
+
+def bundle_range(top: str, base: str, job_id: str) -> list:
+    """What the bundle holds: everything the checkpoint has that origin lacks.
+
+    Another machine opens it in a clone of origin, so its prerequisites have
+    to be commits origin has; `base` may be a local commit that was never
+    pushed. A repo with no remote-tracking refs falls back to base..checkpoint.
+    """
+    ref = REF_PREFIX + job_id
+    if _git(top, "for-each-ref", "--count=1", "--format=%(refname)", "refs/remotes/origin"):
+        return [ref, "--not", "--remotes=origin"]
+    return [f"{base}..{ref}"]
+
+
 def write_bundle(top: str, base: str, job_id: str, path: Path) -> Optional[str]:
-    """Bundle what the run made since `base`; None when it fits, else why not."""
-    if _git(top, "bundle", "create", str(path), f"{base}..{REF_PREFIX}{job_id}") is None:
+    """Bundle what the run made (see bundle_range); None when it fits, else why not."""
+    if _git(top, "bundle", "create", str(path), *bundle_range(top, base, job_id)) is None:
         path.unlink(missing_ok=True)
         return "git could not bundle the work"
     if path.stat().st_size > MAX_BUNDLE_BYTES:
@@ -419,6 +441,8 @@ class Checkpointer:
             "spent": {"costUsd": facts["cost"], "tokens": facts["tokens"],
                       "steps": facts["steps"]},
         }
+        if self.cwd:
+            manifest["cwd"] = self.cwd
         if session_id:
             manifest["session"] = {"id": session_id, "copied": bool(
                 session_file and _copy_session(session_file, new / "session.jsonl"))}
@@ -426,7 +450,11 @@ class Checkpointer:
         if self.start and made:
             repo = {key: self.start[key] for key in ("base", "branch", "remote")
                     if self.start.get(key)}
-            repo.update(head=staged["head"], checkpoint=made)
+            # The cloud places cwd at the same path under its own checkout.
+            repo.update(top=self.start["top"], head=staged["head"], checkpoint=made)
+            branch = head_branch(self.start["top"])
+            if branch:
+                repo["headBranch"] = branch
             if staged["skipped"]:
                 repo["filesSkipped"] = staged["skipped"]
             skipped = write_bundle(self.start["top"], self.start["base"],
@@ -448,6 +476,81 @@ class Checkpointer:
         self.seq += 1
         self.last_state = state
         return True
+
+
+# --- sending them up ----------------------------------------------------------
+
+# What an uploaded checkpoint holds, top-level files only: the cloud runner
+# reads nothing else. Each is optional but the manifest.
+UPLOAD_MEMBERS = ("manifest.json", "work.bundle", "session.jsonl", "handoff.md")
+# The packed checkpoint while it is sent; removed once it has gone.
+UPLOAD_FILE = "checkpoint.upload.tar.gz"
+
+
+def newest_seq(job_dir: Path) -> int:
+    """The seq of the checkpoint in the job directory; 0 when there is none."""
+    seq = (_read_json(job_dir / "checkpoint" / "manifest.json") or {}).get("seq")
+    return seq if isinstance(seq, int) and not isinstance(seq, bool) and seq > 0 else 0
+
+
+def pack(job_dir: Path, dest: Path) -> Optional[int]:
+    """Pack the newest checkpoint into `dest` as a gzipped tar; returns its seq.
+
+    None when there is no checkpoint, or a newer one was swapped in while it
+    was packed (its files may then be from two checkpoints; the next tick
+    packs the new one).
+    """
+    seq = newest_seq(job_dir)
+    if not seq:
+        return None
+    source = job_dir / "checkpoint"
+    try:
+        with tarfile.open(dest, "w:gz") as tar:
+            for name in UPLOAD_MEMBERS:
+                path = source / name
+                if path.is_file() and not path.is_symlink():
+                    tar.add(path, arcname=name, recursive=False)
+    except (OSError, tarfile.TarError):
+        dest.unlink(missing_ok=True)
+        return None
+    if newest_seq(job_dir) != seq:
+        dest.unlink(missing_ok=True)
+        return None
+    return seq
+
+
+# --- the last one, when a run is moved ------------------------------------------
+
+def take_last(job_dir: Path, why: str = "move") -> bool:
+    """Take a checkpoint of a run whose agent has stopped, from outside it.
+
+    The run's own Checkpointer lived in job_exec, which has ended; this one
+    is put together from what it left: base.json, session.json, cmd.json and
+    the last manifest (for the spend so far and the files outside the repo).
+    True if one was written. Never raises.
+    """
+    try:
+        last = _read_json(job_dir / "checkpoint" / "manifest.json") or {}
+        session = _read_json(job_dir / "session.json") or {}
+        spec = _read_json(job_dir / "cmd.json") or {}
+        cwd = last.get("cwd") or session.get("cwd") or spec.get("cwd")
+        start = _read_json(job_dir / "base.json")
+        if not (start and start.get("top") and start.get("base")
+                and Path(start["top"]).is_dir()):
+            start = None
+        taker = Checkpointer(job_dir, cwd, start, spec.get("env") or None,
+                             last.get("job") or spec.get("job"), background=False)
+        if session.get("id"):
+            taker.session = session
+        spent = last.get("spent") or {}
+        run = SimpleNamespace(
+            session_id=session.get("id") or (last.get("session") or {}).get("id"),
+            steps=spent.get("steps") or 0, cost=spent.get("costUsd"),
+            tokens=spent.get("tokens"),
+            recorder=SimpleNamespace(files=[{"path": p} for p in last.get("outside") or []]))
+        return taker.take(run, why)
+    except Exception:
+        return False
 
 
 # --- dropping them ------------------------------------------------------------
@@ -480,6 +583,7 @@ def discard(job_dir: Path) -> None:
     except OSError:
         pass
     (job_dir / "ckpt.index").unlink(missing_ok=True)
+    (job_dir / UPLOAD_FILE).unlink(missing_ok=True)
 
 
 # --- following up on a run that ended ------------------------------------------
