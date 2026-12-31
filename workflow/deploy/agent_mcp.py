@@ -15,6 +15,9 @@ and one returns at once:
     set_title  name the run in NotesGraph's run lists, which otherwise show
                the text of the block it started from
 
+A research run also has query_log, which lists what it searched and fetched
+so far (see query_log.py).
+
 While a tool is blocked it keeps a `waiting-<question id>` file in the job
 directory, so the runner can stop counting that time against the job's
 time limit. On a Mac it also shows a desktop notification once a question
@@ -25,7 +28,8 @@ notification pane (ask_notifier.swift, built on first use); without swiftc
 it falls back to a plain notification.
 
 Configured by environment, set by the runner: NG_URL, NG_WORKSPACE, NG_JOB,
-NG_TOKEN and NG_JOB_DIR. Speaks newline-delimited JSON-RPC on stdio; stdout
+NG_TOKEN and NG_JOB_DIR, and NG_QUERY_LOG for a research run ("moved" when
+it began on another device). Speaks newline-delimited JSON-RPC on stdio; stdout
 is the protocol, so nothing else may be printed there.
 """
 
@@ -46,6 +50,7 @@ import urllib.request
 from pathlib import Path
 from typing import Callable, Optional
 
+from workflow.deploy import query_log
 from workflow.net import NETWORK_ERRORS
 
 PROTOCOL_VERSION = "2025-06-18"
@@ -226,6 +231,18 @@ TOOLS = [
         },
     },
 ]
+# Only for a research run: the others have no log.
+QUERY_LOG_TOOL = {
+    "name": "query_log",
+    "description": (
+        "Every search and fetch this run has made so far, helper agents' "
+        "included: the source, the query or URL, and how many hits came back "
+        "or why it failed. The ones that found nothing or failed come first. "
+        "Recorded as they happen, so read it before you write the gap ledger "
+        "and build the ledger from it."
+    ),
+    "inputSchema": {"type": "object", "properties": {}},
+}
 
 
 class JobCancelled(Exception):
@@ -383,11 +400,12 @@ class Questions:
     def __init__(self, url: str, workspace: str, job: str, token: str,
                  job_dir: Optional[Path] = None, poll_seconds: float = POLL_SECONDS,
                  notify_after: float = NOTIFY_AFTER_SECONDS,
-                 retry_for: float = RETRY_FOR_SECONDS):
+                 retry_for: float = RETRY_FOR_SECONDS, query_log: str = ""):
         self.job_url = f"{url.rstrip('/')}/api/registry/workspaces/{workspace}/jobs/{job}"
         self.base = f"{self.job_url}/questions"
         self.token, self.job_dir, self.poll_seconds = token, job_dir, poll_seconds
         self.notify_after, self.retry_for = notify_after, retry_for
+        self.query_log = query_log  # NG_QUERY_LOG; "" for a run without one
         self.title = ""  # the run's name once set_title has given it one
 
     def _request(self, method: str, url: str, payload: Optional[dict] = None,
@@ -431,7 +449,8 @@ class Questions:
         self.title = self._request("POST", f"{self.job_url}/title", {"title": title})["job"]["title"]
         return self.title
 
-    def upload_artifact(self, path: str, name: Optional[str] = None) -> dict:
+    def upload_artifact(self, path: str, name: Optional[str] = None,
+                        timeout: float = 600) -> dict:
         """Upload a file the run made to the job's artifacts; returns the
         artifact the server recorded ({id, key, name, mime, size, url, ...}).
 
@@ -461,7 +480,7 @@ class Questions:
             f"{self.job_url}/artifacts?name={urllib.parse.quote(shown)}",
             file.read_bytes(),
             {"Authorization": f"Bearer {self.token}", "Content-Type": "application/octet-stream"},
-            timeout=600)
+            timeout=timeout)
         if status >= 400:
             raise UploadRefused(status, error_message(body))
         return json.loads(body.decode("utf-8") or "{}")["artifact"]
@@ -615,6 +634,10 @@ def call_tool(questions: Questions, name: str, args: dict,
                 return text(f"Could not rename the run ({e.code}); carry on.", error=True)
             return with_steers(f"Run renamed to: {kept}")
 
+        if name == "query_log" and questions.query_log and questions.job_dir:
+            return with_steers(query_log.render(query_log.read(questions.job_dir),
+                                                moved=questions.query_log == "moved"))
+
         if name == "approve":
             tool = str(args.get("tool_name") or "a tool")
             tool_input = args.get("input") or {}
@@ -685,7 +708,7 @@ def handle(questions: Questions, message: dict,
             "serverInfo": {"name": "notesgraph-run", "version": "1"},
         }
     elif method == "tools/list":
-        result = {"tools": TOOLS}
+        result = {"tools": [*TOOLS, *([QUERY_LOG_TOOL] if questions.query_log else [])]}
     elif method == "tools/call":
         params = message.get("params") or {}
         result = call_tool(questions, params.get("name", ""), params.get("arguments") or {},
@@ -701,7 +724,8 @@ def handle(questions: Questions, message: dict,
 def main() -> None:
     env = os.environ
     questions = Questions(env["NG_URL"], env["NG_WORKSPACE"], env["NG_JOB"],
-                          env["NG_TOKEN"], Path(env["NG_JOB_DIR"]) if env.get("NG_JOB_DIR") else None)
+                          env["NG_TOKEN"], Path(env["NG_JOB_DIR"]) if env.get("NG_JOB_DIR") else None,
+                          query_log=env.get("NG_QUERY_LOG", ""))
     lock = threading.Lock()
 
     def send(message: dict) -> None:
