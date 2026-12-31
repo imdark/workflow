@@ -11,6 +11,10 @@ finds every note titled "Skill: <name>" and writes it as
 Code wants. Run it again after editing a note and the file follows; a file
 that already matches is left alone. The note stays the source; the file
 says so in a comment, so nobody edits the copy.
+
+`--check` compares each file with what its note would write, byte for byte,
+and writes nothing: a missing file, a stale one (the note changed, or the
+copy was edited) and an orphan (its note was renamed or deleted) fail it.
 """
 
 import re
@@ -23,8 +27,14 @@ from workflow.deploy.notes import NotesReader
 SKILL_TITLE_PREFIX = "Skill:"
 # Claude Code reads a project's skills from here.
 DEFAULT_SKILLS_DIR = Path(".claude") / "skills"
-# Shown in Claude Code's skill list; longer is cut at a word.
-MAX_DESCRIPTION_CHARS = 200
+# Claude Code picks a skill by its description and cuts it at 1,536
+# characters in its listing; the Agent Skills spec allows 1,024. The smaller
+# keeps the file valid for any agent. Longer is cut at a word.
+MAX_DESCRIPTION_CHARS = 1024
+# The Agent Skills spec's limit on a name, which is also the directory's.
+MAX_NAME_CHARS = 64
+# The comment render_skill writes under the frontmatter: the note's title and id.
+_SOURCE_COMMENT = re.compile(r'^<!-- From the NotesGraph note "(.*)" \(([^()\s]+)\)\. ', re.MULTILINE)
 
 
 @dataclass
@@ -48,6 +58,9 @@ def skill_name(title: str) -> str:
     if rest[:len(SKILL_TITLE_PREFIX)].casefold() == SKILL_TITLE_PREFIX.casefold():
         rest = rest[len(SKILL_TITLE_PREFIX):]
     slug = re.sub(r"[^a-z0-9]+", "-", rest.casefold()).strip("-")
+    if len(slug) > MAX_NAME_CHARS:
+        head = slug[:MAX_NAME_CHARS + 1]
+        slug = head.rsplit("-", 1)[0] if "-" in head else slug[:MAX_NAME_CHARS]
     return slug
 
 
@@ -75,6 +88,8 @@ def description_of(markdown: str) -> str:
         if not line or line.startswith(("#", "```", "---", "|", "<!--")):
             continue
         line = re.sub(r"^[-*>]\s+", "", line)
+        # Claude Code shows < and > here as &lt; and &gt;; "<name>" reads as "[name]".
+        line = re.sub(r"<(\w[^<>]{0,40})>", r"[\1]", line)
         if len(line) <= MAX_DESCRIPTION_CHARS:
             return line
         cut = line[:MAX_DESCRIPTION_CHARS].rsplit(" ", 1)[0]
@@ -105,11 +120,13 @@ def render_skill(skill: SkillNote, markdown: str) -> str:
     )
 
 
-def sync_skills(reader: NotesReader, dest: Path, names: Optional[Iterable[str]] = None) -> list:
+def sync_skills(reader: NotesReader, dest: Path, names: Optional[Iterable[str]] = None,
+                write: bool = True) -> list:
     """Write each skill note under `dest/<name>/SKILL.md`; returns what happened.
 
     `names` limits it to those skills; a name with no note raises so a typo
-    isn't a silent no-op.
+    isn't a silent no-op. With `write` off nothing is written, and a file
+    that would be created is "missing", one that would be rewritten "stale".
     """
     notes = list_skill_notes(reader)
     if names is not None:
@@ -126,21 +143,57 @@ def sync_skills(reader: NotesReader, dest: Path, names: Optional[Iterable[str]] 
         rendered = render_skill(skill, reader.read(skill.doc_id))
         path = dest / skill.name / "SKILL.md"
         if path.exists():
-            status = "unchanged" if path.read_text(encoding="utf-8") == rendered else "updated"
+            if path.read_text(encoding="utf-8") == rendered:
+                status = "unchanged"
+            else:
+                status = "updated" if write else "stale"
         else:
-            status = "created"
-        if status != "unchanged":
+            status = "created" if write else "missing"
+        if write and status != "unchanged":
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(rendered, encoding="utf-8")
         results.append(SyncResult(skill=skill, path=path, status=status))
     return results
 
 
+def written_from(path: Path) -> Optional[tuple]:
+    """(note title, docId) a SKILL.md says it was written from; None for one
+    written by hand."""
+    try:
+        found = _SOURCE_COMMENT.search(path.read_text(encoding="utf-8"))
+    except OSError:
+        return None
+    return (found.group(1), found.group(2)) if found else None
+
+
+def find_orphans(reader: NotesReader, notes: list, dest: Path) -> list:
+    """SKILL.md files under `dest` written from a note that is no longer the
+    skill by that name: renamed, retitled or deleted. Hand-written skills
+    are not looked at."""
+    current = {(s.doc_id, s.name) for s in notes}
+    orphans = []
+    for path in sorted(Path(dest).glob("*/SKILL.md")):
+        source = written_from(path)
+        if not source or (source[1], path.parent.name) in current:
+            continue
+        # `notes` comes from one keyword search, which can stop short; look
+        # the note up by its own title before calling it gone.
+        title, doc_id = source
+        if any(hit.get("docId") == doc_id and is_skill_title(hit.get("title") or "")
+               and skill_name(hit["title"]) == path.parent.name
+               for hit in reader.search(title)):
+            continue
+        orphans.append(path)
+    return orphans
+
+
 def run_from_notes(names: Iterable[str], dest: Optional[Path], list_only: bool,
-                   reader: Optional[NotesReader] = None, echo=print) -> int:
+                   reader: Optional[NotesReader] = None, echo=print, check: bool = False) -> int:
     """`wf skill from-notes`: sync (or with `list_only`, show) the skill notes.
 
-    Returns the exit code. `reader` defaults to the configured workspace.
+    With `check`, write nothing and fail when a file differs from its note,
+    is missing, or is an orphan. Returns the exit code. `reader` defaults to
+    the configured workspace.
     """
     from workflow.deploy.registry.notesgraph import NotesGraphError
 
@@ -158,19 +211,40 @@ def run_from_notes(names: Iterable[str], dest: Optional[Path], list_only: bool,
                 echo(f"{skill.name:24} {skill.title}  ({skill.doc_id})")
             return 0
         dest = Path(dest) if dest else default_skills_dir()
-        results = sync_skills(reader, dest, list(names) or None)
+        names = list(names)
+        results = sync_skills(reader, dest, names or None, write=not check)
+        # Only a full run knows every skill there should be.
+        orphans = [] if names else find_orphans(reader, [r.skill for r in results], dest)
     except (NotesGraphError, LookupError) as e:
         echo(f"❌ {e}")
         return 1
-    if not results:
+    if not results and not orphans:
         echo(f'No notes titled "{SKILL_TITLE_PREFIX} <name>" in the workspace. '
              "Title a note that way and run this again.")
         return 0
-    marks = {"created": "+", "updated": "~", "unchanged": "="}
+    marks = {"created": "+", "updated": "~", "unchanged": "=", "missing": "-", "stale": "~"}
     for result in results:
+        if check and result.status == "unchanged":
+            continue
         echo(f"{marks[result.status]} {result.skill.name:24} {result.status:9} {result.path}")
+    for path in orphans:
+        echo(f"! {path.parent.name:24} {'orphan':9} {path}")
+    if check:
+        drift = sum(r.status != "unchanged" for r in results)
+        if not drift and not orphans:
+            echo(f"{len(results)} skill(s) match their notes")
+            return 0
+        found = [f"{drift} of {len(results)} skill(s) differ from their notes"] if drift else []
+        found += [f"{len(orphans)} orphan(s) whose note is gone or renamed"] if orphans else []
+        fix = ["Run `wf skill from-notes` to rewrite them"] if drift else []
+        fix += ["delete the orphans by hand" if drift else "Delete them by hand"] if orphans else []
+        echo("; ".join(found) + ". " + "; ".join(fix) + ".")
+        return 1
     changed = sum(r.status != "unchanged" for r in results)
     echo(f"{len(results)} skill(s), {changed} written to {dest}")
+    if orphans:
+        echo(f"{len(orphans)} orphan(s): written from a note that is gone or renamed. "
+             "Nothing deletes them; delete them by hand.")
     return 0
 
 
