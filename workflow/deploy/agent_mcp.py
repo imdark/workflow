@@ -431,6 +431,11 @@ class Questions:
         self.title = self._request("POST", f"{self.job_url}/title", {"title": title})["job"]["title"]
         return self.title
 
+    def log_decision(self, decision: str, why: str, evidence: str) -> None:
+        """Add a row to the run's append-only decision log."""
+        self._request("POST", f"{self.job_url}/decisions",
+                      {"decision": decision, "why": why, "evidence": evidence})
+
     def upload_artifact(self, path: str, name: Optional[str] = None) -> dict:
         """Upload a file the run made to the job's artifacts; returns the
         artifact the server recorded ({id, key, name, mime, size, url, ...}).
