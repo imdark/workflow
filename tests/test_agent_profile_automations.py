@@ -4,8 +4,10 @@ that upload artifacts and show them with a question."""
 
 import json
 import os
+import socket
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -254,7 +256,7 @@ def test_claude_gets_the_automation_server_when_there_are_tools(tmp_path):
     argv, _ = claude_code_argv(job(model="video-editor", profile=VIDEO_PROFILE), "go", tmp_path, client(),
                                tools_spec=tools_file)
     servers = json.loads((tmp_path / "mcp.json").read_text())["mcpServers"]
-    assert servers["automation"]["args"] == ["-m", "workflow.deploy.automation_mcp"]
+    assert servers["automation"]["args"][1:] == ["-m", "workflow.deploy.automation_mcp"]
     assert servers["automation"]["env"] == {"NG_AUTOMATION_TOOLS": str(tools_file)}
     assert servers["automation"]["command"] == sys.executable
     allowed = next(a for a in argv if a.startswith("--allowedTools="))
@@ -275,9 +277,13 @@ def test_claude_gets_the_automation_server_when_there_are_tools(tmp_path):
 # --- artifacts and attachments (the run tools) ----------------------------------
 
 class FakeServer:
-    """Just enough of the jobs API: artifacts and questions, answered at once."""
+    """Just enough of the jobs API: artifacts and questions, answered at once.
 
-    def __init__(self, artifact_status=200):
+    Artifacts behave like notes-graph's (registry/controller.ts addArtifact):
+    its raw body parser only takes application/octet-stream, and any other
+    type gets a 400 before the body is read, the connection then closed."""
+
+    def __init__(self, artifact_status=200, artifact_message="nope", refuse_unread=None):
         self.uploads, self.asked = [], []
         server = self
 
@@ -293,13 +299,33 @@ class FakeServer:
                 self.end_headers()
                 self.wfile.write(body)
 
+            def _refuse_unread(self, message):
+                # Answer and hang up without taking the body, as express does
+                # when no parser took it: a large upload then hits a closed pipe.
+                self.close_connection = True
+                self._send(400, {"status": 400, "code": "Bad Request", "message": message})
+                self.wfile.flush()
+                self.connection.shutdown(socket.SHUT_WR)
+                time.sleep(0.3)
+
             def do_POST(self):
                 assert self.headers["Authorization"] == "Bearer pat"
+                if "/artifacts" in self.path and self.headers["Content-Type"] != "application/octet-stream":
+                    server.uploads.append({"path": self.path, "type": self.headers["Content-Type"],
+                                           "refused": True})
+                    self._refuse_unread("Send the file as the request body with "
+                                        "Content-Type: application/octet-stream")
+                    return
+                if "/artifacts" in self.path and refuse_unread:
+                    server.uploads.append({"path": self.path, "type": self.headers["Content-Type"],
+                                           "refused": True})
+                    self._refuse_unread(refuse_unread)
+                    return
                 raw = self.rfile.read(int(self.headers["Content-Length"]))
                 if "/artifacts" in self.path:
                     server.uploads.append({"path": self.path, "type": self.headers["Content-Type"], "body": raw})
                     if artifact_status != 200:
-                        self._send(artifact_status, {"message": "nope"})
+                        self._send(artifact_status, {"status": artifact_status, "message": artifact_message})
                         return
                     self._send(200, {"artifact": {
                         "id": "art-1", "key": "agent-artifacts/job-1/art-1-preview.mp4",
@@ -350,16 +376,46 @@ def test_upload_artifact_posts_the_bytes_with_their_name_and_type(server, tmp_pa
     assert "attachments" in text
     [upload] = fake.uploads
     assert upload["path"] == "/api/registry/workspaces/ws-1/jobs/job-1/artifacts?name=preview.mp4"
-    assert upload["type"] == "video/mp4" and upload["body"] == clip.read_bytes()
+    # The server's raw parser takes only this type; it reads the file's type
+    # from the name.
+    assert upload["type"] == "application/octet-stream" and upload["body"] == clip.read_bytes()
 
 
-def test_upload_artifact_takes_a_shown_name_and_guesses_its_type(server, tmp_path):
+def test_upload_artifact_sends_the_shown_name(server, tmp_path):
     strip = tmp_path / "f_000.png"
     strip.write_bytes(b"\x89PNG rest")
     fake = server()
-    agent_mcp.call_tool(fake.questions(), "upload_artifact", {"path": str(strip), "name": "cut 3 filmstrip.png"})
+    result = agent_mcp.call_tool(fake.questions(), "upload_artifact",
+                                 {"path": str(strip), "name": "cut 3 filmstrip.png"})
+    assert result["isError"] is False, result
     [upload] = fake.uploads
-    assert upload["path"].endswith("/artifacts?name=cut%203%20filmstrip.png") and upload["type"] == "image/png"
+    assert upload["path"].endswith("/artifacts?name=cut%203%20filmstrip.png")
+    assert upload["body"] == strip.read_bytes()
+
+
+def test_a_refused_upload_reports_the_status_and_the_servers_message(server, tmp_path):
+    notes = tmp_path / "notes.md"
+    notes.write_text("# x\n")
+    fake = server(artifact_status=400, artifact_message="Job 'job-1' is done, not running")
+    result = agent_mcp.call_tool(fake.questions(), "upload_artifact", {"path": str(notes)})
+    assert result["isError"], result
+    text = result["content"][0]["text"]
+    assert "400" in text and "Job 'job-1' is done, not running" in text
+    assert "Could not reach" not in text
+
+
+def test_an_upload_refused_mid_body_reports_the_answer_not_a_broken_pipe(server, tmp_path):
+    # PERSONAL-529: a ~200 KB PNG got "[Errno 32] Broken pipe", as the server
+    # answered 400 and hung up before the body was all sent. Whatever the
+    # server said must come back instead.
+    big = tmp_path / "shot.png"
+    big.write_bytes(b"\x89PNG" + os.urandom(8 * 1024 * 1024))
+    fake = server(refuse_unread="This run already sent 20 files; at most 20 per run.")
+    result = agent_mcp.call_tool(fake.questions(), "upload_artifact", {"path": str(big)})
+    assert result["isError"], result
+    text = result["content"][0]["text"]
+    assert "400" in text and "at most 20 per run" in text, text
+    assert "Broken pipe" not in text
 
 
 def test_upload_artifact_refuses_a_missing_or_oversized_file(server, tmp_path, monkeypatch):
@@ -373,6 +429,55 @@ def test_upload_artifact_refuses_a_missing_or_oversized_file(server, tmp_path, m
     refused = agent_mcp.call_tool(fake.questions(), "upload_artifact", {"path": str(big)})
     assert refused["isError"] and "lower-resolution preview" in refused["content"][0]["text"]
     assert fake.uploads == [], "nothing was sent"
+
+
+def test_upload_artifact_refuses_a_verify_shots_page_html(server, tmp_path):
+    # scripts/verify-app.sh in notes-graph saves each shot's page HTML next to
+    # its PNG; the HTML can hold tokens and note text, so it stays local.
+    step = tmp_path / ".verify" / "evidence" / "20261215-101500" / "002-after-1"
+    step.mkdir(parents=True)
+    for name in ("after-1.html", "after-1.HTM", "after-1.png", "after-1.console.json"):
+        (step / name).write_bytes(b"<html>token=secret</html>" if "htm" in name.lower() else b"x")
+    fake = server()
+
+    for name in ("after-1.html", "after-1.HTM"):
+        refused = agent_mcp.call_tool(fake.questions(), "upload_artifact", {"path": str(step / name)})
+        assert refused["isError"], refused
+        assert "stays on this machine" in refused["content"][0]["text"]
+    # Renaming it on the way up doesn't get it through.
+    renamed = agent_mcp.call_tool(fake.questions(), "upload_artifact",
+                                  {"path": str(step / "after-1.html"), "name": "page.txt"})
+    assert renamed["isError"], renamed
+    # Nor does a link to it from outside .verify.
+    link = tmp_path / "page.html"
+    link.symlink_to(step / "after-1.html")
+    linked = agent_mcp.call_tool(fake.questions(), "upload_artifact", {"path": str(link)})
+    assert linked["isError"], linked
+    assert fake.uploads == [], "no page HTML was sent"
+
+    # The shot's PNG and console errors, and HTML elsewhere, still go up.
+    other = tmp_path / "render" / "preview.html"
+    other.parent.mkdir()
+    other.write_bytes(b"<html></html>")
+    not_a_folder = tmp_path / ".verify.html"
+    not_a_folder.write_bytes(b"<html></html>")
+    for path in (step / "after-1.png", step / "after-1.console.json", other, not_a_folder):
+        result = agent_mcp.call_tool(fake.questions(), "upload_artifact", {"path": str(path)})
+        assert result["isError"] is False, (path, result)
+    assert len(fake.uploads) == 4
+
+
+def test_local_only_reason_matches_the_cloud_runners_rule():
+    # notes-graph tools/agent-runner/src/local-only.ts: an .html/.htm path
+    # with a .verify directory in it.
+    reason = agent_mcp.local_only_reason
+    assert reason("/Users/me/ng/.verify/evidence/r/002-a/a.html")
+    assert reason("C:\\ng\\.verify\\evidence\\r\\001-a\\a.HTM")
+    assert reason(".verify/evidence/a.html")
+    assert reason("/Users/me/ng/.verify/evidence/r/002-a/a.png") is None
+    assert reason("/tmp/render/preview.html") is None
+    assert reason("/tmp/.verify.html") is None
+    assert reason("/tmp/.verify") is None
 
 
 def test_an_older_server_without_artifacts_is_explained_not_fatal(server, tmp_path):
@@ -412,7 +517,6 @@ def test_the_run_tools_advertise_upload_and_attachments():
 import signal
 import stat
 import subprocess
-import time
 
 
 def _start_job(job_dir: Path) -> subprocess.Popen:

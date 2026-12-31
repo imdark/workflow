@@ -40,14 +40,17 @@ def _task_key_or_current(task_key):
 
 @mcp.tool()
 def search_task_facts(
-    query: Annotated[str, "Words the fact must contain; empty lists every fact"] = "",
-    task_key: Annotated[str, "Task key (optional, defaults to the current task)"] = None,
+    query: Annotated[str, "Words the fact must contain; empty lists every fact of the task"] = "",
+    task_key: Annotated[str, "Task key (optional, defaults to the current task), or repo:owner/name "
+                             "for only a repository's facts"] = None,
     limit: Annotated[int, "Maximum facts to return"] = 20,
 ) -> str:
-    """Search durable facts (decisions, constraints, preferences) recorded for a task"""
+    """Search durable facts (decisions, constraints, preferences) recorded for a task, and, with a query, the decisions and their causes found in this repository's merged PRs and commits"""
+    import os
+    from workflow.git_facts import repo_key
     from workflow.recall import search_facts
     try:
-        hits = search_facts(query, _task_key_or_current(task_key), limit=limit)
+        hits = search_facts(query, _task_key_or_current(task_key), limit=limit, repo=repo_key(os.getcwd()))
     except Exception as e:
         return f"Error: {str(e)}"
     if not hits:
@@ -150,17 +153,22 @@ def create_task(
     title: Annotated[str, "Task title"],
     description: Annotated[str, "What and why"] = "",
     project: Annotated[str, "wf project to file it in (optional, defaults to the session's)"] = None,
+    start: Annotated[bool, "True when you will work on it yourself now: it is marked in progress"] = False,
 ) -> str:
     """Create a task in the project's own backend, as `wf task create` does, and list it under the project in
     today's NotesGraph journal when called from a wf ai session"""
     import shutil
     import sys
 
+    from workflow.own_module import module_args
+
     wf = shutil.which("wf")
-    command = [wf] if wf else [sys.executable, "-m", "workflow.cli"]
+    command = [wf] if wf else [sys.executable, *module_args("workflow.cli")]
     command += ["task", "create", title, "--description", description]
     if project:
         command += ["--project", project]
+    if start:
+        command.append("--start")
     try:
         result = subprocess.run(command, capture_output=True, text=True, timeout=120)
     except (OSError, subprocess.SubprocessError) as e:

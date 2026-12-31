@@ -601,6 +601,17 @@ def test_claude_code_gets_notesgraph_and_a_way_to_ask(tmp_path):
     assert "Bearer" not in argv[argv.index("--settings") + 1]
 
 
+def test_the_agent_knows_its_run_and_notesgraph_hears_which_run_is_calling(tmp_path):
+    """What it files can link back to this run (PERSONAL-499), and its edits' stamps do too."""
+    argv, env = claude_code_argv(job(title="Find a show"), "Do it", tmp_path, client())
+
+    assert env["NOTESGRAPH_RUN"] == "job-1234abcd"
+    assert env["NOTESGRAPH_RUN_URL"] == "https://app.notesgraph.com/workspace/ws-1/agents?job=job-1234abcd"
+    assert env["NOTESGRAPH_RUN_TITLE"] == "Find a show"
+    config = json.loads((tmp_path / "mcp.json").read_text())["mcpServers"]
+    assert config["notesgraph"]["headers"]["x-notesgraph-run"] == "job-1234abcd"
+
+
 def test_rules_reach_subagents_and_the_code_map_reaches_the_session(tmp_path):
     argv, _ = claude_code_argv(job(), "Do it", tmp_path, client(),
                                rules="Tag tasks #work.", session_context="workflow/x.py: f")
@@ -638,6 +649,33 @@ def test_the_run_and_its_subagents_are_told_to_lint_before_committing(tmp_path):
 
     assert "wf lint --fix" in system_prompt
     assert "wf lint --fix" in subagent_context(argv)
+
+
+def test_the_run_and_its_subagents_stage_files_by_name(tmp_path):
+    """`git add -A` also commits whatever else sits in the checkout."""
+    argv = claude_code_argv(job(), "Do it", tmp_path, client())[0]
+    system_prompt = argv[argv.index("--append-system-prompt") + 1]
+
+    for prompt in (system_prompt, subagent_context(argv)):
+        assert "(`git add <files>`), never `git add -A` or `git add .`" in " ".join(prompt.split())
+
+
+def test_subagents_get_a_contract_with_the_run_that_started_them(tmp_path):
+    """The run owns the user and the notes: a subagent keeps to its brief,
+    proves its findings, doesn't ask the user and doesn't write outside."""
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    bare = subagent_context(claude_code_argv(job(), "Do it", tmp_path / "a", client())[0])
+    ruled = subagent_context(claude_code_argv(job(), "Do it", tmp_path / "b", client(),
+                                              rules="Tag tasks #work.")[0])
+
+    for context in (bare, ruled):
+        flat = " ".join(context.split())
+        assert flat.startswith("The agent that started you wrote your brief")
+        assert "Don't ask the user" in flat
+        assert "leave out what you didn't check" in flat
+        assert "writing outside the checkout (notes, tasks, pull requests, messages)" in flat
+        assert "commit as you go" in flat
 
 
 class FakeOmniSeek:
@@ -892,6 +930,63 @@ def test_a_reclaimed_job_keeps_its_ticket_and_worktree(repo, wf, tmp_path):
     assert again[0].key == first[0].key and again[1] == first[1]
 
 
+def test_a_job_on_a_keyed_item_works_under_that_key(repo, wf, tmp_path):
+    """A journal to-do filed by `wf task create --journal` starts with its
+    key; the run must take that task, not open a twin (PERSONAL-520)."""
+    filed = Issue("NG-7", "Fix the board", "")
+    wf.issues[filed.key] = filed
+    job_dir = tmp_path / "jobs" / "j1"
+    job_dir.mkdir(parents=True)
+
+    issue, workdir, _ = start_job_task(job(title="NG-7 Fix the board #repo:notes"), job_dir, repo)
+
+    assert issue.key == "NG-7" and wf.created == []
+    assert wf.in_progress == ["NG-7"]
+    assert json.loads((job_dir / "task.json").read_text()) == {"key": "NG-7"}
+    assert git(workdir, "branch", "--show-current").startswith("ng-7-")
+
+
+@pytest.mark.parametrize("title", [
+    "NG-99 Fix the board",       # a key this backend doesn't have
+    "OPS-7 Fix the board",       # another project's key
+    "Fix NG-7 on the board",     # a key, but not leading the item
+])
+def test_a_job_whose_item_names_no_task_here_gets_a_new_one(repo, wf, tmp_path, title):
+    wf.issues["NG-7"] = Issue("NG-7", "Fix the board", "")
+    job_dir = tmp_path / "jobs" / "j1"
+    job_dir.mkdir(parents=True)
+
+    issue, _, _ = start_job_task(job(title=title), job_dir, repo)
+
+    assert [i.title for i in wf.created] == [title]
+    assert issue.key == "NG-2"
+
+
+def test_a_backend_answering_with_another_task_is_not_reused(repo, wf, tmp_path, monkeypatch):
+    """A backend that resolves a key to some other task (a moved Jira issue)
+    is not taken as having the one the item names."""
+    monkeypatch.setattr(wf, "get", lambda key: Issue("NG-1", "Something else", ""))
+    job_dir = tmp_path / "jobs" / "j1"
+    job_dir.mkdir(parents=True)
+
+    issue, _, _ = start_job_task(job(title="NG-7 Fix the board"), job_dir, repo)
+
+    assert len(wf.created) == 1 and issue is wf.created[0]
+
+
+def test_a_keyed_item_whose_task_is_blocked_is_refused(repo, wf, tmp_path):
+    from workflow.session import TaskBlocked
+    blocked = Issue("NG-7", "Fix the board", "")
+    blocked.status = "BLOCKED"
+    wf.issues["NG-7"] = blocked
+    job_dir = tmp_path / "jobs" / "j1"
+    job_dir.mkdir(parents=True)
+
+    with pytest.raises(TaskBlocked, match="NG-7"):
+        start_job_task(job(title="NG-7 Fix the board"), job_dir, repo)
+    assert wf.created == [] and wf.in_progress == []
+
+
 def test_outside_a_configured_repo_it_runs_in_the_job_directory(wf, tmp_path, monkeypatch):
     monkeypatch.setattr("workflow.session.configured_repos", lambda project=None: {})
     job_dir = tmp_path / "jobs" / "j1"
@@ -1114,6 +1209,32 @@ def test_prepare_task_hands_a_cloud_runner_the_task_its_agent_works_in(repo, wf,
     assert git(handed["cwd"], "branch", "--show-current") == "ng-1-Find-a-show-to-watch-with-Cosmo"
     assert handed["prompt"] == "wf ai context for NG-1"
     assert handed["plugins"] == [str(tmp_path / "plugin")]
+
+
+def test_prepare_task_on_a_keyed_item_hands_over_that_task(repo, wf, tmp_path, monkeypatch):
+    """The cloud runner's path to a task takes the filed key too (PERSONAL-520)."""
+    from typer.testing import CliRunner
+
+    from workflow.cli_agent import agent_app
+
+    wf.issues["NG-7"] = Issue("NG-7", "Fix the board", "")
+    monkeypatch.setattr("workflow.deploy.jobs._job_context",
+                        lambda issue, job, workdir, wf_tools=False: "go")
+    monkeypatch.setattr("workflow.ai_providers.claude.skills_plugin_dir", lambda *a: None)
+    job_dir = tmp_path / "jobs" / "job-1234"
+    job_dir.mkdir(parents=True)
+    prompt = tmp_path / "prompt.md"
+    prompt.write_text("work through the list")
+    (job_dir / "title.txt").write_text("NG-7 Fix the board #repo:notes\n")
+    out = job_dir / "automation.json"
+
+    result = CliRunner().invoke(agent_app, [
+        "prepare-task", "--job-dir", str(job_dir), "--repo", str(repo),
+        "--prompt-file", str(prompt), "--out", str(out)])
+
+    assert result.exit_code == 0, result.output
+    assert json.loads(out.read_text())["key"] == "NG-7"
+    assert wf.created == [] and wf.in_progress == ["NG-7"]
 
 
 def test_the_profiles_skills_are_fetched_and_loaded_as_a_plugin(tmp_path):

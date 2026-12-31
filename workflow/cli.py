@@ -37,6 +37,7 @@ from workflow.aliases import AliasManager
 from workflow.hooks import HookManager
 from workflow.variables import VariableResolver
 from workflow.notifications import get_notification_service
+from workflow.own_module import module_args
 from workflow.projects import add_project, update_project, remove_project, list_projects, get_project, set_current_project, get_current_project, migrate_to_project_config
 from rich.console import Console
 from rich.table import Table
@@ -2569,6 +2570,8 @@ def skill_from_notes(
     names: List[str] = typer.Argument(None, help="Only these skills (by name or note title); default: all"),
     dest: Path = typer.Option(None, "--dir", help="Where to write <name>/SKILL.md (default: the repo's .claude/skills)"),
     list_only: bool = typer.Option(False, "--list", help="Show the skill notes and write nothing"),
+    check: bool = typer.Option(False, "--check",
+                               help="Write nothing; exit 1 if a file is missing, differs from its note, or its note is gone"),
 ):
     """Write NotesGraph notes titled "Skill: <name>" as Claude Code SKILL.md files.
 
@@ -2576,7 +2579,7 @@ def skill_from_notes(
     follows. Needs deploy.notesgraph.workspace and 'wf deploy notes-login'.
     """
     from workflow.notes_skills import run_from_notes
-    raise typer.Exit(run_from_notes(names or [], dest, list_only, echo=typer.echo))
+    raise typer.Exit(run_from_notes(names or [], dest, list_only, echo=typer.echo, check=check))
 
 
 @app.command()
@@ -6249,6 +6252,9 @@ def task_create(
     quiet: bool = typer.Option(False, "--quiet", "-q",
                                help="Print only the new task's key (for KEY=$(wf task create ... -q)); errors, "
                                     "the backend's notices and journal warnings go to stderr"),
+    start: bool = typer.Option(False, "--start",
+                               help="You will work on it yourself now: mark it in progress in its backend and on "
+                                    "its journal line. Leave it off when someone else will pick it up"),
 ):
     """Create a task in the project's own backend (Linear, Jira or Markdown).
 
@@ -6263,8 +6269,13 @@ def task_create(
 
     Inside a wf ai session (or with --journal) it is also listed in today's journal note in NotesGraph, under the
     heading of its repo (--repo, else the session's), so the day's note shows the tasks agents filed.
+
+    Inside a NotesGraph agent run, the description and the journal line link that run, so the user can see which run
+    filed the task. The line stays a to-do unless --start says this run is taking it on.
     """
     import contextlib
+
+    from workflow import run_origin
 
     # A backend prints its own notices (Linear: assigned, added to the cycle and project). Under --quiet they and
     # everything else go to stderr, and the key is the only thing on stdout.
@@ -6278,6 +6289,24 @@ def task_create(
 
         def finish(key: str) -> None:          # the key last, where `| tail -1` or a capture can't lose it
             typer.echo(key if quiet else f"Key: {key}", file=out)
+
+        from workflow.journal import in_wf_session
+
+        # Inside an agent run, which run filed it: the user opens that run from the task or its journal line.
+        origin = run_origin.current()
+        if origin:
+            filed_by = run_origin.description_line(origin)
+            description = f"{description}\n\n{filed_by}" if description else filed_by
+
+        def after_create(issue) -> None:
+            _journal_task(journal, target, backend, issue, title, repo_path, repo, quiet=quiet,
+                          suffix=run_origin.journal_suffix(origin) if origin else None)
+            if start:
+                _start_filed_task(backend, issue, origin, quiet=quiet)
+            elif origin or in_wf_session():
+                # The to-do status is the user's only sign of whether anyone took the task on.
+                say("   Left as a to-do: it reads as not picked up. A run that works on what it files passes --start.")
+            finish(issue.key)
 
         repo_path = None
         if repo:
@@ -6309,8 +6338,7 @@ def task_create(
             if issue:
                 say(f"✅ Created task: {issue.key} (from template: {template})")
                 say(f"   Title: {title}")
-                _journal_task(journal, target, backend, issue, title, repo_path, repo, quiet=quiet)
-                finish(issue.key)
+                after_create(issue)
                 return
             typer.echo(f"❌ Template '{template}' not found")
             raise typer.Exit(1)
@@ -6343,15 +6371,16 @@ def task_create(
         say(f"   Title: {title}")
         say(f"   Type: {task_type}")
         say(f"   Priority: {priority}")
-        _journal_task(journal, target, backend, issue, title, repo_path, repo, quiet=quiet)
-        finish(issue.key)
+        after_create(issue)
 
 
 def _journal_task(journal: Optional[bool], project: Optional[str], backend, issue, title: str,
-                  repo_path: Optional[str] = None, repo_tag: Optional[str] = None, quiet: bool = False) -> None:
+                  repo_path: Optional[str] = None, repo_tag: Optional[str] = None, quiet: bool = False,
+                  suffix: Optional[str] = None) -> None:
     """List a task just created in today's NotesGraph journal, when asked or inside a wf ai session.
 
-    The task exists either way, so a NotesGraph that can't be reached is a warning, not a failure."""
+    `suffix` goes after the title (the run that filed it). The task exists either way, so a NotesGraph that can't
+    be reached is a warning, not a failure."""
     from workflow import journal as journal_notes
 
     if not (journal if journal is not None else journal_notes.in_wf_session()):
@@ -6359,12 +6388,34 @@ def _journal_task(journal: Optional[bool], project: Optional[str], backend, issu
     try:
         link = _issue_link(backend, issue, load_effective_config(project) if project else None)
         done = journal_notes.record_created_task(project, issue.key, getattr(issue, "title", None) or title, link,
-                                                 repo=repo_path, repo_tag=repo_tag)
+                                                 repo=repo_path, repo_tag=repo_tag, suffix=suffix)
     except Exception as e:
         typer.echo(f"⚠️  Not added to today's journal: {e}", err=True)
         return
     if not quiet:
         typer.echo(f"   Journal: under '{done['heading']}' in {done['title']}")
+
+
+def _start_filed_task(backend, issue, origin: Optional[dict], quiet: bool = False) -> None:
+    """Mark a task just filed in progress, in its backend and on its journal line, for `wf task create --start`.
+
+    No branch or worktree, as `wf start` would make: the run that filed it is already working somewhere. The task
+    exists either way, so a step that fails is a warning."""
+    from workflow import journal as journal_notes
+
+    try:
+        backend.move_to_in_progress(issue)
+    except Exception as e:
+        typer.echo(f"⚠️  {issue.key} was not moved to in progress in its backend: {e}", err=True)
+    note = f"Picked up by the agent run that filed it: {origin['url']}" if origin else None
+    try:
+        from workflow.cli_notes import reader_from_env
+
+        journal_notes.mark_task(reader_from_env(), issue.key, journal_notes.IN_PROGRESS, note)
+    except Exception as e:
+        typer.echo(f"⚠️  {issue.key}'s journal line was not marked in progress: {e}", err=True)
+    if not quiet:
+        typer.echo(f"🔄 In progress: {issue.key}")
 
 
 def _journal_follow(key: str, status: str, note: Optional[str] = None, tries: int = 1) -> None:
@@ -7591,7 +7642,7 @@ def browser_open(
         
         typer.echo("Starting daemon...")
         subprocess.Popen(
-            [sys.executable, "-m", "workflow.browser_daemon"],
+            [sys.executable, *module_args("workflow.browser_daemon")],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL
         )
@@ -7643,7 +7694,7 @@ def browser_screenshot(
         
         typer.echo("Starting daemon...")
         subprocess.Popen(
-            [sys.executable, "-m", "workflow.browser_daemon"],
+            [sys.executable, *module_args("workflow.browser_daemon")],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL
         )
@@ -8091,6 +8142,33 @@ def lint(
                 typer.echo(f"✗ {r['name']} (exit {r['exit_code']})")
                 typer.echo(r["output"])
     if not all(r["ok"] for r in results):
+        raise typer.Exit(1)
+
+
+@app.command("second-opinion")
+def second_opinion_cmd(
+    base: str = typer.Option(None, "--base", help="Branch the change left (default: the remote's default branch)"),
+    spec: List[str] = typer.Option(None, "--spec", help="A story or spec the change should meet; repeat for more"),
+    model: str = typer.Option(None, "--model", "-m", help="Codex model (default: Codex's own)"),
+    repo_path: str = typer.Option(".", "--repo-path", help="Repository the change is in"),
+    timeout: int = typer.Option(30, "--timeout", help="Minutes to wait for Codex"),
+    as_json: bool = typer.Option(False, "--json", help="Print the opinion as JSON"),
+):
+    """Have Codex (not Claude) review the branch read-only and list what it finds, or PASS.
+
+    Exits 0 on PASS, 1 with findings, 2 when the review could not run.
+    """
+    import json as _json
+    from workflow.second_opinion import SecondOpinionError, second_opinion
+
+    try:
+        opinion = second_opinion(repo_path, base=base, specs=spec or (), model=model,
+                                 timeout=timeout * 60)
+    except SecondOpinionError as e:
+        typer.echo(str(e), err=True)
+        raise typer.Exit(2)
+    typer.echo(_json.dumps(opinion.to_dict(), indent=2) if as_json else opinion.answer)
+    if not opinion.passed:
         raise typer.Exit(1)
 
 

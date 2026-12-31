@@ -10,10 +10,12 @@ import signal
 import subprocess
 import sys
 import time
-import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Optional
+
+from workflow.net import NETWORK_ERRORS
+from workflow.own_module import module_args
 
 STATE_DIR = Path.home() / ".wf" / "state"
 PID_FILE = STATE_DIR / "proxy.pid"
@@ -55,7 +57,7 @@ def status() -> dict:
     try:
         with urllib.request.urlopen(url, timeout=2) as r:
             info["health"] = json.loads(r.read().decode())
-    except (urllib.error.URLError, OSError, json.JSONDecodeError):
+    except (*NETWORK_ERRORS, json.JSONDecodeError):
         info["health"] = None  # process is up but not answering yet
     return info
 
@@ -101,7 +103,7 @@ def start(config=None, foreground: bool = False) -> dict:
     env = {k: v for k, v in os.environ.items()
            if k not in ("ANTHROPIC_BASE_URL", "OPENAI_BASE_URL", "ANTHROPIC_CUSTOM_HEADERS")}
     process = subprocess.Popen(
-        [sys.executable, "-m", "workflow.proxy.daemon", "--serve"],
+        [sys.executable, *module_args("workflow.proxy.daemon", "--serve")],
         stdout=log, stderr=log, stdin=subprocess.DEVNULL,
         start_new_session=True,  # survive the launching shell
         env=env,

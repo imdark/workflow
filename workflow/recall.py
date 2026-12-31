@@ -210,14 +210,25 @@ def _terms(query: str) -> list:
 
 
 def search_facts(query: str, task_key: Optional[str] = None, limit: int = 20,
-                 store=None) -> list:
-    """Facts whose text contains every query term. An empty query lists them all."""
+                 store=None, repo: Optional[str] = None) -> list:
+    """Facts whose text contains every query term. An empty query lists the task's.
+
+    `repo` (a `repo:owner/name` key) adds what `wf mem import --git` learned
+    from that repository's history, after the task's own. Only for a query:
+    a list of everything the repository ever decided would bury the task's.
+    """
     store = store or _store()
     terms = _terms(query)
-    hits = _rank([
-        f for f in _facts(store, task_key)
-        if all(t in f["content"].lower() for t in terms)
-    ])[:limit]
+
+    def matching(key):
+        return _rank([f for f in _facts(store, key)
+                      if all(t in f"{f['content']} {f.get('source', '')}".lower() for t in terms)])
+
+    hits = matching(task_key)
+    # Without a task every fact was searched, the repository's among them.
+    if terms and task_key and repo and repo != task_key:
+        hits += matching(repo)
+    hits = hits[:limit]
     record_usage("fact", [f["id"] for f in hits])
     return hits
 

@@ -7,7 +7,8 @@ its hooks instead (see `jobs.claude_code_argv`): after every tool call
 (PostToolUse) the instructions sent since the last one go to the model as
 context alongside the tool's result, and one sent as the agent wraps up
 (Stop) sends it back to work. The server hands each instruction out once and
-writes it into the run's transcript as it does.
+writes it into the run's transcript as it does. After a tool call the run is
+also told when it repeats itself or its context is nearly full (run_watch).
 
 Connection details come from the run's own MCP config, the `run` server's
 environment, so the token is in one owner-only file rather than on a
@@ -21,6 +22,7 @@ import sys
 from pathlib import Path
 from typing import Optional
 
+from workflow.deploy import run_watch
 from workflow.deploy.agent_mcp import Questions, steer_note
 
 
@@ -45,14 +47,22 @@ def hook_output(event: str, note: str) -> Optional[dict]:
 def main(argv: Optional[list] = None, stdin=None, stdout=None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     stdin, stdout = stdin or sys.stdin, stdout or sys.stdout
-    try:
-        event = str(json.loads(stdin.read() or "{}").get("hook_event_name") or "PostToolUse")
-    except (ValueError, AttributeError):
-        event = "PostToolUse"
-    questions = questions_for(Path(argv[0])) if argv else None
-    if questions is None:
+    if not argv:
         return 0
-    output = hook_output(event, steer_note(questions.take_steers()))
+    mcp_config = Path(argv[0])
+    try:
+        hook_input = json.loads(stdin.read() or "{}")
+    except ValueError:
+        hook_input = {}
+    if not isinstance(hook_input, dict):
+        hook_input = {}
+    event = str(hook_input.get("hook_event_name") or "PostToolUse")
+    questions = questions_for(mcp_config)
+    told = [steer_note(questions.take_steers()) if questions else ""]
+    if event == "PostToolUse":
+        # Not on Stop: a warning is no reason to send it back to work.
+        told.append(run_watch.notes(hook_input, mcp_config.parent))
+    output = hook_output(event, "\n\n".join(note for note in told if note))
     if output:
         stdout.write(json.dumps(output))
         stdout.flush()

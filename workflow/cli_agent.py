@@ -68,6 +68,14 @@ def agent_serve(
     Polls the registry; nothing connects inward, so this works from behind
     NAT. Up to --max-jobs run side by side. Ctrl-C to stop — a job already
     running is left to finish and its lease lapses if this process dies.
+
+    The runner serves remote terminals too, as `wf terminal serve` does, so
+    NotesGraph can open a session on any machine it can queue work for:
+    harnesses start in the folder the runner works from (or terminal.cwd),
+    a viewer reaches them straight over a WebRTC channel, and what may be
+    started is terminal.* in ~/.wf/config.yaml (a plain shell only with
+    terminal.allow_shell: true). Where a `wf terminal` service is installed
+    that serves them, not the runner; agent.terminal: false turns it off.
     """
     from workflow.deploy.jobs import serve as serve_jobs
     from workflow.deploy.prereqs import check_tmux, tmux_missing_message
@@ -94,6 +102,10 @@ def agent_serve(
             console.print(f"   [green]✓[/green] {job.agent_name} finished")
         elif kind == "cancelled":
             console.print(f"   [dim]■ {job.agent_name} cancelled from NotesGraph[/dim]")
+        elif kind == "moved":
+            where = f" to {detail}" if detail else ""
+            console.print(f"   [cyan]↪[/cyan] {job.agent_name} moved{where}; "
+                          "its worktree stays here")
         elif kind == "failed":
             console.print(f"   [red]✗[/red] {job.agent_name}: {detail}")
         elif kind == "error":
@@ -107,6 +119,28 @@ def agent_serve(
         from workflow.deploy.updates import UpdateWatch
         stop_when = UpdateWatch()
 
+    terminals = None
+    if not once:
+        from workflow.config import load_effective_config
+        from workflow.deploy import agent_terminal
+
+        def on_terminal(kind, detail=None):
+            if kind == "attached":
+                console.print("   [green]✓[/green] serving terminals too")
+            elif kind == "spawn":
+                console.print(f"   🖥️  {detail.get('harness')} [dim]{str(detail.get('id'))[:8]}[/dim]")
+            elif kind == "yielding":
+                who = ("the wf terminal service" if detail == "service"
+                       else "another process (wf terminal serve)")
+                console.print(f"   [dim]terminals are served by {who}, not from here[/dim]")
+            elif kind == "failed":
+                console.print(f"   [yellow]![/yellow] terminals: {detail}")
+
+        terminals = agent_terminal.for_runner(client, target.id, load_effective_config(),
+                                              stop_when=stop_when, on_event=on_terminal)
+        if terminals:
+            terminals.start()
+
     try:
         ran = serve_jobs(client, target.id, poll_seconds=interval, once=once,
                          on_event=on_event, max_jobs=max_jobs,
@@ -114,6 +148,9 @@ def agent_serve(
     except KeyboardInterrupt:
         console.print("\n🛑 Stopped")
         return
+    if terminals and stop_when is not None and stop_when():
+        # The jobs are done; the sessions get the time `wf terminal serve` gives them.
+        terminals.join()
     if stop_when is not None and stop_when():
         console.print("♻️  Exiting for the update")
         return
@@ -230,7 +267,7 @@ def agent_jobs(
         return
 
     styles = {"done": "green", "error": "red", "running": "yellow",
-              "queued": "cyan", "cancelled": "dim"}
+              "queued": "cyan", "cancelled": "dim", "moved": "cyan"}
     for job in jobs:
         when = time.strftime("%m-%d %H:%M", time.localtime(job.get("createdAt", 0)))
         status = job.get("status", "?")
@@ -238,6 +275,40 @@ def agent_jobs(
                       f"{job.get('agentName', '?'):<20} {status}")
         if status == "error" and job.get("error"):
             console.print(f"      [dim]{job['error'][:120]}[/dim]")
+
+
+@agent_app.command("worktrees")
+def agent_worktrees(
+    clean: bool = typer.Option(False, "--clean", help="Remove the merged ones nothing is using"),
+):
+    """What agent jobs left in their own worktrees on this machine.
+
+    Each is dirty (changes not committed), unpushed, pushed or merged, with
+    how its job ended and what is running inside. --clean removes a worktree
+    only when it is merged, its job has ended and nothing runs in it; its
+    branch stays. `wf prune` does this for task worktrees.
+    """
+    from workflow.deploy import job_worktrees, jobs
+
+    found = job_worktrees.find(jobs.JOB_ROOT, job_worktrees.status_of(), job_worktrees.merged_pr_head,
+                               job_worktrees.working_folders)
+    if not found:
+        typer.echo("No agent job has a worktree here.")
+        return
+    removed = 0
+    for tree in found:
+        inside = "can't tell what runs inside" if tree.processes is None else ", ".join(tree.processes)
+        line = " · ".join(part for part in (tree.job_id[:8], tree.state, f"job {tree.status or 'unknown'}",
+                                            tree.branch or "no branch", inside, str(tree.path)) if part)
+        if clean and tree.can_go:
+            gone = job_worktrees.remove(tree)
+            removed += gone
+            line += "  → removed" if gone else "  → kept: it changed just now"
+        typer.echo(line)
+    if clean:
+        typer.echo(f"Removed {removed} of {len(found)}.")
+    elif any(tree.can_go for tree in found):
+        typer.echo(f"{sum(tree.can_go for tree in found)} can go: wf agent worktrees --clean")
 
 
 def _runs_call(fn, formatter, as_json: bool, **kwargs):

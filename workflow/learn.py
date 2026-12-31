@@ -341,6 +341,9 @@ Rules:
 * Prefer omission to noise. Skip findings that are one-off bugs in the work
   itself (a failing test the agent then fixed is normal work, not a harness
   problem).
+* Keep a change only if it will still hold in six months and would change
+  what a future agent does. Leave commit SHAs, version numbers and counts
+  out of its text.
 * Every change must cite the finding ids it comes from.
 * Never propose something a rule below already says.
 * Never propose a change listed under ALREADY PROPOSED, in any wording: the

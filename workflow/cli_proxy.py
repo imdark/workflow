@@ -91,6 +91,29 @@ def proxy_status():
             console.print(f"   upstream: {name} → {target}")
     else:
         console.print("   ⚠️  process is up but not answering /_wf/health yet")
+    _print_summarizer_status()
+
+
+def _print_summarizer_status() -> None:
+    """The summarizer's last outcome and how many sessions it has missed."""
+    from workflow.ladder import missed_sessions, read_status
+
+    status = read_status()
+    try:
+        missed = len(missed_sessions(_store(), _config()))
+    except Exception:
+        missed = None
+    backlog = f", {missed} session(s) not summarized" if missed else ""
+    if not status:
+        console.print(f"   summarizer: no runs recorded yet{backlog}")
+    elif status.get("ok"):
+        when = time.strftime("%Y-%m-%d %H:%M", time.localtime(status["at"]))
+        console.print(f"   summarizer: ok at {when}{backlog}")
+    else:
+        when = time.strftime("%Y-%m-%d %H:%M", time.localtime(status["at"]))
+        console.print(f"   ⚠️  summarizer failed at {when}{backlog}: {status.get('message')}")
+    if missed:
+        console.print("   💡 'wf mem summarize --missed' summarizes and publishes them")
 
 
 @proxy_app.command("env")
@@ -191,11 +214,22 @@ def mem_search(
 def mem_summarize(
     session_id: Optional[str] = typer.Argument(None, help="Session to summarize (default: most recent)"),
     force: bool = typer.Option(False, "--force", help="Re-summarize even if one exists"),
+    missed: bool = typer.Option(False, "--missed",
+                                help="Summarize recent sessions that never got a summary"),
+    limit: int = typer.Option(50, "--limit", "-l", help="With --missed: at most this many"),
 ):
     """Run the summary + fact extraction ladder over a session."""
-    from workflow.ladder import summarize_session
+    from workflow.ladder import summarize_missed, summarize_session
 
     store = _store()
+    if missed:
+        result = summarize_missed(store, _config(), limit=limit)
+        console.print(f"📝 {len(result['done'])} summarized, {len(result['failed'])} failed, "
+                      f"{result['left']} left")
+        if result["stopped"]:
+            console.print(f"❌ Stopped: {result['stopped']}")
+            raise typer.Exit(1)
+        return
     if session_id:
         resolved = _resolve_session(store, session_id)
         if not resolved:
@@ -236,7 +270,8 @@ def mem_facts(task: Optional[str] = typer.Option(None, "--task", "-t", help="Tas
             if content in seen:
                 continue
             seen.add(content)
-            console.print(f"  [dim]({fact.get('type', 'fact')})[/dim] {content}")
+            source = f", {fact['source']}" if fact.get("source") else ""
+            console.print(f"  [dim]({fact.get('type', 'fact')}{source})[/dim] {content}")
 
 
 @mem_app.command("rollup")
@@ -266,11 +301,31 @@ def mem_import(
     root: Optional[str] = typer.Option(None, "--root", help="A projects dir (default: ~/.claude*/projects)"),
     summarize: bool = typer.Option(False, "--summarize",
                                    help="Run the ladder over imported sessions (calls the provider)"),
+    git: bool = typer.Option(False, "--git",
+                             help="Read merged PRs and commits instead of transcripts (calls the provider)"),
+    repo: Optional[str] = typer.Option(None, "--repo", help="With --git: the repository (default: this folder's)"),
+    branch: Optional[str] = typer.Option(None, "--branch",
+                                         help="With --git: the branch PRs merge into (default: origin's default)"),
+    passes: int = typer.Option(1, "--passes", min=1, help="With --git: how many passes of 50 changes to run"),
 ):
     """Backfill the store from Claude Code transcripts captured before the proxy.
 
     Safe to re-run: sessions already in the store only gain turns they lack.
+
+    With --git, learn from the repository's history instead: each pass turns
+    the 50 newest merged PRs and commits not read yet into "decision + cause"
+    facts for that repository, down to its newest 300.
     """
+    if git:
+        if task or root or summarize:
+            console.print("❌ --git reads a repository; it takes --repo, --branch and --passes only.")
+            raise typer.Exit(2)
+        _import_git(repo or ".", branch, passes)
+        return
+    if repo or branch or passes != 1:
+        console.print("❌ --repo, --branch and --passes need --git.")
+        raise typer.Exit(2)
+
     from workflow.mem_import import import_transcripts, transcript_files
 
     store = _store()
@@ -321,6 +376,39 @@ def mem_usage(
 
 
 # ── helpers ──────────────────────────────────────────────────────────────────
+
+def _import_git(repo_path: str, branch: Optional[str], passes: int) -> None:
+    from rich.markup import escape
+    from workflow.git_facts import MAX_CHANGES, GitImportError, import_history, merged_prs, repo_key
+
+    key = repo_key(repo_path)
+    if not key:
+        console.print(f"❌ {repo_path} is not in a git repository")
+        raise typer.Exit(1)
+    store, config = _store(), _config()
+    console.print(f"Reading merged PRs and commits of {key.removeprefix('repo:')}…")
+    prs = merged_prs(repo_path)
+    for _ in range(passes):
+        try:
+            result = import_history(store, repo_path, config, branch=branch, prs=prs)
+        except GitImportError as e:
+            console.print(f"❌ {escape(str(e))}")
+            raise typer.Exit(1)
+        for fact in result.facts:
+            console.print(f"  [dim]({fact['type']}, {fact['source']})[/dim] {escape(fact['content'])}")
+        if result.changes:
+            console.print(f"🧠 {len(result.facts)} fact(s) from {result.changes} change(s)")
+        if result.failed:
+            console.print(f"❌ The provider gave no usable answer; {result.remaining} change(s) still unread. "
+                          "Run it again to go on from there.")
+            raise typer.Exit(1)
+        if not result.remaining:
+            console.print(f"✅ The newest {MAX_CHANGES} changes are all read.")
+            break
+    else:
+        console.print(f"💡 {result.remaining} older change(s) left: run it again, or with --passes N.")
+    console.print(f"   See them all with: wf mem facts --task {key}")
+
 
 def _current_task_key() -> Optional[str]:
     try:

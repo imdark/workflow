@@ -22,6 +22,7 @@ import uuid
 from typing import Optional
 
 from workflow.deploy.registry.notesgraph import NotesGraphError, load_token
+from workflow.net import NETWORK_ERRORS
 
 DEFAULT_URL = "https://app.notesgraph.com"
 
@@ -100,10 +101,14 @@ class NotesReader:
         self._next_id += 1
         body = json.dumps({"jsonrpc": "2.0", "id": self._next_id, "method": method,
                            "params": params}).encode("utf-8")
+        from workflow import run_origin
+
+        # Inside an agent run, the run's id: the server links it from the edit's stamp.
         request = urllib.request.Request(
             self.endpoint, data=body, method="POST",
             headers={"Authorization": f"Bearer {self.token}",
-                     "Content-Type": "application/json", "Accept": "application/json"})
+                     "Content-Type": "application/json", "Accept": "application/json",
+                     **run_origin.header()})
         try:
             with urllib.request.urlopen(request, timeout=self.timeout) as response:
                 raw = response.read().decode("utf-8")
@@ -114,7 +119,7 @@ class NotesReader:
             except Exception:
                 pass
             raise NotesGraphError(f"NotesGraph {what} failed: {e.code} {detail}") from e
-        except (urllib.error.URLError, OSError) as e:
+        except NETWORK_ERRORS as e:
             raise NotesGraphError(f"NotesGraph unreachable at {self.url}: {e}") from e
         try:
             reply = json.loads(raw)

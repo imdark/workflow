@@ -136,6 +136,27 @@ Summaries run through the configured `ai.provider` in non-interactive mode. If
 the provider is missing the ladder degrades to a no-op: the raw transcript is
 the durable artifact and summaries are a convenience on top.
 
+### Facts from git history
+
+```bash
+wf mem import --git                  # the 50 newest PRs and commits not read yet
+wf mem import --git --passes 6       # down to the newest 300
+wf mem facts --task repo:owner/name  # what was learned
+```
+
+A merged pull request counts as one change (description, commit messages and
+diff); a commit that belongs to no pull request is one on its own. Each pass
+asks the provider for the decisions in them and what caused each, and saves
+those as facts under `repo:owner/name`, with the PR number or commit they came
+from. `search_task_facts` with a query searches them next to the task's own
+facts, from any checkout of the repository.
+
+A re-run starts with what was merged since, then goes deeper. What was read is
+kept in `~/.wf/memory/git/`. `--repo` picks another checkout, `--branch` the
+branch PRs merge into when it is not origin's default. It reads what is
+already fetched, so `git fetch` first. Without `gh`, PR descriptions are
+missing and only commit messages and diffs are read.
+
 ## Configuration reference
 
 ```yaml
@@ -237,6 +258,13 @@ A repo's own `.claude/settings.json` is read from the repo, not the config
 directory, so project-scoped settings, hooks, and permissions still apply to
 both. Put anything you want shared there, or symlink individual files between
 the two directories.
+
+An agent run (`wf agent serve`) is the exception. It leaves the repo's
+settings file out, so a committed hook or allow rule has no effect on it, and
+takes the repo's CLAUDE.md, skills, commands and subagents without the tools
+their headers grant (`workflow/deploy/repo_config.py`). It also asks you before
+it pushes a change to `.claude/`, `.mcp.json`, `.vscode/tasks.json`, a
+`hooks.json` or `.github/workflows/` (`workflow/deploy/push_guard.py`).
 
 ## Verifying
 
@@ -438,6 +466,8 @@ POST .../jobs/:id/report                                    done | error
 wf agent serve              # claim and run jobs for this machine
 wf agent serve --once       # take at most one job, then exit
 wf agent jobs               # recent jobs and their outcomes
+wf agent worktrees          # what jobs left in their own worktrees
+wf agent worktrees --clean  # remove the merged ones nothing is using
 ```
 
 `serve` defaults to whichever registered agent target *is* this machine, so it
@@ -510,6 +540,7 @@ run goes without it. A note past 20,000 characters is cut there.
 wf skill from-notes              # every "Skill: <name>" note → .claude/skills/<name>/SKILL.md
 wf skill from-notes deploy-to-prod
 wf skill from-notes --list       # which skill notes exist, without writing
+wf skill from-notes --check      # write nothing; exit 1 if a file drifted from its note
 wf skill from-notes --dir claude/skills
 ```
 
@@ -518,6 +549,18 @@ the Claude Code skill `deploy-to-prod`, with the frontmatter Claude Code
 wants and the note's first paragraph as its description. The note is the
 source: the file says so in a comment, and running the command again
 rewrites a file whose note changed and leaves the rest alone.
+
+Claude Code picks a skill by its description, so the whole first paragraph
+goes in, up to the Agent Skills spec's 1,024 characters (Claude Code's own
+listing cuts at 1,536). A placeholder like `<name>` is written `[name]`,
+because Claude Code shows angle brackets in a description as `&lt;`/`&gt;`.
+A name is at most 64 characters, cut at a word.
+
+`--check` renders every note and compares it with the file byte for byte.
+It reports a file that is missing, one that is stale (the note changed or
+someone edited the copy), and an orphan: a file written from a note that
+was since renamed or deleted, which would otherwise keep loading with old
+text. A plain run lists orphans too, but never deletes them.
 
 Two skills for NotesGraph agents live in this repo under `claude/skills/`,
 for the agent profile catalog to point at by URL:

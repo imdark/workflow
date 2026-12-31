@@ -22,6 +22,7 @@ from typing import Optional
 
 from workflow.conversation_store.base import Summary
 from workflow.deploy.registry.notesgraph import NotesGraphError, load_token
+from workflow.net import NETWORK_ERRORS
 
 DEFAULT_URL = "https://app.notesgraph.com"
 
@@ -81,7 +82,7 @@ class NotesGraphDocClient:
             except Exception:
                 pass
             raise NotesGraphError(f"{method} {path} failed: {e.code} {detail}") from e
-        except (urllib.error.URLError, OSError) as e:
+        except NETWORK_ERRORS as e:
             raise NotesGraphError(f"NotesGraph unreachable at {self.url}: {e}") from e
 
     def create_doc(self, title: str, markdown: str,

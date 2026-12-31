@@ -6,6 +6,7 @@ from workflow.recall import memory_block
 from workflow.git_utils import get_repo
 from workflow.rag import get_rag
 from workflow.config import load_config
+from workflow.own_module import module_args
 
 
 def get_ai_instructions(issue, repo_path=None):
@@ -95,6 +96,20 @@ description, then set the task to BLOCKED naming that measurement, so it
 isn't counted as done until someone records the numbers.
 """
 
+VERIFY_FIRST = """
+VERIFY BEFORE CALLING IT DONE:
+A check proves nothing until you have seen it fail. For each test or check
+you add, break the code it covers on a scratch change, watch the check go
+red, then undo the break. For a bug, name the right and the wrong end state
+and see the wrong one happen before you fix it; after the fix, see the right
+one the same way (for UI, through the UI, not only a unit test).
+
+In the PR description, mark each thing you checked verified, not verified
+or inconclusive. Inconclusive is not a pass. Don't loosen the bar to finish:
+a skipped or disabled test, a raised limit or a new allowlist entry goes in
+the PR description with its reason.
+"""
+
 
 def build_context(issue, query: str = None, repo_path: str = None, wf_tools: bool = False):
     """Build context using RAG for project information.
@@ -174,6 +189,9 @@ Say so in your answer and stop. There is nothing for `wf done` to ship.
 """)
     # An unmeasured "faster build" PR was merged and its task treated as done.
     context_parts.append(MEASURE_FIRST)
+    # Runs called UI work done that they never saw work (port 8080 served
+    # another checkout); a test that never went red may test nothing.
+    context_parts.append(VERIFY_FIRST)
 
     # Agents used to stop once the code worked, leaving the branch unshipped.
     context_parts.append(f"""
@@ -228,7 +246,7 @@ def wf_tools_server() -> Optional[dict]:
         import workflow.mcp  # noqa: F401  (same interpreter the server runs on)
     except Exception:
         return None
-    return {"type": "stdio", "command": sys.executable, "args": ["-m", "workflow.mcp"]}
+    return {"type": "stdio", "command": sys.executable, "args": module_args("workflow.mcp")}
 
 
 # sculta (github.com/wrong-nebula/sculta): 3D modelling for agents, its MCP server run as a process of its
@@ -268,7 +286,7 @@ def wf_tools_section(task_key: str) -> str:
 AVAILABLE MCP TOOLS:
 The wf-tools MCP server is loaded in this session (tools named
 mcp__wf-tools__<name>). Pass task_key="{task_key}" to the search tools.
-- search_task_facts: Search durable facts (decisions, constraints, preferences) recorded for this task
+- search_task_facts: Search durable facts (decisions, constraints, preferences) recorded for this task; with a query, also why things were decided in this repository's merged PRs and commits
 - search_past_conversations: Full-text search over earlier captured agent sessions
 - pr_status: A pull request in one call (repo_path, pr?: number, branch or task key): mergeable, review, checks, its task, and a one-line verdict. Use it instead of several `gh pr view`s
 - pr_checks: Why a pull request's checks fail: each failing job, the step that failed, the end of its log
@@ -283,7 +301,7 @@ mcp__wf-tools__<name>). Pass task_key="{task_key}" to the search tools.
 - list_git_branches: List available git branches
 - get_current_git_branch: Get the current git branch
 - list_assigned_tasks: List Jira tasks assigned to you
-- create_task: Create a task in a project's backend (title, description?, project?), as `wf task create` does
+- create_task: Create a task in a project's backend (title, description?, project?, start? when you will work on it yourself), as `wf task create` does
 - list_hooks: List all configured hooks
 - add_hook: Add a new hook (name, trigger, action, success_hook?, fail_hook?, condition?)
 - remove_hook: Remove a hook

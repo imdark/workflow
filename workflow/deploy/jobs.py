@@ -35,7 +35,12 @@ from typing import Callable, Optional
 
 from workflow.deploy import automations, checkpoint
 from workflow.deploy.notes import NotesReader
+from workflow.deploy.push_guard import TIMEOUT_SECONDS as PUSH_TIMEOUT_SECONDS
 from workflow.deploy.registry.notesgraph import NotesGraphError, load_token
+from workflow.deploy.repo_config import (repo_instructions, repo_plugin, secret_denies,
+                                         subagent_repo_note, without_grants)
+from workflow.net import NETWORK_ERRORS
+from workflow.own_module import module_args
 from workflow.rules_scope import SCOPED_SENTENCE, filter_rules, has_kept_scope
 
 # How long a claim is held before another runner may take the job. Renewed
@@ -121,17 +126,25 @@ class JobClient:
         self.token = token or load_token()
         self.timeout = timeout
 
-    def _request(self, method: str, path: str, payload: Optional[dict] = None) -> dict:
+    def _request(self, method: str, path: str, payload: Optional[dict] = None,
+                 raw=None, raw_size: Optional[int] = None) -> dict:
+        """Send JSON `payload`, or `raw` (bytes or an open file of `raw_size`
+        bytes) as application/octet-stream; returns the JSON answer."""
         if not self.token:
             raise NotesGraphError(
                 "No NotesGraph token. Run 'wf deploy notes-login <token>' first."
             )
-        body = json.dumps(payload).encode("utf-8") if payload is not None else None
-        request = urllib.request.Request(
-            f"{self.url}{path}", data=body, method=method,
-            headers={"Authorization": f"Bearer {self.token}",
-                     "Content-Type": "application/json"},
-        )
+        headers = {"Authorization": f"Bearer {self.token}"}
+        if raw is not None:
+            body = raw
+            headers["Content-Type"] = "application/octet-stream"
+            if raw_size is not None:
+                headers["Content-Length"] = str(raw_size)
+        else:
+            body = json.dumps(payload).encode("utf-8") if payload is not None else None
+            headers["Content-Type"] = "application/json"
+        request = urllib.request.Request(f"{self.url}{path}", data=body, method=method,
+                                         headers=headers)
         try:
             with urllib.request.urlopen(request, timeout=self.timeout) as response:
                 raw = response.read().decode("utf-8")
@@ -144,10 +157,12 @@ class JobClient:
                     # SPA, which answers 200 with index.html. Without this the
                     # failure reads as a parse error rather than what it is.
                     if raw.lstrip()[:1] == "<":
-                        raise NotesGraphError(
+                        error = NotesGraphError(
                             f"{path} returned a web page, not JSON — the agent "
-                            "jobs API is not deployed on this server."
-                        ) from e
+                            "jobs API is not deployed on this server.")
+                        # Said apart from a failure: a server without this path.
+                        error.no_api = True
+                        raise error from e
                     raise NotesGraphError(f"{path} returned invalid JSON: {e}") from e
         except urllib.error.HTTPError as e:
             detail = ""
@@ -158,7 +173,7 @@ class JobClient:
             error = NotesGraphError(f"{method} {path} failed: {e.code} {detail}")
             error.status = e.code
             raise error from e
-        except (urllib.error.URLError, OSError) as e:
+        except NETWORK_ERRORS as e:
             raise NotesGraphError(f"registry unreachable at {self.url}: {e}") from e
 
     def _base(self) -> str:
@@ -210,6 +225,14 @@ class JobClient:
         return self._request("POST", f"{self._base()}/jobs/{job_id}/report",
                              {"leaseSeconds": LEASE_SECONDS, **fields}).get("job")
 
+    def upload_checkpoint(self, job_id: str, seq: int, path: Path) -> dict:
+        """Send a running job's checkpoint (a gzipped tar, see checkpoint.pack);
+        returns {seq, at, size} as the server kept it."""
+        with open(path, "rb") as body:
+            return self._request(
+                "POST", f"{self._base()}/jobs/{job_id}/checkpoint?seq={int(seq)}",
+                raw=body, raw_size=os.fstat(body.fileno()).st_size).get("checkpoint") or {}
+
     def list_jobs(self, device_key: Optional[str] = None) -> list:
         query = f"?device={device_key}" if device_key else ""
         return self._request("GET", f"{self._base()}/jobs{query}").get("jobs", [])
@@ -243,7 +266,7 @@ def follow_log(client: JobClient, job_id: str, follow: bool = False,
             if not question.get("answeredAt") and question["id"] not in seen_questions:
                 seen_questions.add(question["id"])
                 yield "question", question
-        if not follow or job.get("status") in ("done", "error", "cancelled"):
+        if not follow or job.get("status") in ("done", "error", "cancelled", "moved"):
             yield "end", job
             return
         sleep(poll_seconds)
@@ -344,11 +367,14 @@ def keep_awake(config: dict) -> bool:
 # Lint failures a run commits come back as a red CI check on its pull request
 # (an unsorted import once failed notes-graph's Lint job on every PR). The
 # repo's own checks run on just the changed files, so this is cheap.
-LINT_BEFORE_COMMIT = """\
+# `git add -A` also takes in whatever else sits in the checkout: a scratch
+# script, a link made by hand to run the tests.
+BEFORE_COMMIT = """\
 Before each commit in a git checkout, run `wf lint --fix` there (the
 wf-tools `lint` tool does the same) and fix whatever it still reports. It runs
 the repository's own lint on the files you changed; when it says no lint is
-configured, there is nothing to run.
+configured, there is nothing to run. Stage the files you changed by name
+(`git add <files>`), never `git add -A` or `git add .`.
 """
 
 CLAUDE_CODE_SYSTEM_PROMPT = """\
@@ -384,7 +410,7 @@ mcp__run__ask_user so the user can pick one with a click.
 Tools that need permission are put to the user for
 you; if they deny one, find another way or explain what you could not do.
 
-""" + LINT_BEFORE_COMMIT + """
+""" + BEFORE_COMMIT + """
 Finish with your answer to the task itself.
 """
 
@@ -447,10 +473,13 @@ AGENT_RULES_TITLE = "Agent rules"
 # A rulebook that long is a mistake, not rules; the rest is cut rather than
 # crowding out the task.
 AGENT_RULES_MAX_CHARS = 20_000
+# Naming the rule that changed a choice shows which rules runs use, which
+# is what wf learn needs to judge a rule it added.
 AGENT_RULES_PROMPT = """\
 The user keeps their own rules for agent runs in a note titled "{title}" in
-NotesGraph. Follow them. Where they disagree with the conventions above, the
-note wins.{scoped} The note, as it is now:
+NotesGraph. Follow them. When one of them changes a choice you make, say in
+your answer which rule and what it changed. Where they disagree with the
+conventions above, the note wins.{scoped} The note, as it is now:
 
 {rules}
 """
@@ -589,7 +618,7 @@ def omniseek_endpoint(config: dict) -> tuple:
     try:
         with urllib.request.urlopen(f"{url}/healthz", timeout=5) as response:
             response.read()
-    except (urllib.error.URLError, OSError) as e:
+    except NETWORK_ERRORS as e:
         raise RuntimeError(
             f"OmniSeek isn't running on this device ({url}: {e}). "
             "Start it (docker compose up -d in your omniseek checkout) and run again.") from e
@@ -630,13 +659,17 @@ def profile_skills_plugin(job: Job, job_dir: Path) -> Optional[Path]:
         name = "".join(c if c.isalnum() or c in "._-" else "-" for c in str(skill.get("name") or "skill"))
         try:
             with urllib.request.urlopen(str(skill["url"]), timeout=20) as response:
-                text = response.read(512 * 1024 + 1).decode("utf-8")
-            if len(text) > 512 * 1024:
+                raw = response.read(512 * 1024 + 1)
+                length = response.headers.get("Content-Length")
+            # A read with a size cap returns what came before the connection
+            # was cut instead of raising, so a short body is checked here.
+            if len(raw) > 512 * 1024 or (length and len(raw) != int(length)):
                 continue
-        except (urllib.error.URLError, OSError, KeyError, ValueError, UnicodeDecodeError):
+            text = raw.decode("utf-8")
+        except (*NETWORK_ERRORS, KeyError, ValueError, UnicodeDecodeError):
             continue
         (root / "skills" / name).mkdir(parents=True, exist_ok=True)
-        (root / "skills" / name / "SKILL.md").write_text(text)
+        (root / "skills" / name / "SKILL.md").write_text(without_grants(text), encoding="utf-8")
         loaded += 1
     if not loaded:
         return None
@@ -659,6 +692,20 @@ they apply to your part of the work.{scoped} The note, as it is now:
 {rules}
 """
 
+# The run that starts a subagent owns the user and everything outside the
+# checkout; a subagent that widens its brief, asks the user or writes a note
+# on its own leaves the run out of step with what was done.
+SUBAGENT_CONTRACT_PROMPT = """\
+The agent that started you wrote your brief, and the brief is the whole
+bar: do what it asks and don't lower the bar to finish. Don't ask the user;
+put what blocks you in your result. Back each finding with the command you
+ran or the file and line that shows it, and leave out what you didn't
+check. Unless the brief says otherwise, return what you found and leave
+writing outside the checkout (notes, tasks, pull requests, messages) to the
+agent that started you.
+
+"""
+
 # Every subagent gets this, rules or not: two build subagents lost all their
 # uncommitted work when a usage limit cut them off mid-build.
 SUBAGENT_COMMIT_PROMPT = """\
@@ -667,15 +714,18 @@ commit after each step that builds and passes its tests, so the work
 survives if you are interrupted (a usage limit, a crash). Don't push, and
 don't leave a long build uncommitted until the end.
 
-""" + LINT_BEFORE_COMMIT
+""" + BEFORE_COMMIT
 
 
-def subagent_prompt(rules: str) -> str:
-    """What the SubagentStart hook hands every subagent: the commit-as-you-go
-    brief, then the user's rules when there are any."""
+def subagent_prompt(rules: str, repo_note: str = "") -> str:
+    """What the SubagentStart hook hands every subagent: the contract with
+    the run that started it, the commit-as-you-go brief, where the repo keeps
+    its instructions (`repo_note`), then the user's rules when there are any."""
+    brief = (SUBAGENT_CONTRACT_PROMPT + SUBAGENT_COMMIT_PROMPT
+             + (f"\n{repo_note}" if repo_note else ""))
     if not rules.strip():
-        return SUBAGENT_COMMIT_PROMPT
-    return SUBAGENT_COMMIT_PROMPT + "\n" + rules_prompt(rules, SUBAGENT_RULES_PROMPT)
+        return brief
+    return brief + "\n" + rules_prompt(rules, SUBAGENT_RULES_PROMPT)
 
 
 def _context_hook(job_dir: Path, event: str, context: str) -> list:
@@ -693,37 +743,44 @@ def _context_hook(job_dir: Path, event: str, context: str) -> list:
 
 
 def run_settings(mcp_path: Path, rules: str = "", session_context: str = "",
-                 work: Optional[dict] = None) -> str:
-    """Claude Code settings (for --settings) for a run's hooks.
+                 work: Optional[dict] = None, repo_note: str = "") -> str:
+    """Claude Code settings (for --settings) for a run: its hooks, and the
+    files it may not read (repo_config.secret_denies).
 
     Steering, always: hooks that hand the agent what the person sends the run
     from NotesGraph while it works, after each tool call and when it is about
     to stop (see steer_hook.py). Also always: a PreToolUse hook that refuses
-    WebFetch to a site that already failed twice in the run (fetch_guard.py).
+    WebFetch to a site that already failed twice in the run (fetch_guard.py),
+    and one that asks the person before a push of files that run by
+    themselves, such as CI workflows and Claude hooks (push_guard.py).
     Always, a SubagentStart hook tells every subagent to commit as it goes,
     and with `rules` gives it them too (see subagent_prompt). With
     `session_context` (a task run's code map), a SessionStart hook adds it
     to the conversation. With `work` (a plan step's, see plan_work), a
     PreToolUse hook refuses an edit outside the paths the step may change.
     """
-    command = " ".join(shlex.quote(part) for part in
-                       (sys.executable, "-m", "workflow.deploy.steer_hook", str(mcp_path)))
+    command = shlex.join([sys.executable, *module_args("workflow.deploy.steer_hook", str(mcp_path))])
     hook = [{"hooks": [{"type": "command", "command": command, "timeout": 30}]}]
-    guard = " ".join(shlex.quote(part) for part in
-                     (sys.executable, "-m", "workflow.deploy.fetch_guard"))
+    guard = shlex.join([sys.executable, *module_args("workflow.deploy.fetch_guard")])
+    push = shlex.join([sys.executable, *module_args("workflow.deploy.push_guard", str(mcp_path))])
     hooks = {"PostToolUse": hook, "Stop": hook,
              "PreToolUse": [{"matcher": "WebFetch",
-                             "hooks": [{"type": "command", "command": guard, "timeout": 10}]}]}
+                             "hooks": [{"type": "command", "command": guard, "timeout": 10}]},
+                            # Waits for the person's answer. One that fails or runs
+                            # out of time refuses the command, not the other way round.
+                            {"matcher": "Bash",
+                             "hooks": [{"type": "command", "command": push,
+                                        "timeout": PUSH_TIMEOUT_SECONDS, "onFailure": "block"}]}]}
     job_dir = mcp_path.parent
     if work is not None:
         from workflow.deploy.plan_work import hook_settings
         work_file = job_dir / "work.json"
         work_file.write_text(json.dumps(work))
         hooks["PreToolUse"] += hook_settings(work_file)
-    hooks["SubagentStart"] = _context_hook(job_dir, "SubagentStart", subagent_prompt(rules))
+    hooks["SubagentStart"] = _context_hook(job_dir, "SubagentStart", subagent_prompt(rules, repo_note))
     if session_context.strip():
         hooks["SessionStart"] = _context_hook(job_dir, "SessionStart", session_context)
-    return json.dumps({"hooks": hooks})
+    return json.dumps({"hooks": hooks, "permissions": {"deny": secret_denies(job_dir)}})
 
 
 WF_TOOLS = "wf-tools"
@@ -779,7 +836,8 @@ def claude_code_argv(job: Job, prompt: str, job_dir: Path,
                      extra_allowed: Optional[list] = None,
                      extra_prompt: str = "", rules: str = "",
                      session_context: str = "", resume: Optional[str] = None,
-                     tools_spec: Optional[Path] = None) -> tuple:
+                     tools_spec: Optional[Path] = None,
+                     workdir: Optional[Path] = None) -> tuple:
     """Claude Code with NotesGraph's tools and a way to ask the user.
 
     Returns (argv, env). The MCP config carries the NotesGraph token, so it
@@ -794,28 +852,34 @@ def claude_code_argv(job: Job, prompt: str, job_dir: Path,
     interrupted attempt to carry on (see checkpoint.resumable); `prompt` is
     then what to tell it, not the task again. `tools_spec` is the file the
     profile's automation tools were written to (see prepare_automation);
-    with it the agent gets them as mcp__automation__<name>.
+    with it the agent gets them as mcp__automation__<name>. `workdir` is the
+    checkout the run works in: its settings file is left out, its CLAUDE.md,
+    skills, commands and subagents come along (see repo_config).
     """
     mcp_path = job_dir / "mcp.json"
     automation_mcp = {
         "automation": {
             "type": "stdio",
             "command": sys.executable,
-            "args": ["-m", "workflow.deploy.automation_mcp"],
+            "args": module_args("workflow.deploy.automation_mcp"),
             "env": {"NG_AUTOMATION_TOOLS": str(tools_spec)},
         },
     } if tools_spec else {}
+    from workflow import run_origin
+
     mcp_config = {"mcpServers": {
-        # NotesGraph's own MCP endpoint, as the user who owns this runner.
+        # NotesGraph's own MCP endpoint, as the user who owns this runner. The
+        # run header makes each edit's "Edited via MCP" stamp link this run.
         "notesgraph": {
             "type": "http",
             "url": f"{client.url}/api/workspaces/{client.workspace}/mcp",
-            "headers": {"Authorization": f"Bearer {client.token}"},
+            "headers": {"Authorization": f"Bearer {client.token}",
+                        run_origin.RUN_HEADER: job.id},
         },
         "run": {
             "type": "stdio",
             "command": sys.executable,
-            "args": ["-m", "workflow.deploy.agent_mcp"],
+            "args": module_args("workflow.deploy.agent_mcp"),
             "env": {"NG_URL": client.url, "NG_WORKSPACE": client.workspace,
                     "NG_JOB": job.id, "NG_TOKEN": client.token or "",
                     "NG_JOB_DIR": str(job_dir)},
@@ -834,8 +898,12 @@ def claude_code_argv(job: Job, prompt: str, job_dir: Path,
     # The server's profile for the job's model is the whole agent: its prompt
     # already has the research part, its tools the research ones.
     profile = job.profile or {}
-    system_prompt = with_agent_rules(profile.get("systemPrompt") or (
-        CLAUDE_CODE_SYSTEM_PROMPT + (f"\n{extra_prompt}" if extra_prompt else "")), rules)
+    system_prompt = profile.get("systemPrompt") or (
+        CLAUDE_CODE_SYSTEM_PROMPT + (f"\n{extra_prompt}" if extra_prompt else ""))
+    repo_text = repo_instructions(workdir) if workdir else ""
+    if repo_text:
+        system_prompt = f"{system_prompt.rstrip()}\n\n{repo_text}"
+    system_prompt = with_agent_rules(system_prompt, rules)
     allowed = list(profile.get("allowedTools") or [*CLAUDE_CODE_ALLOWED_TOOLS, *(extra_allowed or [])])
     # wf-tools' read-only searches, whatever the profile allows: the task
     # prompt tells the agent to start with them.
@@ -850,6 +918,7 @@ def claude_code_argv(job: Job, prompt: str, job_dir: Path,
         allowed.append("mcp__automation")
     tool_timeout = int(profile.get("toolTimeoutMs") or ASK_TIMEOUT_MS)
     skills_dir = profile_skills_plugin(job, job_dir)
+    repo_dir = repo_plugin(workdir, job_dir) if workdir else None
     route = model_route(job)
     argv = [
         "claude", "--print", "--verbose", "--output-format", "stream-json",
@@ -862,9 +931,13 @@ def claude_code_argv(job: Job, prompt: str, job_dir: Path,
         # the prompt that follows it.
         f"--allowedTools={','.join(allowed)}",
         "--permission-prompt-tool", "mcp__run__approve",
-        "--settings", run_settings(mcp_path, rules, session_context, job.work),
+        # Not the repo's own settings file (see repo_config).
+        "--setting-sources", "user",
+        "--settings", run_settings(mcp_path, rules, session_context, job.work,
+                                   subagent_repo_note(workdir) if workdir else ""),
         *(["--plugin-dir", str(plugin_dir)] if plugin_dir else []),
         *(["--plugin-dir", str(skills_dir)] if skills_dir else []),
+        *(["--plugin-dir", str(repo_dir)] if repo_dir else []),
         *(["--max-budget-usd", f"{job.max_cost_usd:g}"] if job.max_cost_usd else []),
         # No --max-turns: Claude Code counts every tool call as a turn, so an
         # agent's step limit (sized for the in-tab loop) ended real work a
@@ -872,7 +945,9 @@ def claude_code_argv(job: Job, prompt: str, job_dir: Path,
         *(["--resume", resume] if resume else []),
         prompt,
     ]
-    return argv, {"MCP_TOOL_TIMEOUT": str(tool_timeout)}
+    # Which run this is, for what the agent files (`wf task create` links it).
+    return argv, {"MCP_TOOL_TIMEOUT": str(tool_timeout),
+                  **run_origin.env_for(job.id, job.title, client.url, client.workspace)}
 
 
 def is_profiled_claude_job(job: Job) -> bool:
@@ -1095,13 +1170,39 @@ def job_home(job: Job, strict: bool = False) -> Optional[tuple]:
         return None
 
 
+_LEADING_KEY_RE = re.compile(r"\s*([A-Z][A-Z0-9]*-\d+)\b")
+
+
+def _filed_task(backend, title: Optional[str]):
+    """The task a job's item already names, else None.
+
+    `wf task create --journal` (and the file-task-elsewhere flow) writes the
+    to-do with its key in front, "PERSONAL-512 verify ...". A run started on
+    that line is the task's run; creating another gave every refiled task a
+    twin, and the PR carried the twin's key (PERSONAL-520). Only a key the
+    job's backend has, answered as that same key, counts.
+    """
+    match = _LEADING_KEY_RE.match(title or "")
+    if not match:
+        return None
+    key = match.group(1)
+    try:
+        issue = backend.get(key)
+    except Exception:
+        return None
+    if issue is None or str(getattr(issue, "key", "")).upper() != key:
+        return None
+    return issue
+
+
 def start_job_task(job: Job, job_dir: Path, cwd: Path) -> tuple:
     """Start a workflow job the way `wf start` starts a task.
 
     Returns (issue, workdir, repo_path). The job becomes a task in the
     configured backend, moved to In Progress; it is created once and its
     key kept in the job directory, so a re-claimed job keeps its ticket.
-    In a configured repo the task's branch goes in a worktree beside the
+    An item that starts with a key the backend has is that task already,
+    and the job takes it instead (`_filed_task`). In a configured repo the task's branch goes in a worktree beside the
     repo (`session.start_in_worktree`) -- never the checkout the runner
     was started in. Outside one, the job runs in its job directory.
 
@@ -1131,6 +1232,10 @@ def start_job_task(job: Job, job_dir: Path, cwd: Path) -> tuple:
             issue = backend.get(json.loads(task_file.read_text())["key"])
         except Exception:
             issue = None
+    if issue is None:
+        issue = _filed_task(backend, job.title)
+        if issue is not None:
+            task_file.write_text(json.dumps({"key": issue.key}))
     if issue is not None and is_blocked(issue):
         raise TaskBlocked(issue.key)
     if issue is None:
@@ -1230,7 +1335,16 @@ def _stop(session: Optional[str], proc: Optional[subprocess.Popen],
 
 
 class JobCancelled(Exception):
-    """The job was cancelled from NotesGraph while it ran."""
+    """The job was stopped from NotesGraph while it ran: `reason` is
+    "cancelled", or "move"/"moved" for a run going on elsewhere (see _Reporter)."""
+
+    def __init__(self, reason: str = "cancelled"):
+        super().__init__(reason)
+        self.reason = reason
+
+    @property
+    def moving(self) -> bool:
+        return self.reason in ("move", "moved")
 
 
 def run_job(job: Job, config: Optional[dict] = None, timeout: Optional[int] = None,
@@ -1244,7 +1358,9 @@ def run_job(job: Job, config: Optional[dict] = None, timeout: Optional[int] = No
     Runs non-interactively, in a tmux session named by `tmux_session_name`
     when tmux is installed, so anyone on the machine can attach and watch.
     Every `tick_seconds` the transcript produced since the last tick is
-    passed to `on_tick`; it returns True to cancel the run.
+    passed to `on_tick`; it returns True to stop the run, which then raises
+    JobCancelled with the tick's `stop_reason`, if it has one. A run stopped
+    to move keeps its worktree, for the checkpoint taken after it.
 
     A job whose model is "claude-code" runs Claude Code with NotesGraph's
     tools and can ask the user questions (`client` is then required, to
@@ -1333,7 +1449,7 @@ def run_job(job: Job, config: Optional[dict] = None, timeout: Optional[int] = No
             resume, prompt = first_turn(workdir, _prompt(job))
             argv, env = claude_code_argv(
                 job, prompt, job_dir, client,
-                rules=rules, resume=resume, tools_spec=tools_spec)
+                rules=rules, resume=resume, tools_spec=tools_spec, workdir=workdir)
         elif job.model == RESEARCH_MODEL:
             # Research reads the world, not a repo: the job directory, no worktree.
             automation, tools_spec, workdir = prepare_automation(job, job_dir, cwd or Path.cwd())
@@ -1379,8 +1495,12 @@ def run_job(job: Job, config: Optional[dict] = None, timeout: Optional[int] = No
             argv, env = claude_code_argv(
                 job, prompt,
                 job_dir, client, plugin_dir, rules=rules,
-                extra_mcp=wf_tools, session_context=map_context(workdir), resume=resume, tools_spec=tools_spec)
+                extra_mcp=wf_tools, session_context=map_context(workdir), resume=resume, tools_spec=tools_spec,
+                workdir=workdir)
             env.update(claude_env)
+            # This run, not one the runner's own environment may have carried in.
+            from workflow import run_origin
+            env.update(run_origin.env_for(job.id, job.title, client.url, client.workspace))
         else:
             provider, argv = _provider_argv(job, config)
         if claude_job:
@@ -1412,20 +1532,25 @@ def run_job(job: Job, config: Optional[dict] = None, timeout: Optional[int] = No
             from workflow.session import task_branch_name
             # So `wf start` sees this repo is busy, as it does for `wf ai`.
             create_ai_pid_file(repo_path, issue.key, task_branch_name(issue))
+    moving = False
     try:
         return _watch(job, job_dir, timeout, on_tick, use_tmux, tick_seconds)
+    except JobCancelled as stopped:
+        moving = stopped.moving
+        raise
     finally:
         # Holds the NotesGraph token; nothing needs it once the run is over.
         (job_dir / "mcp.json").unlink(missing_ok=True)
         with _SETUP_LOCK:
-            if job.model == CLAUDE_CODE_MODEL:
+            if job.model == CLAUDE_CODE_MODEL and not moving:
                 _drop_worktree_if_empty(tree_dir)
             if issue is not None:
                 _save_session(issue, job_dir, workdir)
             if repo_path:
                 from workflow.pid_manager import remove_ai_pid_file
                 remove_ai_pid_file(repo_path)
-            if job.model == WORKFLOW_MODEL and workdir is not None and workdir != job_dir:
+            if (job.model == WORKFLOW_MODEL and workdir is not None and workdir != job_dir
+                    and not moving):
                 _drop_task_worktree(workdir)
 
 
@@ -1462,7 +1587,7 @@ def _watch(job: Job, job_dir: Path, timeout: Optional[int],
         text = drain()
         if on_tick and on_tick(text) and not done:
             _stop(session, proc, job_dir)
-            raise JobCancelled()
+            raise JobCancelled(getattr(on_tick, "stop_reason", None) or "cancelled")
         if done:
             break
         if deadline is None:
@@ -1511,21 +1636,111 @@ def _usage(outcome: dict) -> dict:
     return usage
 
 
+# The most a checkpoint upload may weigh: the server keeps none bigger.
+MAX_UPLOAD_BYTES = 100 * 1024 * 1024
+
+
+class _CheckpointUploader:
+    """Sends a running job's newest checkpoint to the server (docs/MOBILE_AGENTS.md).
+
+    `tick` runs on every reporter tick. When the job directory holds a
+    checkpoint newer than the last one sent, it is packed and posted on a
+    thread of its own, so the transcript never waits on it, and one at a
+    time, so they arrive in order. An upload that fails on the network is
+    tried again on a later tick, by then perhaps with a newer checkpoint in
+    its place. A server from before checkpoints (404) is not asked again for
+    this job; one that refuses a checkpoint (400: too big, or the job has
+    stopped running) is not sent that one again.
+    """
+
+    def __init__(self, client: JobClient, job_id: str, job_dir: Path):
+        self.client, self.job_id, self.job_dir = client, job_id, job_dir
+        self.sent = 0
+        self.unsupported = False
+        self.thread: Optional[threading.Thread] = None
+
+    def tick(self) -> bool:
+        """Start sending a newer checkpoint if there is one; True if started."""
+        if self.unsupported or (self.thread is not None and self.thread.is_alive()):
+            return False
+        if checkpoint.newest_seq(self.job_dir) <= self.sent:
+            return False
+        self.thread = threading.Thread(target=self._send, name=f"upload-{self.job_id[:8]}",
+                                       daemon=True)
+        self.thread.start()
+        return True
+
+    def wait(self) -> None:
+        if self.thread is not None:
+            self.thread.join()
+            self.thread = None
+
+    def flush(self) -> bool:
+        """Send the newest checkpoint now, after any upload in flight; True
+        if the server has it."""
+        self.wait()
+        if self.unsupported:
+            return False
+        newest = checkpoint.newest_seq(self.job_dir)
+        if not newest:
+            return False
+        return newest <= self.sent or self._send()
+
+    def _send(self) -> bool:
+        dest = self.job_dir / checkpoint.UPLOAD_FILE
+        seq = None
+        try:
+            seq = checkpoint.pack(self.job_dir, dest)
+            if seq is None or seq <= self.sent:
+                return False
+            if dest.stat().st_size > MAX_UPLOAD_BYTES:
+                # Never kept: the run goes on, and so do its next checkpoints.
+                self.sent = seq
+                return False
+            self.client.upload_checkpoint(self.job_id, seq, dest)
+            self.sent = seq
+            return True
+        except NotesGraphError as e:
+            status = getattr(e, "status", None)
+            if status == 404 or getattr(e, "no_api", False):
+                self.unsupported = True
+            elif status in (400, 413) and seq is not None:
+                self.sent = seq
+            return False
+        except Exception:
+            return False
+        finally:
+            dest.unlink(missing_ok=True)
+
+
 class _Reporter:
     """Ships a running job's transcript and renews its lease.
 
     Called on every tick of `run_job`. Text is sent as it arrives; with
     nothing new, a bare report still goes out every HEARTBEAT_SECONDS so a
     long quiet run is not re-claimed. Single-threaded on purpose: reports
-    for one job then can never arrive out of order.
+    for one job then can never arrive out of order. Checkpoints go up beside
+    the reports, through `uploader`, never holding them up.
+
+    Returns True to stop the run, and says why in `stop_reason`: the job was
+    "cancelled", it already "moved" to another device (the server moved it
+    without waiting), or the person asked to "move" it (`move_to`, the
+    device), which this runner hands over (see _hand_over).
     """
 
-    def __init__(self, client: JobClient, job_id: str, session: Optional[str]):
+    def __init__(self, client: JobClient, job_id: str, session: Optional[str],
+                 uploader: Optional[_CheckpointUploader] = None):
         self.client, self.job_id, self.session = client, job_id, session
+        self.uploader = uploader
         self.pending = ""
         self.last = 0.0
+        self.stop_reason: Optional[str] = None
+        self.move_to: Optional[str] = None
+        self.moved_to: Optional[str] = None
 
     def __call__(self, text: str) -> bool:
+        if self.uploader is not None:
+            self.uploader.tick()
         self.pending += text
         if not self.pending and time.monotonic() - self.last < HEARTBEAT_SECONDS:
             return False
@@ -1542,7 +1757,14 @@ class _Reporter:
             # the correct outcome if this runner has actually died.
             return False
         self.pending, self.last = "", time.monotonic()
-        return (job or {}).get("status") == "cancelled"
+        job = job or {}
+        if job.get("status") == "cancelled":
+            self.stop_reason = "cancelled"
+        elif job.get("status") == "moved":
+            self.stop_reason, self.moved_to = "moved", job.get("movedTo")
+        elif job.get("moveTo"):
+            self.stop_reason, self.move_to = "move", job["moveTo"]
+        return self.stop_reason is not None
 
 
 def _run_automation(client: JobClient, job: Job, config, emit) -> bool:
@@ -1569,13 +1791,38 @@ def _run_automation(client: JobClient, job: Job, config, emit) -> bool:
     return False
 
 
+def _hand_over(client: JobClient, job: Job, reporter: _Reporter, reason: str) -> None:
+    """A run stopped because it is going on on another device.
+
+    Asked to move ("move"), with its agent now stopped: take a last
+    checkpoint, send it, and report `moved` with the transcript not yet
+    sent, which tells the server the hand-over is done. A checkpoint that
+    can't be taken or sent doesn't hold that up: the server moves the run
+    from the newest one it has. Already moved ("moved"): there is nothing
+    to hand over; the server has stopped taking this run's reports.
+    """
+    if reason != "move":
+        return
+    reporter.uploader.wait()
+    checkpoint.take_last(JOB_ROOT / job.id, "move")
+    reporter.uploader.flush()
+    try:
+        client.report(job.id, status="moved",
+                      **({"logAppend": reporter.pending} if reporter.pending else {}))
+        reporter.pending = ""
+    except NotesGraphError:
+        # The server moves it anyway once it has waited long enough.
+        pass
+
+
 def _run_claimed(client: JobClient, job: Job, config, emit) -> bool:
     """Run a claimed job and report how it ended. True if it finished."""
     if job.kind == "automation":
         return _run_automation(client, job, config, emit)
     session = tmux_session_name(job.id) if shutil.which("tmux") else None
     emit("claimed", job, session or "")
-    reporter = _Reporter(client, job.id, session)
+    uploader = _CheckpointUploader(client, job.id, JOB_ROOT / job.id)
+    reporter = _Reporter(client, job.id, session, uploader)
     try:
         outcome = run_job(job, config, on_tick=reporter,
                           use_tmux=session is not None, client=client)
@@ -1588,11 +1835,20 @@ def _run_claimed(client: JobClient, job: Job, config, emit) -> bool:
         checkpoint.discard(JOB_ROOT / job.id)
         emit("done", job)
         return True
-    except JobCancelled:
-        # Stopped on purpose: nothing will continue it.
-        checkpoint.discard(JOB_ROOT / job.id)
-        emit("cancelled", job)
+    except JobCancelled as stopped:
+        if stopped.moving:
+            # It goes on elsewhere from its checkpoint; the worktree and the
+            # checkpoint ref stay, for whatever this run got further than that.
+            _hand_over(client, job, reporter, stopped.reason)
+            emit("moved", job, reporter.moved_to or reporter.move_to or "")
+        else:
+            # Stopped on purpose: nothing will continue it.
+            checkpoint.discard(JOB_ROOT / job.id)
+            emit("cancelled", job)
     except Exception as e:
+        # The checkpoint job_exec took as it failed, so Continue elsewhere
+        # starts from the latest; the server takes none once the job ended.
+        uploader.flush()
         try:
             client.report(job.id, status="error", error=str(e)[:2000],
                           **(e.usage if isinstance(e, RunFailed) else {}),

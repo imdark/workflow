@@ -37,6 +37,9 @@ DEFAULT_MODEL = "haiku"
 # newest are kept.
 MAX_ROLLUP_CHARS = 120_000
 
+# How far back the proxy looks for sessions whose summary never got made.
+DEFAULT_BACKFILL_DAYS = 30
+
 FACT_TYPES = ("decision", "preference", "constraint", "fact")
 
 SESSION_PROMPT = """\
@@ -142,8 +145,84 @@ def _ladder_model(config: dict) -> str:
     return ((config.get("proxy") or {}).get("ladder") or {}).get("model") or DEFAULT_MODEL
 
 
+# What Claude Code prints, on stdout as often as stderr, when its sign-in is
+# missing or expired.
+_SIGNED_OUT = re.compile(
+    r"not logged in|failed to authenticate|claude auth login|please run /login"
+    r"|invalid api key|oauth token has expired",
+    re.IGNORECASE,
+)
+
+STATUS_FILE = os.path.join(os.path.expanduser("~"), ".wf", "summarizer-status.json")
+
+# The most recent failure of `_run_llm`, so a caller can tell "the provider
+# is down" (stop trying) from "nothing to summarize" (carry on).
+last_failure: Optional[dict] = None
+
+
+def _failure_message(result: subprocess.CompletedProcess) -> str:
+    """The line that explains a failed run.
+
+    `claude --print` writes "Not logged in" to stdout and may put an
+    unrelated warning on stderr, so read both and prefer the sign-in line.
+    """
+    lines = [line.strip() for text in (result.stdout, result.stderr)
+             for line in (text or "").splitlines() if line.strip()]
+    for line in lines:
+        if _SIGNED_OUT.search(line):
+            return line
+    return lines[0] if lines else "(no output)"
+
+
+def _claude_config_dirs(config: dict, project: Optional[str]) -> list:
+    """The Claude accounts to try, best first.
+
+    `proxy.ladder.claude_config_dir` if set, then the account of the project
+    the session ran under, then whatever the daemon inherited (None). The
+    inherited one is often the stale one: it is the default ~/.claude, which
+    nobody signs into once each project has its own account.
+    """
+    from workflow.claude_accounts import config_dir_for_project
+
+    ladder_cfg = (config.get("proxy") or {}).get("ladder") or {}
+    dirs = []
+    explicit = ladder_cfg.get("claude_config_dir")
+    if explicit:
+        dirs.append(os.path.expanduser(explicit))
+    if project:
+        dirs.append(config_dir_for_project(project, cfg=config))
+    elif config.get("claude_config_dir"):
+        # An effective config carries the current project's keys at the top.
+        dirs.append(os.path.expanduser(config["claude_config_dir"]))
+    dirs.append(None)
+    out = []
+    for d in dirs:
+        if d not in out:
+            out.append(d)
+    return out
+
+
+def _write_status(ok: bool, message: str = "", account: Optional[str] = None) -> None:
+    try:
+        os.makedirs(os.path.dirname(STATUS_FILE), exist_ok=True)
+        with open(STATUS_FILE, "w", encoding="utf-8") as f:
+            json.dump({"ok": ok, "at": time.time(), "message": message,
+                       "account": account}, f)
+    except OSError:
+        pass
+
+
+def read_status() -> Optional[dict]:
+    """The summarizer's last outcome, as `_run_llm` recorded it."""
+    try:
+        with open(STATUS_FILE, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
 def _run_llm(prompt: str, config: Optional[dict] = None, timeout: int = 180,
-             model: Optional[str] = None) -> Optional[str]:
+             model: Optional[str] = None, project: Optional[str] = None) -> Optional[str]:
     """Run one non-interactive completion through the configured provider.
 
     Deliberately shells out to the provider CLI rather than reusing
@@ -153,7 +232,11 @@ def _run_llm(prompt: str, config: Optional[dict] = None, timeout: int = 180,
     Claude runs with no tools, settings, MCP servers or Claude Code system
     prompt: they were about 14k tokens a call, for a prompt that only reads
     text. `model` is Claude's; without it the account's default is used.
+
+    For Claude, a signed-out account falls through to the next one from
+    `_claude_config_dirs`; any other failure stops at the first account.
     """
+    global last_failure
     if config is None:
         from workflow.config import load_effective_config
         config = load_effective_config()
@@ -169,21 +252,49 @@ def _run_llm(prompt: str, config: Optional[dict] = None, timeout: int = 180,
     cmd = commands.get(provider, commands["claude"])
     # Claude reads the prompt from stdin, so a transcript is not in `ps`.
     stdin = prompt if cmd[0] == "claude" else None
+    accounts = _claude_config_dirs(config, project) if cmd[0] == "claude" else [None]
 
-    try:
-        result = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
-                                input=stdin, env=_env(config))
-    except FileNotFoundError:
-        print(f"⚠️  Summarizer: '{cmd[0]}' not on PATH; skipping")
-        return None
-    except subprocess.TimeoutExpired:
-        print(f"⚠️  Summarizer timed out after {timeout}s")
+    def fail(kind: str, message: str, account: Optional[str] = None) -> None:
+        global last_failure
+        last_failure = {"kind": kind, "message": message}
+        _write_status(False, message, account)
+
+    signed_out = []
+    for account in accounts:
+        env = _env(config)
+        if account:
+            env["CLAUDE_CONFIG_DIR"] = account
+        try:
+            result = subprocess.run(cmd, capture_output=True, text=True,
+                                    timeout=timeout, input=stdin, env=env)
+        except FileNotFoundError:
+            print(f"⚠️  Summarizer: '{cmd[0]}' not on PATH; skipping")
+            fail("error", f"'{cmd[0]}' not on PATH")
+            return None
+        except subprocess.TimeoutExpired:
+            print(f"⚠️  Summarizer timed out after {timeout}s")
+            fail("error", f"timed out after {timeout}s", account)
+            return None
+
+        if result.returncode == 0:
+            last_failure = None
+            _write_status(True, account=account)
+            return (result.stdout or "").strip() or None
+
+        message = _failure_message(result)
+        if _SIGNED_OUT.search(message):
+            signed_out.append(account or os.environ.get("CLAUDE_CONFIG_DIR") or "~/.claude")
+            continue
+        print(f"⚠️  Summarizer exited {result.returncode}: {message[:300]}")
+        fail("error", message, account)
         return None
 
-    if result.returncode != 0:
-        print(f"⚠️  Summarizer exited {result.returncode}: {(result.stderr or '').strip()[:200]}")
-        return None
-    return (result.stdout or "").strip() or None
+    message = (f"signed out of Claude ({', '.join(signed_out)}). Sign in with "
+               f"`CLAUDE_CONFIG_DIR={signed_out[0]} claude auth login`, or set "
+               f"proxy.ladder.claude_config_dir to an account that is signed in")
+    print(f"⚠️  Summarizer {message}")
+    fail("signed_out", message)
+    return None
 
 
 def _model_name(config: dict) -> str:
@@ -220,13 +331,14 @@ def summarize_session(session_id: str, store, config: Optional[dict] = None,
 
     meta = next((m for m in store.list_sessions(limit=1000) if m.session_id == session_id), None)
     task_key = meta.task_key if meta else None
+    project = meta.project if meta else None
 
     transcript = render_transcript(turns)
     if not transcript.strip():
         return None
 
     summary_text = _run_llm(SESSION_PROMPT.format(transcript=transcript), config,
-                            model=_ladder_model(config))
+                            model=_ladder_model(config), project=project)
     if not summary_text:
         return None
 
@@ -241,19 +353,81 @@ def summarize_session(session_id: str, store, config: Optional[dict] = None,
     _mirror_to_task_memory(task_key, summary_text)
 
     if ladder_cfg.get("facts", True):
-        extract_facts(session_id, store, config, transcript=transcript, task_key=task_key)
+        extract_facts(session_id, store, config, transcript=transcript, task_key=task_key,
+                      project=project)
 
     if ladder_cfg.get("rollup", True) and task_key:
         every = int(ladder_cfg.get("rollup_every", DEFAULT_ROLLUP_EVERY))
         done = len(store.get_summaries(task_key=task_key, level="session"))
         if done % every == 0:
-            build_rollup(task_key, store, config)
+            build_rollup(task_key, store, config, project=project)
 
     # Publish the finished conversation last, so the document carries the
     # summary and facts rather than just the transcript.
     _publish(session_id, store, config)
 
     return summary_text
+
+
+def missed_sessions(store, config: Optional[dict] = None, days: Optional[int] = None,
+                    scan: int = 1000) -> list:
+    """Sessions long enough to summarize that have no session summary yet.
+
+    Newest first, and only those updated in the last `days` (default
+    `proxy.ladder.backfill_days`, 30). These are the sessions whose summary
+    failed -- a signed-out provider, a proxy stopped mid-way -- and so were
+    never published either.
+    """
+    if config is None:
+        from workflow.config import load_effective_config
+        config = load_effective_config()
+    ladder_cfg = (config.get("proxy") or {}).get("ladder") or {}
+    if days is None:
+        days = int(ladder_cfg.get("backfill_days", DEFAULT_BACKFILL_DAYS))
+    cutoff = time.time() - days * 86400
+    min_turns = int(ladder_cfg.get("min_turns", 4))
+
+    metas = sorted(store.list_sessions(limit=scan), key=lambda m: m.updated_at, reverse=True)
+    out = []
+    for meta in metas:
+        if meta.updated_at < cutoff:
+            break
+        if store.get_summaries(session_id=meta.session_id, level="session"):
+            continue
+        turns = store.get_turns(meta.session_id, limit=max(min_turns, 8))
+        if len(turns) < min_turns or is_own_call(turns):
+            continue
+        out.append(meta.session_id)
+    return out
+
+
+def summarize_missed(store, config: Optional[dict] = None, limit: int = 10,
+                     skip=(), days: Optional[int] = None) -> dict:
+    """Summarize (and so publish) up to `limit` missed sessions.
+
+    Stops at the first signed-out failure: every session after it would
+    fail the same way. Returns {"done", "failed", "left", "stopped"}, where
+    `stopped` is the failure message that ended the run, if one did.
+    """
+    global last_failure
+    if config is None:
+        from workflow.config import load_effective_config
+        config = load_effective_config()
+
+    pending = [s for s in missed_sessions(store, config, days) if s not in skip]
+    done, failed, stopped = [], [], None
+    for session_id in pending[:limit]:
+        last_failure = None
+        if summarize_session(session_id, store, config):
+            done.append(session_id)
+            continue
+        if last_failure:
+            failed.append(session_id)
+            if last_failure["kind"] == "signed_out":
+                stopped = last_failure["message"]
+                break
+    return {"done": done, "failed": failed, "stopped": stopped,
+            "left": len(pending) - len(done)}
 
 
 def _publish(session_id: str, store, config: dict) -> None:
@@ -293,7 +467,8 @@ def _mirror_to_task_memory(task_key: Optional[str], text: str) -> None:
 
 def extract_facts(session_id: str, store, config: Optional[dict] = None,
                   transcript: Optional[str] = None,
-                  task_key: Optional[str] = None) -> list:
+                  task_key: Optional[str] = None,
+                  project: Optional[str] = None) -> list:
     """Extract durable facts, deduplicated against what the task already knows."""
     if config is None:
         from workflow.config import load_effective_config
@@ -316,7 +491,7 @@ def extract_facts(session_id: str, store, config: Optional[dict] = None,
 
     raw = _run_llm(
         FACTS_PROMPT.format(known_block=known_block, transcript=transcript), config,
-        model=_ladder_model(config),
+        model=_ladder_model(config), project=project,
     )
     if not raw:
         return []
@@ -377,6 +552,8 @@ def _parse_facts(raw: str) -> list:
             "type": ftype if ftype in FACT_TYPES else "fact",
             "content": content,
             "confidence": _confidence(item.get("confidence")),
+            # Facts read from git history say which change they came from.
+            **{k: item[k] for k in ("source", "date") if item.get(k)},
         })
     return facts
 
@@ -395,7 +572,7 @@ def _normalize(text: str) -> str:
 # ── level 3: per-task rollup ─────────────────────────────────────────────────
 
 def build_rollup(task_key: str, store, config: Optional[dict] = None,
-                 max_sessions: int = 12) -> Optional[str]:
+                 max_sessions: int = 12, project: Optional[str] = None) -> Optional[str]:
     """Regenerate the task briefing from recent summaries and known facts."""
     if config is None:
         from workflow.config import load_effective_config
@@ -419,7 +596,7 @@ def build_rollup(task_key: str, store, config: Optional[dict] = None,
 
     text = _run_llm(
         ROLLUP_PROMPT.format(task_key=task_key, body="\n\n".join(parts)[:MAX_ROLLUP_CHARS]),
-        config, model=_ladder_model(config),
+        config, model=_ladder_model(config), project=project,
     )
     if not text:
         return None
