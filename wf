@@ -12,4 +12,9 @@ done
 SCRIPT_DIR="$(cd "$(dirname "$SOURCE")" && pwd)"
 # Source the virtual environment from the original install directory
 source "$SCRIPT_DIR/.venv/bin/activate"
-exec python -m workflow.cli "$@"
+# Leave the current folder off Python's import path, or a json.py in the repo
+# wf is called from runs in place of the real one (workflow/own_module.py).
+# Python before 3.11 has no -P; -I does it there.
+SAFE_PATH=-P
+python -P -c "" 2>/dev/null || SAFE_PATH=-I
+exec python "$SAFE_PATH" -m workflow.cli "$@"

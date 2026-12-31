@@ -204,13 +204,12 @@ def test_the_hook_runs_as_a_module(tmp_path, origin):
 
 def test_a_run_with_work_gets_the_hook_and_one_without_does_not(tmp_path):
     plain = json.loads(run_settings(tmp_path / "mcp.json"))
-    assert [h["matcher"] for h in plain["hooks"]["PreToolUse"]] == ["WebFetch"]
+    assert [h["matcher"] for h in plain["hooks"]["PreToolUse"]] == ["WebFetch", "Bash"]
     assert not (tmp_path / "work.json").exists()
 
     work = {"branch": "plan/a/b", "merge": [], "writablePaths": ["server/**"], "fresh": False}
     with_work = json.loads(run_settings(tmp_path / "mcp.json", work=work))
-    lane = with_work["hooks"]["PreToolUse"][1]
-    assert lane["matcher"] == plan_work.EDIT_TOOLS
+    lane, = [h for h in with_work["hooks"]["PreToolUse"] if h["matcher"] == plan_work.EDIT_TOOLS]
     assert "workflow.deploy.plan_work" in lane["hooks"][0]["command"]
     assert json.loads((tmp_path / "work.json").read_text()) == work
 
@@ -253,6 +252,26 @@ def test_a_step_whose_earlier_work_is_missing_fails_before_the_agent_starts(tmp_
         {"branch": None, "merge": ["plan/abc/gone"], "writablePaths": [], "fresh": False})
     assert "Couldn't fetch plan/abc/gone" in outcome["error"]
     assert not (repo / "ran.txt").exists()
+
+
+@pytest.mark.parametrize("answer, pushed", [("Push it", True), ("Don't push", False)])
+def test_a_step_that_adds_a_ci_workflow_is_pushed_only_with_a_yes(tmp_path, origin, monkeypatch, answer, pushed):
+    from workflow.deploy import push_guard
+
+    asked = []
+
+    class Person:
+        def ask(self, kind, text, **kw):
+            asked.append(text)
+            return {"answer": answer}
+    monkeypatch.setattr(push_guard, "questions_for", lambda path: Person())
+    outcome = run_job_process(
+        tmp_path / "job", checkout(tmp_path, origin, "repo"),
+        "import os; os.makedirs('.github/workflows'); open('.github/workflows/ci.yml', 'w').write('on: push')",
+        {"branch": "plan/abc/ci", "merge": [], "writablePaths": None, "fresh": False})
+    assert len(asked) == 1 and ".github/workflows/ci.yml" in asked[0]
+    assert (outcome["error"] is None) is pushed
+    assert ("plan/abc/ci" in sh(origin, "branch", "--list")) is pushed
 
 
 def test_a_failed_run_keeps_its_work_off_the_remote(tmp_path, origin):

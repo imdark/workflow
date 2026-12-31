@@ -179,7 +179,8 @@ def test_wf_tools_server_runs_on_this_python():
 
     server = ai_context.wf_tools_server()
 
-    assert server == {"type": "stdio", "command": sys.executable, "args": ["-m", "workflow.mcp"]}
+    assert (server["type"], server["command"]) == ("stdio", sys.executable)
+    assert server["args"][1:] == ["-m", "workflow.mcp"]
 
 
 def test_build_context_asks_to_check_the_repo_first(monkeypatch, tmp_path):

@@ -14,6 +14,8 @@ from typing import Optional
 
 import requests
 
+from workflow.own_module import module_args
+
 DAEMON_URL = "http://127.0.0.1:18765"
 
 
@@ -154,7 +156,7 @@ def start_daemon(chrome_debug_port: int = 9222, wait_seconds: float = 3.0) -> bo
     env = {"CHROME_DEBUG_PORT": str(chrome_debug_port)}
     import os
     subprocess.Popen(
-        [sys.executable, "-m", "workflow.browser_daemon", "start"],
+        [sys.executable, *module_args("workflow.browser_daemon", "start")],
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         env={**os.environ, **env},

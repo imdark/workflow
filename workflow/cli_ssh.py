@@ -17,6 +17,7 @@ from rich.console import Console
 from rich.table import Table
 
 from workflow import ssh_mcp
+from workflow.own_module import module_args
 
 console = Console()
 
@@ -60,7 +61,7 @@ def install():
         console.print("❌ `claude` is not on PATH")
         raise typer.Exit(1)
     server = json.dumps({"type": "stdio", "command": sys.executable,
-                         "args": ["-m", "workflow.ssh_mcp"]})
+                         "args": module_args("workflow.ssh_mcp")})
     failed = False
     for config_dir in claude_config_dirs():
         name = config_dir or "~/.claude (default)"

@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Optional
 
 from workflow.net import NETWORK_ERRORS
+from workflow.own_module import module_args
 
 STATE_DIR = Path.home() / ".wf" / "state"
 PID_FILE = STATE_DIR / "proxy.pid"
@@ -102,7 +103,7 @@ def start(config=None, foreground: bool = False) -> dict:
     env = {k: v for k, v in os.environ.items()
            if k not in ("ANTHROPIC_BASE_URL", "OPENAI_BASE_URL", "ANTHROPIC_CUSTOM_HEADERS")}
     process = subprocess.Popen(
-        [sys.executable, "-m", "workflow.proxy.daemon", "--serve"],
+        [sys.executable, *module_args("workflow.proxy.daemon", "--serve")],
         stdout=log, stderr=log, stdin=subprocess.DEVNULL,
         start_new_session=True,  # survive the launching shell
         env=env,
