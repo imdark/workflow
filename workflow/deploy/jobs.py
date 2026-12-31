@@ -1460,8 +1460,7 @@ def sweep_suspended(client: "JobClient", busy: Callable[[str], bool]) -> int:
     for path in JOB_ROOT.glob(f"*/{suspend.SUSPENDED_FILE}"):
         job_dir = path.parent
         saved = suspend.read_suspended(job_dir)
-        if (saved is None or busy(job_dir.name)
-                or (saved.get("url"), saved.get("workspace")) != (client.url, client.workspace)):
+        if saved is None or (saved.get("url"), saved.get("workspace")) != (client.url, client.workspace):
             continue
         try:
             status = client.get_job(job_dir.name).get("status")
