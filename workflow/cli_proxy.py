@@ -91,6 +91,29 @@ def proxy_status():
             console.print(f"   upstream: {name} → {target}")
     else:
         console.print("   ⚠️  process is up but not answering /_wf/health yet")
+    _print_summarizer_status()
+
+
+def _print_summarizer_status() -> None:
+    """The summarizer's last outcome and how many sessions it has missed."""
+    from workflow.ladder import missed_sessions, read_status
+
+    status = read_status()
+    try:
+        missed = len(missed_sessions(_store(), _config()))
+    except Exception:
+        missed = None
+    backlog = f", {missed} session(s) not summarized" if missed else ""
+    if not status:
+        console.print(f"   summarizer: no runs recorded yet{backlog}")
+    elif status.get("ok"):
+        when = time.strftime("%Y-%m-%d %H:%M", time.localtime(status["at"]))
+        console.print(f"   summarizer: ok at {when}{backlog}")
+    else:
+        when = time.strftime("%Y-%m-%d %H:%M", time.localtime(status["at"]))
+        console.print(f"   ⚠️  summarizer failed at {when}{backlog}: {status.get('message')}")
+    if missed:
+        console.print("   💡 'wf mem summarize --missed' catches up now; the proxy also does it a few at a time")
 
 
 @proxy_app.command("env")
@@ -191,11 +214,22 @@ def mem_search(
 def mem_summarize(
     session_id: Optional[str] = typer.Argument(None, help="Session to summarize (default: most recent)"),
     force: bool = typer.Option(False, "--force", help="Re-summarize even if one exists"),
+    missed: bool = typer.Option(False, "--missed",
+                                help="Summarize recent sessions that never got a summary"),
+    limit: int = typer.Option(50, "--limit", "-l", help="With --missed: at most this many"),
 ):
     """Run the summary + fact extraction ladder over a session."""
-    from workflow.ladder import summarize_session
+    from workflow.ladder import summarize_missed, summarize_session
 
     store = _store()
+    if missed:
+        result = summarize_missed(store, _config(), limit=limit)
+        console.print(f"📝 {len(result['done'])} summarized, {len(result['failed'])} failed, "
+                      f"{result['left']} left")
+        if result["stopped"]:
+            console.print(f"❌ Stopped: {result['stopped']}")
+            raise typer.Exit(1)
+        return
     if session_id:
         resolved = _resolve_session(store, session_id)
         if not resolved:
