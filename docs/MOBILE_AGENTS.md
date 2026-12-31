@@ -5,6 +5,8 @@ in the job directory and same-device resume (`workflow/deploy/checkpoint.py`).
 Phase 2 is built (PERSONAL-395 in notes-graph, PERSONAL-399 here, 2026-11-28):
 `wf agent serve` uploads each new checkpoint and hands a run over when it is
 moved; the server and the cloud runner restore it. See "Phase 2 as built".
+A run that waits too long for an answer is suspended and resumed on the same
+device (PERSONAL-643, 2026-12-30). See "Suspended while it waits".
 
 A run today lives and dies on the device that claimed it. If that device
 drops off the network, the server notes "Lost contact" once the lease runs
@@ -239,6 +241,31 @@ fail, saying why ("no checkout of notes-graph on gem4").
 Not built yet: the handoff turn (`handoff.md` is uploaded when present, but
 nothing writes it), and the orphan checkpoint a fenced runner would send
 (phase 3).
+
+## Suspended while it waits (`workflow/deploy/suspend.py`)
+
+A claimed job can carry `suspendAfterMs`. Once a question or permission has
+waited that long, and nothing else is going on in the run (no other tool
+call, subagent or background task), the run is closed until the answer:
+
+1. `job_exec` asks Claude what the session spent, kills it, takes a
+   checkpoint and leaves `suspended.json`. Teardown is put off.
+2. The runner frees the slot, then sends `POST /jobs/<id>/suspend` with the
+   question. If the answer came at that moment it goes straight on.
+3. The answer queues the job again. The next claim resumes the session in the
+   same worktree, with the answer as its first message, and adds up steps and
+   spend. If the session is gone it starts over in that worktree, told the
+   answer. A call the person allowed goes through once without asking.
+
+A suspended run that is stopped or moved is never claimed here again, so
+`serve` looks for those every 10 minutes and does the cleanup put off. Without
+`suspendAfterMs`, a run waits with its process open, as before.
+
+The Mac is only kept awake while a run is going. If it sleeps while the run
+is suspended, the run goes on once it wakes.
+
+`tests/integration/measure_suspended_run.py` measures what a waiting run
+holds, with the real CLI and a stand-in model.
 
 ## Questions left open
 
