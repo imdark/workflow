@@ -2,7 +2,7 @@
 
 ## Code
 
-- `workflow/deploy/jobs.py`: the runner. `JobClient` (claim, report, read a job), `serve` (the claim loop and its slots), `run_job` and `_watch` (prepare a job by its model, launch it, follow it), `_Reporter` (transcript and lease), `_run_claimed` (the final report), `claude_code_argv`, `run_settings`, `research_argv`, `command_argv`, `_provider_argv`, `start_job_task`, `job_workdir`, `job_home`, `_prompt`, `model_route`, `profile_skills_plugin`, `keep_awake`, `follow_log`, and the built-in prompts.
+- `workflow/deploy/jobs.py`: the runner. `JobClient` (claim, report with the claim held, read a job), `ClaimLost`, `serve` (the claim loop and its slots), `run_job` and `_watch` (prepare a job by its model, launch it, follow it), `_Reporter` (transcript and lease), `_run_claimed` (the final report), `claude_code_argv`, `run_settings`, `research_argv`, `command_argv`, `_provider_argv`, `start_job_task`, `job_workdir`, `job_home`, `_prompt`, `model_route`, `profile_skills_plugin`, `keep_awake`, `follow_log`, and the built-in prompts.
 - `workflow/deploy/job_exec.py`: the process inside the tmux session. `Narrator` (the transcript and the outcome), `run` (the opening lines, setup, the agent, stop handling, `result.json`, `exit_code`), `_record_crash`, `keep_awake`, the 10 minute linger in `main`.
 - `workflow/cli_agent.py`: `wf agent serve`, `attach`, `logs` and `jobs`, the lines `serve` prints for each event, and `_client_and_device`, which finds the workspace and the device.
 - `workflow/deploy/prereqs.py`: the tmux check and its install message.
@@ -17,6 +17,7 @@
 ## Tests
 
 - `tests/test_agent_jobs.py`: claiming, slots, the reporter, the prompt, narration, command jobs, routing of the model choice, cost and changes in reports, keeping a Mac awake.
+- `tests/test_agent_job_claims.py`: the claim sent with each report, a run whose claim is lost, a job given to its own runner again.
 - `tests/test_agent_claude_code.py`: the Claude Code command line, `mcp.json`, allowed tools, profiles and their skills, research and OmniSeek, workflow jobs as tasks, the claude-code worktree, the time limit and waiting markers.
 - `tests/test_agent_logs.py`: `wf agent logs` and following a job.
 - `tests/test_agent_prereqs.py`: `wf agent serve` refuses to start without tmux.
@@ -64,6 +65,7 @@
 - A failed claim does not stop the runner: the wait before the next claim, the 30 second limit and the web-page message.
 - A full runner notices a raised limit without claiming: the message when the read fails.
 - A job already running here is not started twice: the printed line.
+- A run whose claim is lost stops and reports nothing more: the printed line.
 - Each job has its own folder: that a new attempt deletes the earlier attempt's files.
 - A job runs in a tmux session a person can attach to: the size, killing a leftover session, the failure message and the 10 minutes it stays open.
 - Any other job runs through the configured provider: `opencode`, `flow`, an unknown value, and the folder it runs in.
