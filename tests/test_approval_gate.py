@@ -109,6 +109,13 @@ def test_an_answer_that_cannot_be_recorded_still_reaches_the_agent(run, tmp_path
     assert run.refusal()
 
 
+def test_spaces_around_a_gates_names_do_not_leave_the_tool_ungated(tmp_path):
+    run = Run(tmp_path, gates=[{"tool": f" {RENDER} ", "answer": " Approve "}])
+    assert '"Approve"' in run.refusal()
+    run.answer("Approve")
+    assert run.refusal() is None
+
+
 def test_other_tools_and_profiles_without_gates_have_no_hook(run, tmp_path):
     assert not any(re.fullmatch(h["matcher"], "mcp__automation__transcribe") for h in run.hooks)
     plain = Run(tmp_path, gates=None)

@@ -50,7 +50,7 @@ def gates_of(profile: Optional[dict]) -> List[dict]:
         if not (isinstance(gate, dict) and all(isinstance(gate.get(key), str) and gate[key].strip()
                                                for key in ("tool", "answer"))):
             raise ValueError(f"the agent profile has a gate without a tool and an answer: {gate!r}")
-    return [{"tool": gate["tool"], "answer": gate["answer"]} for gate in gates]
+    return [{"tool": gate["tool"].strip(), "answer": gate["answer"].strip()} for gate in gates]
 
 
 def hook_settings(mcp_path: Path, gates: List[dict]) -> list:
