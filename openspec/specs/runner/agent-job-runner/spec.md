@@ -431,7 +431,7 @@ The run's settings SHALL hold a `SubagentStart` hook that hands each subagent, f
 
 ### Requirement: The run's settings carry its hooks
 
-The `--settings` value SHALL hold hooks for `PostToolUse` and `Stop` (steering, 30 seconds), `PreToolUse` (a fetch guard on `WebFetch`, the push guard on `Bash` and, for a plan step, a path guard), `SubagentStart` and `SessionStart`, and deny rules for files that hold secrets. It SHALL NOT hold the NotesGraph token: hooks read the connection from `mcp.json`.
+The `--settings` value SHALL hold hooks for `PostToolUse` and `Stop` (steering, 30 seconds), `PreToolUse` (a fetch guard on `WebFetch`, the push guard on `Bash`, a path guard for a plan step, and the approval gate of `safety/approval-gates` for a profile with `gates`), `SubagentStart` and `SessionStart`, and deny rules for files that hold secrets. It SHALL NOT hold the NotesGraph token: hooks read the connection from `mcp.json`.
 
 #### Scenario: the hooks of a run
 
