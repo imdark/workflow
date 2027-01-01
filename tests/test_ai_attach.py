@@ -165,7 +165,7 @@ def test_the_exit_status_is_the_commands(short_dir):
 
 def test_the_command_line_shares_the_terminal_only_when_given_a_socket():
     plain = claude_command(Path("/t/x.txt"), None, ["-r"])
-    assert plain.startswith("script -q /t/x.txt bash -c ")
+    assert "-m workflow.ai_attach --transcript /t/x.txt -- bash -c" in plain and "--socket" not in plain
     shared = claude_command(Path("/t/x y.txt"), None, ["-r"], attach_socket=socket_path("abc123"))
     assert "-m workflow.ai_attach" in shared and "--transcript '/t/x y.txt'" in shared
     assert f"--socket {socket_path('abc123')}" in shared and shared.endswith("-- bash -c 'claude -r'")
@@ -209,3 +209,44 @@ def test_in_a_real_terminal_it_passes_keys_and_size_through_and_leaves_the_termi
         proc.wait()
         os.close(master)
         os.close(slave)
+
+
+def test_without_a_socket_a_later_change_of_size_still_reaches_the_harness(short_dir):
+    """As in a shell session NotesGraph started, whose pane is resized while `wf ai` runs in it."""
+    import fcntl
+    import pty
+    import select
+    import shlex
+    import termios
+
+    def size(fd, rows, cols):
+        fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
+
+    fake = short_dir / "claude"
+    fake.write_text("#!/bin/bash\ntrap 'stty size' WINCH\nstty size\nwhile :; do sleep 0.1; done\n")
+    fake.chmod(0o755)
+    command = shlex.split(claude_command(short_dir / "t.txt"))
+    env = {**os.environ, "PATH": f"{short_dir}:{os.environ['PATH']}",
+           "PYTHONPATH": str(Path(__file__).resolve().parents[1])}
+    pid, master = pty.fork()
+    if pid == 0:
+        os.execvpe(command[0], command, env)
+    seen = b""
+
+    def until(text):
+        nonlocal seen
+        deadline = time.time() + 10
+        while text not in seen:
+            assert time.time() < deadline, seen
+            if select.select([master], [], [], 0.2)[0]:
+                seen += os.read(master, 4096)
+
+    try:
+        size(master, 43, 161)
+        until(b"43 161")
+        size(master, 41, 112)
+        until(b"41 112")
+    finally:
+        os.kill(pid, 9)
+        os.close(master)
+        os.waitpid(pid, 0)

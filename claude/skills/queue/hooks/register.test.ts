@@ -4,13 +4,21 @@ type Status = 'busy' | 'idle'
 
 // Stands for the engine beneath the mod: its state, and the prompts it was handed.
 function engine(on: any, first: Status, submit: () => unknown = () => undefined) {
-  const world = { status: first, prompts: [] as any[], line: undefined as string | undefined }
+  const world = { status: first, prompts: [] as any[], commands: [] as any[], toasts: [] as string[], line: undefined as string | undefined }
   on('session.info', () => ({ value: { transcriptPath: '', state: { status: world.status } } }))
   on('session.state', (_: unknown, e: any) => ({ status: e.status }))
   on('turn.complete', (_: unknown, e: any) => ({ text: e.answer }))
   on('ui.status', (_: unknown, e: any) => {
     world.line = e.text
     return { value: undefined }
+  })
+  on('ui.toast', (_: unknown, e: any) => {
+    world.toasts.push(e.text)
+    return { value: undefined }
+  })
+  on('command.run', (_: unknown, e: any) => {
+    world.commands.push([e.command, e.args])
+    return { text: '' }
   })
   on('prompt.submit', (_: unknown, e: any) => {
     world.prompts.push(e.text)
@@ -108,4 +116,22 @@ test('a prompt another hook drops goes back to the front, paused', async ($, on)
 
   expect(await run($)).toBe('1. a\n2. b')
   expect(world.line).toContain('paused')
+  expect(world.toasts[0]).toContain('Could not start "a": no')
+})
+
+test('a queued slash command runs as a command, and the queue goes on after it', async ($, on) => {
+  const world = engine(on, 'busy')
+  const clock = mock.clock(on)
+  await run($, '/plan a command-line Gale')
+  await run($, '/tmp/x.log has an error')
+
+  await endTurn($)
+  await clock.settle()
+  expect(world.commands).toEqual([['plan', 'a command-line Gale']])
+  expect(world.prompts).toEqual([])
+
+  await endTurn($)
+  await clock.settle()
+  expect(world.prompts).toEqual(['Task: /tmp/x.log has an error'])
+  expect(await run($)).toContain('The queue is empty.')
 })
