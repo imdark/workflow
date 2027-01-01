@@ -1111,14 +1111,32 @@ def _left_branch(job_dir: Path) -> Optional[str]:
         return None
 
 
-def _drop_worktree_if_empty(job_dir: Path) -> None:
+# A file in the folder of the job whose worktree it is, for each run that works
+# there or will again: the job itself and its follow-ups, until they end. A
+# suspended or interrupted run's stays, with no process there to show it.
+IN_USE = "in-use-by-"
+
+
+def _use_worktree(tree_dir: Path, job_dir: Path) -> None:
+    (tree_dir / f"{IN_USE}{job_dir.name}").touch()
+
+
+def _leave_worktree(tree_dir: Path, job_dir: Path) -> None:
+    (tree_dir / f"{IN_USE}{job_dir.name}").unlink(missing_ok=True)
+
+
+def _drop_worktree_if_empty(job_dir: Path, by: Optional[Path] = None) -> None:
     """Remove a job's worktree unless removing it would lose work.
 
-    It stays when it has uncommitted changes, or commits on a detached HEAD
-    that no branch holds; commits on a branch outlive the worktree.
+    `by` is the run that is over with it (default: the job itself). The
+    worktree stays while another run uses it, when it has uncommitted changes,
+    or commits on a detached HEAD that no branch holds; commits on a branch
+    outlive the worktree. Called with _SETUP_LOCK held, so no run is starting
+    in it meanwhile.
     """
+    _leave_worktree(job_dir, by or job_dir)
     tree = job_dir / "repo"
-    if not tree.exists():
+    if not tree.exists() or any(job_dir.glob(f"{IN_USE}*")):
         return
     status = _git("-C", str(tree), "status", "--porcelain")
     if status.returncode != 0 or status.stdout.strip():
@@ -1440,12 +1458,14 @@ def discard_suspended(job_dir: Path, status: str) -> None:
     except (OSError, ValueError):
         spec = {}
     _end_suspended(job_dir)
+    followed = spec.get("followsUp")
+    tree_dir = JOB_ROOT / followed if followed else job_dir
     if status == "moved":
+        _leave_worktree(tree_dir, job_dir)
         return
     with _SETUP_LOCK:
         if spec.get("provider") == CLAUDE_CODE_MODEL:
-            followed = spec.get("followsUp")
-            _drop_worktree_if_empty(JOB_ROOT / followed if followed else job_dir)
+            _drop_worktree_if_empty(tree_dir, job_dir)
         elif spec.get("provider") == WORKFLOW_MODEL and spec.get("cwd") not in (None, str(job_dir)):
             _drop_task_worktree(Path(spec["cwd"]))
     if status != "error":
@@ -1681,6 +1701,8 @@ def run_job(job: Job, config: Optional[dict] = None, timeout: Optional[int] = No
             from workflow.session import task_branch_name
             # So `wf start` sees this repo is busy, as it does for `wf ai`.
             create_ai_pid_file(repo_path, issue.key, task_branch_name(issue))
+        if job.model == CLAUDE_CODE_MODEL:
+            _use_worktree(tree_dir, job_dir)
     if saved:
         _let_through(job_dir, saved, answer)
         # cmd.json has it from here, and its presence says "suspended".
@@ -1691,6 +1713,8 @@ def run_job(job: Job, config: Optional[dict] = None, timeout: Optional[int] = No
         return _watch(job, job_dir, timeout, on_tick, use_tmux, tick_seconds)
     except JobCancelled as stopped:
         kept = stopped.moving
+        if kept:
+            _leave_worktree(tree_dir, job_dir)
         if suspend.read_suspended(job_dir):
             _end_suspended(job_dir)
         raise
@@ -1703,7 +1727,7 @@ def run_job(job: Job, config: Optional[dict] = None, timeout: Optional[int] = No
         (job_dir / suspend.GRANTED_FILE).unlink(missing_ok=True)
         with _SETUP_LOCK:
             if job.model == CLAUDE_CODE_MODEL and not kept:
-                _drop_worktree_if_empty(tree_dir)
+                _drop_worktree_if_empty(tree_dir, job_dir)
             if issue is not None:
                 _save_session(issue, job_dir, workdir)
             if repo_path:

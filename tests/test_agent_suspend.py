@@ -595,6 +595,65 @@ def test_stopped_runs_are_swept_and_the_rest_left(tmp_path, monkeypatch):
         "waits", "answered", "here", "other"}
 
 
+# --- a worktree several runs use -----------------------------------------------------------
+
+def worktree_of(tmp_path, job_id):
+    """A clean worktree that `job_id` left, off the checkout `device` made."""
+    tree = tmp_path / "jobs" / job_id / "repo"
+    tree.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "-C", str(tmp_path / "checkout"), "worktree", "add", "-q", "--detach",
+                    str(tree), "HEAD"], check=True)
+    return tree
+
+
+def suspended_follow_up(tmp_path, job_id, of):
+    job_dir = leave_suspended(tmp_path / "jobs", job_id)
+    (job_dir / "cmd.json").write_text(json.dumps({
+        "provider": "claude-code", "followsUp": of, "cwd": str(tmp_path / "jobs" / of / "repo")}))
+    jobs._use_worktree(tmp_path / "jobs" / of, job_dir)
+    return job_dir
+
+
+def test_a_dropped_run_leaves_the_worktree_to_the_follow_up_at_work_in_it(
+        device, tmp_path, monkeypatch):
+    run, _, _ = device
+    tree = worktree_of(tmp_path, "first")
+    suspended_follow_up(tmp_path, "waits", of="first")
+    swept, after = [], []
+
+    def watch(job, job_dir, *args):
+        server = Server()
+        server.get_job = lambda job_id: {"status": "cancelled"}
+        swept.append(jobs.sweep_suspended(server, lambda job_id: job_id == "job1"))
+        after.append(tree.exists())
+        return {"result": "ok", "steps": 1, "session": None}
+    monkeypatch.setattr(jobs, "_watch", watch)
+    run(Server(), continues="first")
+    assert (swept, after) == ([1], [True])
+    assert not tree.exists(), "the last one out takes it away"
+
+
+def test_a_follow_up_that_ends_leaves_the_worktree_to_a_suspended_one(
+        device, tmp_path, monkeypatch):
+    run, _, _ = device
+    tree = worktree_of(tmp_path, "first")
+    waits = suspended_follow_up(tmp_path, "waits", of="first")
+    monkeypatch.setattr(jobs, "_watch", lambda *a: {"result": "ok", "steps": 1, "session": None})
+    run(Server(), continues="first")
+    assert tree.exists()
+    jobs.discard_suspended(waits, "cancelled")
+    assert not tree.exists()
+
+
+def test_a_run_that_moved_away_no_longer_holds_the_worktree(device, tmp_path):
+    tree = worktree_of(tmp_path, "first")
+    moved, waits = (suspended_follow_up(tmp_path, name, of="first") for name in ("moved", "waits"))
+    jobs.discard_suspended(moved, "moved")
+    assert tree.exists()
+    jobs.discard_suspended(waits, "cancelled")
+    assert not tree.exists()
+
+
 def test_a_server_that_cannot_be_reached_sweeps_nothing(tmp_path, monkeypatch):
     monkeypatch.setattr(jobs, "JOB_ROOT", tmp_path)
     job_dir = leave_suspended(tmp_path, "job1")
