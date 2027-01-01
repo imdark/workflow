@@ -49,21 +49,76 @@ A skill SHALL be written to `<dir>/<name>/SKILL.md`, in UTF-8, making the folder
 
 ### Requirement: The file holds a header, where it came from, and the note's text
 
-The file SHALL be, in order: a `---` line, `name: <name>`, `description: <description>`, a `---` line, the comment `<!-- From the NotesGraph note "<title>" (<docId>). Edit the note, then run `wf skill from-notes`; edits here are overwritten. -->`, an empty line, and the note's markdown without white space at its ends and without its "Edited via MCP" stamp, ending with one new line.
+The file SHALL be, in order: a `---` line, `name`, `description`, `when_to_use` and `paths` when the note gives them, a `---` line, the comment `<!-- From the NotesGraph note "<title>" (<docId>). Edit the note, then run `wf skill from-notes`; edits here are overwritten. -->`, an empty line, and the note's text, ending with one new line.
 
 #### Scenario: a deploy runbook
 
 - **WHEN** the note "Skill: Deploy to prod" with id `d-deploy` is written
 - **THEN** the header is `name: deploy-to-prod` and a `description:` line, the text after it starts `<!-- From the NotesGraph note "Skill: Deploy to prod" (d-deploy).`, and the file ends with the note's last line
 
-### Requirement: The description is the note's first paragraph of prose
+### Requirement: The note's text is written without what is not its own
 
-The description SHALL be the first block of the note, blocks being separated by empty lines, that does not start with `#`, three backticks, `---`, `|` or `<!--`, with its white space made single spaces and a leading `- `, `* ` or `> ` taken off. A `<…>` that holds 1 to 41 characters, the first a letter, digit or `_` and none of them `<` or `>`, SHALL be written `[…]`. A note with no such block SHALL get its own title as the description.
+The text SHALL be the note's markdown without the lines taken for the header, without white space at its ends and without its "Edited via MCP" stamp, its line ends written as `\n`.
+
+#### Scenario: a line taken for the header
+
+- **WHEN** the note is "Paths: src/**", an empty line and "Run it."
+- **THEN** the text is "Run it."
+
+### Requirement: Description, When to use and Paths lines set the header
+
+A `Description:` line SHALL give the description in place of the first paragraph, a `When to use:` line SHALL become `when_to_use` in double quotes, and a `Paths:` line SHALL become `paths`, a list of its globs in double quotes, split at the commas outside braces and without backticks. `allowed-tools` SHALL NOT be written. NotesGraph's own exporter reads the same lines (`notes-graph: agents/skill-library`).
+
+#### Scenario: Paths and When to use lines
+
+- **WHEN** the note starts with "Paths: `db/**/*.sql`, src/*.{ts,tsx}" and "**When to use:** any schema change.", then the paragraph "Write the migration first."
+- **THEN** the header has `when_to_use: "any schema change."` and `paths: ["db/**/*.sql", "src/*.{ts,tsx}"]`, the description is "Write the migration first.", and neither line is in the text
+
+#### Scenario: a Description line
+
+- **WHEN** the note holds "Some words." and then "**Description:** Use for <name>."
+- **THEN** the description is "Use for [name]." and the text no longer holds that line
+
+#### Scenario: an Allowed-tools line
+
+- **WHEN** the note holds "Allowed-tools: Bash(rm:*)"
+- **THEN** the header has only `name` and `description`, and the line stays in the text
+
+### Requirement: A header line is the first one outside code that gives a value
+
+The label SHALL match in any case, bold or not. The first such line outside a code fence that gives a value SHALL count and SHALL leave the note's text. A line with nothing after its label, or a `Paths:` line with white space inside an entry, SHALL stay as text.
+
+#### Scenario: a Paths line that is prose
+
+- **WHEN** the note holds "Paths: see the table below."
+- **THEN** the header has no `paths` and the line stays in the text
+
+#### Scenario: lines in a code fence
+
+- **WHEN** `paths: src/**` stands only inside a code fence
+- **THEN** the header has no `paths` and the fence is unchanged
+
+### Requirement: The description and when_to_use share 1,536 characters
+
+When the description and the `When to use:` text together pass 1,536 characters, `when_to_use` SHALL be cut at a word and end with `…`, so that the two hold at most 1,536.
+
+#### Scenario: a long When to use line
+
+- **WHEN** the first paragraph is 400 words of "word" and the `When to use:` line 400 words of "case"
+- **THEN** `when_to_use` ends with `case…` and the two hold at most 1,536 characters
+
+### Requirement: Without a Description line, the description is the first paragraph of prose
+
+Without a `Description:` line, the description SHALL be the first block of the note left once the header's lines are out, blocks being separated by empty lines, that does not start with `#`, three backticks, `---`, `|` or `<!--`, with its white space made single spaces and a leading `- `, `* ` or `> ` taken off. A note with no such block SHALL get its own title as the description.
 
 #### Scenario: a heading before the prose
 
 - **WHEN** the note starts with `# Deploying to prod` and then the paragraph "Deploy the notes app to production: build, push, verify. Never on a Friday."
 - **THEN** the description is that paragraph
+
+### Requirement: The header's texts are plain, with placeholders in square brackets
+
+In the description and `when_to_use`, a `<…>` that holds 1 to 41 characters, the first a letter, digit or `_` and none of them `<` or `>`, SHALL be written `[…]`. The text of a `Description:` or `When to use:` line SHALL also lose its inline markdown: links and images keep their label, and emphasis and code marks go.
 
 #### Scenario: placeholders
 
