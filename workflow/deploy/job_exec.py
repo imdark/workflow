@@ -44,7 +44,7 @@ from workflow.deploy.api_key import (
 from workflow.deploy.profile_automation import (SECRET_ENV, TOOLS_FILE, handed_over,
                                                 kill_running, retarget_tools, run_steps,
                                                 write_private)
-from workflow.deploy import plan_work, push_guard
+from workflow.deploy import loop_gate, plan_work, push_guard
 from workflow.deploy.run_changes import ChangeRecorder, git_changes
 
 # How long a finished session stays open for someone to read. The runner
@@ -368,6 +368,8 @@ def run(job_dir: Path, out: TextIO = sys.stdout) -> int:
             moved = handed_over(job_dir).get("cwd")
             if moved and moved != cwd:
                 retarget_tools(job_dir, moved)
+                if spec.get("claude"):
+                    loop_gate.works_in(job_dir, Path(moved))
             cwd = moved or cwd
             Path(cwd).mkdir(parents=True, exist_ok=True)
             narrator.recorder = ChangeRecorder(cwd)
