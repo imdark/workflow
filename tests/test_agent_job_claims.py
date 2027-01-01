@@ -337,7 +337,7 @@ def test_the_agent_is_stopped_and_its_files_stay(
         return report(job_id, **fields)
     server.report = lose_it_once_working
 
-    assert serve(server, "laptop", once=True, on_event=events) == 0
+    assert serve(server, "laptop", once=True, config={}, on_event=events) == 0
     assert events.seen == ["claimed", "lost"]
     assert (job_root / "job1" / "stopped").exists(), "the agent's process was ended"
     assert (workdir / "work.txt").read_text() == "half"
