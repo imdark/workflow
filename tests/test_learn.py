@@ -425,3 +425,193 @@ def test_render_note_shows_the_scope():
     ])
     assert "- [ ] **L-1** · Agent rules (For project: notes-graph): Do X" in note
     assert "- [X] L-2 · accepted 2026-11-02 (For tag: mobile): Do Y" in note
+
+
+# --- names that do not exist, repeated failures, time lost ----------------------
+
+class Timed(Run):
+    """A run whose turns have times: `at` a call, `took` until its result."""
+
+    def call(self, tool, args, result="ok", error=False, at=0, took=0):
+        super().call(tool, args, result, error)
+        self.turns[-2].ts, self.turns[-1].ts = 1000 + at, 1000 + at + took
+        return self
+
+    def say(self, text, role="assistant", at=0):
+        self.turns.append(Turn(self.sid, len(self.turns), role, text, ts=1000 + at))
+        return self
+
+
+def _found(*runs):
+    return learn.detect([learn.scan_session(r.sid, r.turns) for r in runs])
+
+
+NOT_A_FUNCTION = "Exit code 1\nTypeError: docs.fetchAll is not a function"
+
+
+@pytest.mark.parametrize("tool, error, summary", [
+    ("Grepp", "<tool_use_error>Error: No such tool available: Grepp.</tool_use_error>",
+     "The tool Grepp does not exist: called 2 times in 2 runs"),
+    ("Read", "InputValidationError: An unexpected parameter `lines` was provided",
+     "Read was given lines, which does not exist, 2 times in 2 runs"),
+    ("Bash", "Exit code 2\nusage: x\nx: error: unrecognized arguments: --fast",
+     "Bash was given --fast, which does not exist, 2 times in 2 runs"),
+    ("Bash", "Exit code 2\nError: No such option: --scan-only",
+     "Bash was given --scan-only, which does not exist, 2 times in 2 runs"),
+    ("Bash", NOT_A_FUNCTION, "Bash was given docs.fetchAll, which does not exist, 2 times in 2 runs"),
+    ("Bash", "Traceback (most recent call last):\n  File x\nAttributeError: 'Store' object has no attribute 'get_all'",
+     "Bash was given get_all, which does not exist, 2 times in 2 runs"),
+])
+def test_a_name_that_does_not_exist_is_an_invented_api(tool, error, summary):
+    runs = [Run(sid).call(tool, {"command": f"try {sid}"}, error, error=True) for sid in "ab"]
+    assert [(f.kind, f.summary) for f in _found(*runs)] == [("invented_api", summary)]
+    assert _found(runs[0]) == []
+
+
+@pytest.mark.parametrize("error", [
+    "Exit code 127\nzsh: command not found: adb",
+    "Traceback (most recent call last):\nAttributeError: 'NoneType' object has no attribute 'get'",
+    "src/a.ts(3,5): error TS2349: x.fetchAll is not a function",
+    'a.py:3: error: "Store" has no attribute "get_all"  [attr-defined]',
+])
+def test_what_is_not_an_invented_name(error):
+    assert _found(*[Run(sid).call("Bash", {"command": sid}, error, error=True) for sid in "ab"]) == []
+
+
+def test_an_invented_name_is_not_reported_again_as_another_kind():
+    """Three identical calls in each of three runs: stuck, recurring and
+    repeated too, were the name not reported first."""
+    runs = []
+    for sid in "abc":
+        runs.append(Run(sid))
+        for _ in range(3):
+            runs[-1].call("Bash", {"command": "node x.js"}, NOT_A_FUNCTION, error=True)
+    assert [(f.kind, f.count) for f in _found(*runs)] == [("invented_api", 9)]
+
+
+def _fail(run, command="make"):
+    return run.call("Bash", {"command": command}, "Exit code 2\nmake: no rule", error=True)
+
+
+def test_the_same_call_failing_twice_is_a_repeated_failure():
+    found = _found(_fail(_fail(Run("a"))))
+    assert [f.kind for f in found] == ["repeated_failure"]
+    assert found[0].summary == ("The same Bash call failed 2 times in one run, "
+                                "nothing changed in between, with: make: no rule")
+    assert found[0].examples == ["make"]
+    assert _found(_fail(_fail(Run("a")), "make all")) == []
+
+
+def test_looking_around_does_not_excuse_a_repeated_failure():
+    run = _fail(Run("a")).call("Read", {"file_path": "/f"}).call("mcp__notesgraph__read_document", {"docId": "d"})
+    run.turns.append(Turn("a", len(run.turns), "user", "<system-reminder>a reminder</system-reminder>"))
+    assert [f.kind for f in _found(_fail(run))] == ["repeated_failure"]
+
+
+@pytest.mark.parametrize("change", [
+    lambda r: r.call("Edit", {"file_path": "/f"}),
+    lambda r: r.call("Bash", {"command": "npm install"}),
+    lambda r: r.call("mcp__run__ask_user", {"question": "Is it up?"}),
+    lambda r: r.turns.append(Turn("a", len(r.turns), "user", "I fixed it, try again")),
+])
+def test_a_change_in_between_makes_it_a_fair_retry(change):
+    run = _fail(Run("a"))
+    change(run)
+    assert _found(_fail(run)) == []
+
+
+def test_a_stuck_failure_is_not_also_a_repeated_one():
+    assert [f.kind for f in _found(_fail(_fail(_fail(Run("a")))))] == ["stuck"]
+
+
+def test_a_call_stored_twice_counts_once():
+    """The proxy can keep one call under two spellings with the same id."""
+    run = _fail(Run("a"))
+    first = run.turns[0]
+    run.turns.insert(1, Turn("a", 1, "tool_call", first.content + " ", tool_name="Bash",
+                             tool_call_id=first.tool_call_id))
+    read = Run("b").call("Read", {"file_path": "/f"}).call("Read", {"file_path": "/f"})
+    read.turns.insert(1, read.turns[0])
+    assert _found(run, read) == []
+
+
+def _stuck(sid, tool, took, start=0):
+    """Three failures, each `took` seconds up to the run's next step."""
+    run = Timed(sid)
+    for i in range(3):
+        run.call(tool, {"command": str(i)}, "Error: boom", error=True, at=start + i * took, took=took / 2)
+    return run.say("next", at=start + 3 * took)
+
+
+def test_findings_are_sorted_by_time_then_runs_then_count():
+    cheap = [_stuck(sid, "Cheap", 1) for sid in "abc"]
+    dear = _stuck("d", "Dear", 100)
+    found = _found(*cheap, dear)
+    assert [(f.summary.split()[0], f.lost_seconds) for f in found] == [("Dear", 300), ("Cheap", 9)]
+    assert [learn.lost_text(f) for f in found] == ["5 min lost", "9 s lost"]
+    # The same time: more runs first.
+    level = _found(_stuck("d", "One", 3), *[_stuck(sid, "Three", 1) for sid in "abc"])
+    assert [f.summary.split()[0] for f in level] == ["Three", "One"]
+
+
+def test_the_time_to_act_on_an_error_counts_with_the_call():
+    run = Timed("a").call("Bash", {"command": "x"}, "Error: boom", error=True, at=0, took=2).say("hm", at=10)
+    call = learn.scan_session("a", run.turns)["errors"][0].call
+    assert call.span == (1000, 1010) and call.wait == (1000, 1002)
+
+
+def test_parallel_calls_count_their_time_once():
+    run = Timed("a")
+    calls = [Timed("a").call("Bash", {"command": str(i)}, "Error: boom", error=True, at=0, took=60).turns
+             for i in range(3)]
+    for i, turns in enumerate(calls):
+        for t in turns:
+            t.tool_call_id = f"p{i}"
+    run.turns = [t[0] for t in calls] + [t[1] for t in calls]
+    assert _found(run)[0].lost_seconds == 60
+
+
+def test_one_call_costs_at_most_fifteen_minutes():
+    """A laptop asleep overnight is not eight hours lost."""
+    assert _found(_stuck("a", "Bash", 8 * 3600))[0].lost_seconds == 3 * 15 * 60
+
+
+def test_only_the_repeats_cost_time():
+    reads, fails = Timed("a"), Timed("b")
+    for i, took in enumerate((100, 5, 5)):
+        reads.call("Read", {"file_path": "/f"}, at=i * 200, took=took)
+        reads.say("ok", at=i * 200 + took)
+    for i, took in enumerate((100, 7)):
+        fails.call("Bash", {"command": "make"}, "Error: boom", error=True, at=i * 200, took=took)
+        fails.say("ok", at=i * 200 + took)
+    assert {f.kind: f.lost_seconds for f in _found(reads, fails)} == {"reread": 10, "repeated_failure": 7}
+
+
+def test_a_question_costs_the_wait_for_its_answer():
+    asked = {"question": "Which branch should this go to?"}
+    a = Timed("a").call("mcp__run__ask_user", asked, at=0, took=120).say("thanks", at=500)
+    b = Timed("b").call("mcp__run__ask_user", asked)  # from history: no time of its own
+    found = _found(a, b)
+    assert (found[0].lost_seconds, found[0].timed_runs) == (120, 1)
+    assert learn.lost_text(found[0]) == "2 min lost in 1 of 2 runs"
+
+
+def test_findings_with_no_times_go_last_and_say_so():
+    untimed = []
+    for sid in "abc":
+        run = Timed(sid)
+        for i in range(3):
+            run.call("Untimed", {"command": str(i)}, "Error: boom", error=True)
+        untimed.append(run)
+    found = _found(*untimed, _stuck("d", "Quick", 0.1))
+    assert [f.summary.split()[0] for f in found] == ["Quick", "Untimed"]
+    assert found[1].lost_seconds is None and learn.lost_text(found[1]) == "not timed"
+
+
+def test_a_dry_run_prints_each_finding_with_its_time(store, tmp_path):
+    run = _stuck("a", "Bash", 100)
+    _save(store, run)
+    said = []
+    assert learn.run_learn(store, {}, 14, True, echo=said.append, ledger_path=tmp_path / "p.json") == 0
+    assert "1 findings" in said[0] and said[1].endswith("with: Error: boom  [5 min lost]")
+    assert not (tmp_path / "p.json").exists()

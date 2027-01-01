@@ -4,14 +4,21 @@ The first step of the self-improving harness (see the NotesGraph note
 "Self-improving harness research (2026-11-01)"). The loop is:
 
 1. **Detect**, with no model: plain counting over the sessions the proxy
-   captured (`~/.wf/conversations.db`). Four detectors, after Hermes's
+   captured (`~/.wf/conversations.db`). Six detectors, after Hermes's
    triggers and the retro/Headroom loop detectors:
    * `stuck`: the same tool failing with the same error 3+ times in one run;
    * `recurring_error`: the same error showing up in 3+ different runs;
    * `repeated_question`: the same `ask_user` question asked in 2+ runs, a
      fact that should have been written down after the first answer;
    * `reread`: the same file, note or page read 3+ times in one run with no
-     write to it in between.
+     write to it in between;
+   * `invented_api`: a tool, option, argument or method that does not exist,
+     called 2+ times;
+   * `repeated_failure`: the very same call failing 2+ times in one run with
+     nothing changed in between.
+   Findings are sorted by the time they cost. The last two detectors and the
+   sorting are also in NotesGraph's nightly template (LEARN_FROM_RUNS_TEMPLATE
+   in notes-graph's nightly-templates.ts): change both.
 2. **Propose**: one model call turns the findings into at most 10 small
    deltas (a line for the Agent rules, a skill, a memory fact), each quoting
    its evidence. Small deltas rather than rewrites, as ACE recommends, so
@@ -44,6 +51,15 @@ STUCK_MIN = 3
 RECURRING_MIN_SESSIONS = 3
 QUESTION_MIN_SESSIONS = 2
 REREAD_MIN = 3
+INVENTED_MIN = 2
+REPEATED_MIN = 2
+# The most one call or wait can cost, in seconds: a laptop asleep or a person
+# away would otherwise top the list.
+MAX_LOST = 15 * 60
+# A result stored this soon after its call (seconds) was not waited for: the
+# proxy first saw both in one request's history and stamped them together.
+# On 32,000 captured calls the gap was under 0.5 ms or over 10 ms.
+STAMPED_TOGETHER = 0.002
 MAX_PROPOSALS = 10
 # Word overlap at which a proposal counts as one already in the ledger,
 # reworded. Looser than for questions: a rule is short, so one changed word
@@ -77,6 +93,30 @@ WRITE_TARGETS = {
     "mcp__notesgraph__update_block": "docId",
 }
 ASK_TOOLS = ("mcp__run__ask_user", "AskUserQuestion")
+# Calls that change nothing: a failed call sent again after one of these is
+# still the same call in the same state.
+LOOKS_ONLY_RE = re.compile(
+    r"(?:Read|Grep|Glob|ToolSearch|WebFetch|WebSearch"
+    r"|mcp__\w+?__(?:read|search|list|get|keyword_search|semantic_search|doc_outline)\w*)")
+
+# How tools, command lines and languages say a name does not exist; each
+# captures the name. "command not found" is not here: that is a missing install.
+_Q = "[\"'`‘’“”]"
+INVENTED_RES = [re.compile(p, re.I) for p in (
+    r"No such tool available: ([\w.-]+)",
+    r"(?:unexpected parameter|unknown (?:argument|parameter|option|flag|command|subcommand)"
+    r"|unrecognized (?:option|arguments?|subcommand)|no such (?:option|command)|unexpected argument"
+    r"|got an unexpected keyword argument|Unrecognized key(?:\(s\))?(?: in object)?)s?:? "
+    + _Q + r"?(-{0,2}[A-Za-z][\w.-]*)",
+    r"(?:illegal|invalid) option -- " + _Q + r"?(\w[\w-]*)",
+    r"([\w$]+(?:\(\.\.\.\))?(?:\.[\w$]+(?:\(\.\.\.\))?)*) is not a function",
+    r"(?<!NoneType" + _Q + r" object )has no attribute " + _Q + r"([\w.]+)",
+    r"cannot import name " + _Q + r"([\w.]+)",
+    r"does not provide an export named " + _Q + r"([\w$]+)",
+    r"Cannot query field " + _Q + r"(\w+)",
+)]
+# A type checker (tsc, mypy) found the name before it cost a run.
+TYPE_CHECK_RE = re.compile(r"\berror TS\d+:|: error: .*\[[a-z]+(?:-[a-z]+)*\]")
 
 
 @dataclass
@@ -89,6 +129,10 @@ class Finding:
     sessions: list = field(default_factory=list)
     examples: list = field(default_factory=list)
     untrusted: bool = False
+    # Seconds the pattern cost in the runs that could be timed; None when
+    # none could.
+    lost_seconds: Optional[float] = None
+    timed_runs: int = 0
 
     @property
     def id(self) -> str:
@@ -124,12 +168,11 @@ def _is_error(turn) -> bool:
     return bool(FAIL_START_RE.match(content[:400]))
 
 
-def error_signature(text: str) -> str:
-    """The error's first telling line, with the parts that vary taken out.
+def _error_lines(text: str) -> list:
+    """The error's lines, the telling one first.
 
     "Exit code 1" says nothing on its own, so it is skipped for the line
-    after it. Numbers, hex ids, paths and quoted values become placeholders
-    so two runs failing the same way produce the same signature.
+    after it.
     """
     text = re.sub(r"</?tool_use_error>", "", text or "")
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
@@ -137,6 +180,14 @@ def error_signature(text: str) -> str:
     # A Python traceback's telling line is its last one.
     if lines and lines[0].startswith("Traceback"):
         lines = lines[-1:]
+    return lines
+
+
+def error_signature(text: str) -> str:
+    """The error's telling line, with the parts that vary taken out: numbers,
+    hex ids, paths and quoted values become placeholders, so two runs failing
+    the same way produce the same signature."""
+    lines = _error_lines(text)
     if not lines:
         return ""
     line = lines[0]
@@ -145,6 +196,22 @@ def error_signature(text: str) -> str:
     line = re.sub(r"\b[0-9a-f]{7,}\b", "<id>", line)
     line = re.sub(r"\d+", "<n>", line)
     return line[:140]
+
+
+def invented_name(text: str) -> str:
+    """The name an error says does not exist, or "" when it says no such thing.
+
+    Only the start of the error is looked at: further down is the output of
+    whatever ran, a test's own log for one.
+    """
+    text = "\n".join(_error_lines(text))[:400]
+    if TYPE_CHECK_RE.search(text):
+        return ""
+    for pattern in INVENTED_RES:
+        m = pattern.search(text)
+        if m:
+            return m.group(1).rstrip(".")
+    return ""
 
 
 def _question_words(text: str) -> frozenset:
@@ -161,33 +228,111 @@ def _short(text, n: int = 160) -> str:
     return text if len(text) <= n else text[: n - 1] + "…"
 
 
+@dataclass
+class Call:
+    """One tool call. `end` is when the run took its next step after the
+    result, so the time spent reading an error counts with the call."""
+
+    tool: str
+    args: dict
+    key: tuple
+    at: float
+    answered: Optional[float] = None
+    end: Optional[float] = None
+
+    def _span(self, until: Optional[float]) -> Optional[tuple]:
+        if not self.at or not self.answered or not until \
+                or self.answered - self.at < STAMPED_TOGETHER:
+            return None
+        return (self.at, min(until, self.at + MAX_LOST))
+
+    @property
+    def span(self) -> Optional[tuple]:
+        return self._span(self.end or self.answered)
+
+    @property
+    def wait(self) -> Optional[tuple]:
+        """Up to the result only: how long a question waited for its answer."""
+        return self._span(self.answered)
+
+
+@dataclass
+class Failure:
+    call: Call
+    sig: str
+    example: str
+    invented: str = ""
+
+    @property
+    def kind(self) -> tuple:
+        return (self.call.tool, self.sig)
+
+
 def scan_session(session_id: str, turns: list) -> dict:
     """What one run shows, for `detect` to combine across runs."""
-    calls = {}
-    untrusted = False
-    errors = []          # (tool, signature, example)
-    questions = []
+    calls = {}           # by call id
+    steps = []           # calls, in order
+    settled = []         # answered calls the run has not moved on from yet
+    errors = []
+    questions = []       # (question, call)
+    # Failures of each exact call since anything last changed, and each
+    # call's longest such row.
+    failing, rows = defaultdict(list), {}
     for turn in turns:
+        if turn.role in ("tool_call", "assistant"):
+            for call in settled:
+                call.end = turn.ts
+            settled = []
         if turn.role == "tool_call":
-            name = turn.tool_name or ""
-            args = _input(turn)
-            calls[turn.tool_call_id] = (name, args)
-            if name in UNTRUSTED_TOOLS or name.startswith(UNTRUSTED_PREFIXES):
-                untrusted = True
+            # The proxy can store one call twice, spelled differently.
+            if turn.tool_call_id and turn.tool_call_id in calls:
+                continue
+            name, args = turn.tool_name or "", _input(turn)
+            call = Call(name, args, (name, json.dumps(args, sort_keys=True) if args else turn.content), turn.ts)
+            calls[turn.tool_call_id] = call
+            steps.append(call)
             if name in ASK_TOOLS:
                 q = _question_of(args)
                 if q:
-                    questions.append(q)
-        elif turn.role == "tool_result" and _is_error(turn):
-            name, args = calls.get(turn.tool_call_id, (turn.tool_name or "?", {}))
+                    questions.append((q, call))
+        elif turn.role == "tool_result":
+            call = calls.get(turn.tool_call_id)
+            if call is None:
+                call = Call(turn.tool_name or "?", {}, (), 0)
+            call.answered = turn.ts
+            settled.append(call)
+            if not _is_error(turn):
+                if LOOKS_ONLY_RE.fullmatch(call.tool):
+                    failing.pop(call.key, None)
+                else:
+                    failing.clear()
+                continue
             sig = error_signature(turn.content)
-            if sig:
-                command = args.get("command")
-                example = _short(command if isinstance(command, str) and command
-                                 else json.dumps(args, default=str)[:200], 120)
-                errors.append((name, sig, example))
-    return {"session_id": session_id, "untrusted": untrusted, "errors": errors,
-            "reads": _peak_reads(turns), "questions": questions}
+            if not sig:
+                continue
+            command = call.args.get("command")
+            example = _short(command if isinstance(command, str) and command
+                             else json.dumps(call.args, default=str)[:200], 120)
+            failure = Failure(call, sig, example, invented_name(turn.content))
+            errors.append(failure)
+            if call.key:
+                row = failing[call.key]
+                row.append(failure)
+                if len(row) > len(rows.get(call.key, ())):
+                    rows[call.key] = list(row)
+        elif turn.role == "user" and _said_by_person(turn.content):
+            # They may have fixed what the call needs.
+            failing.clear()
+    reads, again = _peak_reads(steps)
+    untrusted = any(c.tool in UNTRUSTED_TOOLS or c.tool.startswith(UNTRUSTED_PREFIXES) for c in steps)
+    return {"session_id": session_id, "untrusted": untrusted, "errors": errors, "rows": rows,
+            "reads": reads, "again": again, "questions": questions}
+
+
+def _said_by_person(text: str) -> bool:
+    """Not a reminder the harness put between two calls."""
+    text = (text or "").strip()
+    return bool(text) and not text.startswith("<system-reminder>")
 
 
 def _question_of(args: dict) -> str:
@@ -199,106 +344,192 @@ def _question_of(args: dict) -> str:
     return q if isinstance(q, str) else ""
 
 
-def _peak_reads(turns: list) -> dict:
-    """Most reads of each target between writes to it. A write resets the
-    count (reading after an edit is expected), but the peak is kept so a
-    reset doesn't hide the reads before it."""
-    current, peak = defaultdict(int), defaultdict(int)
-    for turn in turns:
-        if turn.role != "tool_call":
-            continue
-        name, args = turn.tool_name or "", _input(turn)
+def _peak_reads(calls: list) -> tuple:
+    """Most reads of each (tool, target) between writes to it, and the calls
+    that read it again. A write resets the count (reading after an edit is
+    expected), but the peak is kept so a reset doesn't hide the reads before
+    it."""
+    current, peak = {}, defaultdict(int)
+    file_name = {}  # by key, worked out once: long runs read thousands of files
+    again = defaultdict(list)
+    for call in calls:
+        name, args = call.tool, call.args
         if name in READ_TARGETS and args.get(READ_TARGETS[name]):
             part = tuple((f, str(args[f])) for f in READ_PART_FIELDS if args.get(f) is not None)
-            key = (name, str(args[READ_TARGETS[name]]), part)
-            current[key] += 1
-            peak[key] = max(peak[key], current[key])
+            target = str(args[READ_TARGETS[name]])
+            key = (name, target, part)
+            current[key] = current.get(key, 0) + 1
+            file_name[key] = Path(target).name
+            # Parts of one target are counted apart but reported as the target.
+            peak[(name, target)] = max(peak[(name, target)], current[key])
+            if current[key] > 1:
+                again[(name, target)].append(call)
         elif name in WRITE_TARGETS and args.get(WRITE_TARGETS[name]):
             target = str(args[WRITE_TARGETS[name]])
             for key in [k for k in current if k[1] == target]:
-                current[key] = 0
+                del current[key]
         elif name == "Bash" and isinstance(args.get("command"), str):
             # A command may change any file it names (sed -i, a formatter):
             # reading that file again after it is not a re-read.
             command = args["command"]
-            for key in list(current):
-                if key[1] in command or Path(key[1]).name in command.split():
-                    current[key] = 0
-    # Parts of one target are counted apart but reported as the target.
-    out = {}
-    for (name, target, _), n in peak.items():
-        out[(name, target)] = max(out.get((name, target), 0), n)
-    return out
+            words = set(command.split())
+            for key in [k for k in current if k[1] in command or file_name[k] in words]:
+                del current[key]
+    return dict(peak), again
+
+
+# ── time lost ────────────────────────────────────────────────────────────────
+
+def _covered(spans: list) -> float:
+    """Seconds the spans cover together, so parallel calls count once."""
+    total, until = 0.0, float("-inf")
+    for start, end in sorted(spans):
+        total += max(0.0, end - max(start, until))
+        until = max(until, end)
+    return total
+
+
+class _Lost:
+    """The time one finding cost: spans per run, since runs overlap."""
+
+    def __init__(self):
+        self.spans = defaultdict(list)
+
+    def add(self, session_id: str, spans) -> None:
+        timed = [s for s in spans if s]
+        if timed:
+            self.spans[session_id] += timed
+
+    def fields(self) -> dict:
+        if not self.spans:
+            return {}
+        return {"lost_seconds": round(sum(_covered(s) for s in self.spans.values()), 1),
+                "timed_runs": len(self.spans)}
+
+
+def lost_text(finding: Finding) -> str:
+    """"4 min lost", "4 min lost in 2 of 3 runs" or "not timed"."""
+    if finding.lost_seconds is None:
+        return "not timed"
+    minutes = round(finding.lost_seconds / 60)
+    if finding.lost_seconds < 60:
+        spent = f"{round(finding.lost_seconds)} s"
+    else:
+        spent = f"{minutes} min" if minutes < 60 else f"{minutes // 60} h {minutes % 60} min"
+    runs = len(finding.sessions)
+    return f"{spent} lost" + (f" in {finding.timed_runs} of {runs} runs" if finding.timed_runs < runs else "")
+
+
+def _runs(sessions) -> str:
+    return "one run" if len(sessions) == 1 else f"{len(sessions)} runs"
+
+
+class _Seen:
+    """What the failures behind one finding add up to."""
+
+    def __init__(self):
+        self.sessions, self.examples, self.lost = set(), [], _Lost()
+        self.count = self.peak = 0
+
+    def add(self, session_id: str, failures: list, costly: Optional[list] = None) -> None:
+        """`costly`: the failures whose time counts, when not all of it does."""
+        self.sessions.add(session_id)
+        self.count += len(failures)
+        self.peak = max(self.peak, len(failures))
+        for f in failures:
+            if len(self.examples) < 3 and f.example not in self.examples:
+                self.examples.append(f.example)
+        self.lost.add(session_id, [f.call.span for f in (failures if costly is None else costly)])
 
 
 def detect(scans: list, limit: int = 25) -> list:
-    """Combine per-run scans into findings, most widespread first."""
+    """Combine per-run scans into findings, the ones that cost most first."""
     findings = []
     untrusted = {s["session_id"] for s in scans if s["untrusted"]}
 
-    by_sig = defaultdict(lambda: {"sessions": set(), "count": 0, "examples": []})
+    def report(kind: str, summary: str, seen: _Seen, count: int) -> None:
+        findings.append(Finding(kind, summary, count, sorted(seen.sessions), seen.examples,
+                                bool(seen.sessions & untrusted), **seen.lost.fields()))
+
+    # A name that does not exist is reported as that, whatever the wording of
+    # the error, and not again by the error it raised.
+    by_name = defaultdict(lambda: defaultdict(list))
+    for scan in scans:
+        for failure in scan["errors"]:
+            if failure.invented:
+                by_name[(failure.call.tool, failure.invented)][scan["session_id"]].append(failure)
+    reported = set()
+    for (tool, name), by_run in by_name.items():
+        seen = _Seen()
+        for sid, failures in by_run.items():
+            seen.add(sid, failures)
+        if seen.count < INVENTED_MIN:
+            continue
+        reported.update(id(f) for failures in by_run.values() for f in failures)
+        what = f"The tool {name} does not exist: called" if tool == name \
+            else f"{tool} was given {name}, which does not exist,"
+        report("invented_api", f"{what} {seen.count} times in {_runs(seen.sessions)}", seen, seen.count)
+
+    by_sig = defaultdict(_Seen)
     # Runs stuck on the same error are one finding, not one per run.
-    stuck = defaultdict(lambda: {"sessions": [], "peak": 0, "examples": []})
+    stuck = defaultdict(_Seen)
     for scan in scans:
         sid = scan["session_id"]
         per_run = defaultdict(list)
-        for tool, sig, example in scan["errors"]:
-            per_run[(tool, sig)].append(example)
-            entry = by_sig[(tool, sig)]
-            entry["sessions"].add(sid)
-            entry["count"] += 1
-            if len(entry["examples"]) < 3 and example not in entry["examples"]:
-                entry["examples"].append(example)
-        for key, examples in per_run.items():
-            if len(examples) >= STUCK_MIN:
-                entry = stuck[key]
-                entry["sessions"].append(sid)
-                entry["peak"] = max(entry["peak"], len(examples))
-                for ex in examples:
-                    if len(entry["examples"]) < 3 and ex not in entry["examples"]:
-                        entry["examples"].append(ex)
+        for failure in scan["errors"]:
+            if id(failure) not in reported:
+                per_run[failure.kind].append(failure)
+        for key, failures in per_run.items():
+            by_sig[key].add(sid, failures)
+            if len(failures) >= STUCK_MIN:
+                stuck[key].add(sid, failures)
         for (tool, target), n in scan["reads"].items():
             if n >= REREAD_MIN:
+                lost = _Lost()
+                lost.add(sid, [c.span for c in scan["again"][(tool, target)]])
                 findings.append(Finding(
                     "reread", f"{_short(target, 100)} read {n} times in one run ({tool}), no write in between",
-                    n, [sid], [], sid in untrusted))
+                    n, [sid], [], sid in untrusted, **lost.fields()))
 
-    for (tool, sig), entry in stuck.items():
-        runs = len(entry["sessions"])
-        where = "one run" if runs == 1 else f"{runs} runs"
-        findings.append(Finding(
-            "stuck", f"{tool} failed {STUCK_MIN}+ times (up to {entry['peak']}) in {where} with: {sig}",
-            entry["peak"], sorted(entry["sessions"]), entry["examples"],
-            any(s in untrusted for s in entry["sessions"])))
+    for (tool, sig), seen in stuck.items():
+        report("stuck", f"{tool} failed {STUCK_MIN}+ times (up to {seen.peak}) in {_runs(seen.sessions)} with: {sig}",
+               seen, seen.peak)
 
-    for (tool, sig), entry in by_sig.items():
+    for (tool, sig), seen in by_sig.items():
         # Already a stuck finding: the same evidence twice would crowd out others.
-        if (tool, sig) in stuck:
-            continue
-        if len(entry["sessions"]) >= RECURRING_MIN_SESSIONS:
-            sessions = sorted(entry["sessions"])
-            findings.append(Finding(
-                "recurring_error", f"{tool} failed in {len(sessions)} runs with: {sig}",
-                entry["count"], sessions, entry["examples"],
-                any(s in untrusted for s in sessions)))
+        if (tool, sig) not in stuck and len(seen.sessions) >= RECURRING_MIN_SESSIONS:
+            report("recurring_error", f"{tool} failed in {len(seen.sessions)} runs with: {sig}", seen, seen.count)
 
-    groups = []  # [words, question, set(sessions)]
+    repeated = {}  # call -> [its first failure, _Seen]
     for scan in scans:
-        for q in scan["questions"]:
+        for key, row in scan["rows"].items():
+            row = [f for f in row if id(f) not in reported and f.kind not in stuck]
+            if len(row) >= REPEATED_MIN:
+                # The first failure is how the run found out; the rest are the waste.
+                repeated.setdefault(key, [row[0], _Seen()])[1].add(scan["session_id"], row, costly=row[1:])
+    for first, seen in repeated.values():
+        report("repeated_failure", f"The same {first.call.tool} call failed {seen.count} times in "
+               f"{_runs(seen.sessions)}, nothing changed in between, with: {first.sig}", seen, seen.count)
+
+    groups = []  # [words, question, set(sessions), _Lost]
+    for scan in scans:
+        for q, call in scan["questions"]:
             words = _question_words(q)
-            for group in groups:
-                if _similar(group[0], words):
-                    group[2].add(scan["session_id"])
-                    break
-            else:
-                groups.append([words, q, {scan["session_id"]}])
-    for _, q, sessions in groups:
+            group = next((g for g in groups if _similar(g[0], words)), None)
+            if group is None:
+                group = [words, q, set(), _Lost()]
+                groups.append(group)
+            group[2].add(scan["session_id"])
+            group[3].add(scan["session_id"], [call.wait])
+    for _, q, sessions, lost in groups:
         if len(sessions) >= QUESTION_MIN_SESSIONS:
             findings.append(Finding(
                 "repeated_question", f"Asked the user in {len(sessions)} runs: {_short(q)}",
-                len(sessions), sorted(sessions), [], any(s in untrusted for s in sessions)))
+                len(sessions), sorted(sessions), [], bool(sessions & untrusted), **lost.fields()))
 
-    findings.sort(key=lambda f: (len(f.sessions), f.count), reverse=True)
+    # A finding that could not be timed goes after every one that could.
+    findings.sort(key=lambda f: (-1 if f.lost_seconds is None else f.lost_seconds, len(f.sessions), f.count),
+                  reverse=True)
     return findings[:limit]
 
 
@@ -322,8 +553,10 @@ def scan_store(store, days: int = 14, max_sessions: int = 200) -> list:
 PROPOSE_PROMPT = """\
 You are improving the harness an AI coding agent runs in. Below are patterns
 found by counting over its recent runs: tools failing the same way again and
-again, questions it asked the user more than once, things it re-read. Turn
-the ones worth fixing into at most {limit} small, concrete changes.
+again, names it called that do not exist, questions it asked the user more
+than once, things it re-read. The ones that cost the most time come first
+("lost_seconds"; null means it could not be timed). Turn the ones worth fixing
+into at most {limit} small, concrete changes.
 
 Each change is ONE of:
 * "agent_rules": one short line to add to the user's Agent rules note, which
@@ -628,7 +861,7 @@ def run_learn(store, config: dict, days: int, dry_run: bool, echo=print,
     findings = detect(scans)
     echo(f"🔎 Looked at {len(scans)} runs from the last {days} days: {len(findings)} findings")
     for f in findings:
-        echo(f"   {f.id} {f.kind:<17} {f.summary[:150]}" + ("  [read web content]" if f.untrusted else ""))
+        echo(f"   {f.id} {f.kind:<17} {f.summary[:150]}  [{lost_text(f)}]" + ("  [read web content]" if f.untrusted else ""))
     if dry_run or not findings:
         return 0
 

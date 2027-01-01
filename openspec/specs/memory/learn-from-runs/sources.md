@@ -2,7 +2,7 @@
 
 ## Code
 
-- `workflow/learn.py`: all of it: scanning a run (`scan_session`, `_is_error`, `error_signature`, `_peak_reads`), combining runs into findings (`detect`, `scan_store`), proposals (`propose`, `parse_scope`, `proposal_id`), the proposals file (`load_ledger`, `save_ledger`, `merge`, `decide`), the Agent rules text (`add_learned_rule`, `remove_learned_rule`), the note (`render_note`, `publish_note`), and the four commands (`run_learn`, `list_proposals`, `accept_proposal`, `reject_proposal`).
+- `workflow/learn.py`: all of it: scanning a run (`scan_session`, `_is_error`, `error_signature`, `invented_name`, `_peak_reads`), the time a call took (`Call`, `_covered`, `lost_text`), combining runs into findings (`detect`, `scan_store`), proposals (`propose`, `parse_scope`, `proposal_id`), the proposals file (`load_ledger`, `save_ledger`, `merge`, `decide`), the Agent rules text (`add_learned_rule`, `remove_learned_rule`), the note (`render_note`, `publish_note`), and the four commands (`run_learn`, `list_proposals`, `accept_proposal`, `reject_proposal`).
 - `workflow/cli.py`: the `wf learn run`, `list`, `accept` and `reject` commands and their options.
 - `workflow/rules_scope.py`: how a `For <kind>: <value>` heading is found and its value compared (`scope_sections`, `normalize`).
 - `workflow/deploy/notes.py`: the NotesGraph reader (`reader_from_config`) and writing a note by title (`upsert_note`).
@@ -12,7 +12,7 @@
 
 ## Tests
 
-- `tests/test_learn.py`: signatures, the four kinds of finding, the flag for web content, proposals and their scope, the proposals file, the note, adding and removing a learned rule, accept and reject.
+- `tests/test_learn.py`: signatures, the six kinds of finding, time lost and the order, the flag for web content, proposals and their scope, the proposals file, the note, adding and removing a learned rule, accept and reject.
 
 ## Related specs
 
@@ -22,17 +22,18 @@
 - `runner/agent-rules`: the Agent rules note that every run reads, and its scoped sections.
 - `notes/skills-from-notes`: `wf skill from-notes`, which an accepted skill proposal points to.
 - `notes/notes-cli`: the NotesGraph reader and its sign-in.
+- `notes-graph`: the nightly template "Learn from agent runs and conversations nightly" (`nightly-templates.ts`) has the same two detectors and the same order. A change to either belongs in both.
 - `notes-graph: agents/agent-memory-and-rules`: the Agent rules note on the NotesGraph side, and the tools `update_document`, `create_document` and `link_document` that wf calls.
 
 ## Requirements with no test
 
-- wf learn run looks at recently captured runs: the limit of 200 and the printed lines.
-- A dry run shows the findings and nothing else.
+- wf learn run looks at recently captured runs: the limit of 200 and the mark for web content.
+- The name is read from the start of the error: the 400 characters, commands, imports, exports and query fields.
 - A failed tool call is told from a successful one: the openers other than `command not found`.
 - Reading one thing three times with no write is a reread: `WebFetch` and the two NotesGraph reads.
 - A write to the target starts the count again: `Write`, `NotebookEdit` and the two NotesGraph updates.
 - Findings from runs that read outside content are flagged: `WebSearch` and the three name prefixes.
-- At most 25 findings are kept, the most widespread first.
+- At most 25 findings are kept, the costliest first: the limit of 25 and the id.
 - One model call turns findings into proposals: reading the rules from the note, the limit of 60 entries, and the model.
 - Only well-formed proposals that cite a finding are kept: the cuts at 600 and 300 characters and the limit of 10.
 - A proposal is recorded as pending with its evidence: the write to the file by `wf learn run`, and the printed lines.
