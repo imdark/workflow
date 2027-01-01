@@ -193,6 +193,11 @@ A plan step with no branch of its own that has code of earlier steps merged in S
 - **WHEN** a test passes after the first send-back and it stops with "VERDICT: PASS" again
 - **THEN** the run is done with that answer
 
+#### Scenario: started over on the merged work
+
+- **WHEN** such a step starts over in the worktree its first attempt left, where the code is already merged in, and passes it unchecked
+- **THEN** it is sent back and fails in the same way
+
 #### Scenario: the work is rejected
 
 - **WHEN** its answer quotes an earlier "VERDICT: PASS" and ends "VERDICT: FAIL"

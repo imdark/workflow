@@ -10,7 +10,7 @@
 - `workflow/deploy/query_log.py`: the query log: a row per lookup (`lookups_of`), what is taken out of its URLs (`_without_secrets`), the gaps (`open_gaps`), closing them (`close`), the text (`render`) and the upload (`save`).
 - `workflow/deploy/steer_hook.py`: the hook that calls the gate after each tool call and at the stop.
 - `workflow/deploy/agent_mcp.py`: the `query_log` tool.
-- `workflow/deploy/plan_work.py`: whether the work merged in for a plan step changed code (`merged_code`).
+- `workflow/deploy/plan_work.py`: whether the work merged in for a plan step changed code (`merged_code`), and where the merging began when the step starts over (`merge_start`).
 - `workflow/deploy/jobs.py`: fails a review that passed code unchecked (`_run_claimed`), sets the hooks up (`run_settings`), readies the state (`run_job`), adds what is left open to the result (`_with_left_over`), sends the log (`_send_query_log`), and the research prompt.
 
 ## Tests
