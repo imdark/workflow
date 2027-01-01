@@ -19,8 +19,9 @@ Files in <job-dir>:
                  "caffeinate"?: true to keep the Mac awake while it runs,
                      setup and teardown included,
                  "job"?: {...what the checkpoint manifest names it by},
-                 "suspend"?: {"afterMs", "url", "workspace"}: suspend it once
-                     a question has waited that long (see suspend),
+                 "suspend"?: {"afterMs", "url", "workspace", "attempt"}:
+                     suspend it once a question has waited that long (see
+                     suspend); `attempt` marks what this go leaves,
                  "before"?: {"steps", "costUsd", "tokens", "changes"} from
                      before it was suspended, added to what this go does,
                  "restarted"?: true when the go after the suspension was
@@ -555,6 +556,7 @@ def _leave_suspended(job_dir: Path, limit: dict, talk: "suspend.ClaudeTalk",
         marker.unlink(missing_ok=True)
     suspend.write_owner_only(job_dir / suspend.SUSPENDED_FILE, {
         "version": suspend.VERSION, "url": limit.get("url"), "workspace": limit.get("workspace"),
+        "attempt": limit.get("attempt"),
         "question": talk.question, "suspendedAt": time.time(),
         "before": {"steps": narrator.steps, "costUsd": narrator.cost, "tokens": narrator.tokens,
                    "changes": narrator.recorder.dump()}})

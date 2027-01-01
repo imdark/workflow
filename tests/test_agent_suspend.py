@@ -573,6 +573,21 @@ def test_a_cut_off_go_with_its_session_lost_starts_over_with_the_answer(device, 
     assert argvs[-1] == {"cap": 1.5, "resume": None}
 
 
+def test_what_an_older_go_leaves_as_it_is_replaced_does_not_suspend_this_one(
+        device, monkeypatch):
+    run, job_dir, _ = device
+    suspended_once(run)
+    older = (job_dir / suspend.SUSPENDED_FILE).read_text()
+    launch = jobs._launch
+
+    def launch_over(job_dir, session):
+        (job_dir / suspend.SUSPENDED_FILE).write_text(older)
+        return launch(job_dir, session)
+    monkeypatch.setattr(jobs, "_launch", launch_over)
+    assert "My son, 7" in json.loads(run(Server(ANSWERED))["result"])["told"]
+    assert not (job_dir / suspend.SUSPENDED_FILE).exists()
+
+
 def test_a_run_without_a_limit_is_started_as_before(device, monkeypatch):
     run, job_dir, _ = device
     monkeypatch.setattr(jobs, "claude_code_argv", lambda job, prompt, job_dir, client, **kw: (

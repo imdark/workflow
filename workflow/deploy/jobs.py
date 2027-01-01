@@ -29,6 +29,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable, Optional
@@ -1712,7 +1713,9 @@ def run_job(job: Job, config: Optional[dict] = None, timeout: Optional[int] = No
                 if "--model" in argv and model_route(job) else {}),
              **({"caffeinate": True} if keep_awake(config) else {}),
              **({"suspend": {"afterMs": job.suspend_after_ms, "url": client.url,
-                             "workspace": client.workspace}}
+                             "workspace": client.workspace,
+                             # So _watch knows this go's suspension from an older one's.
+                             "attempt": uuid.uuid4().hex}}
                 if claude_job and job.suspend_after_ms is not None else {}),
              **({"before": before} if before else {}),
              **({"restarted": True} if going else {}),
@@ -1764,6 +1767,13 @@ def run_job(job: Job, config: Optional[dict] = None, timeout: Optional[int] = No
                 _drop_task_worktree(workdir)
 
 
+def _attempt(job_dir: Path) -> Optional[str]:
+    try:
+        return (json.loads((job_dir / "cmd.json").read_text()).get("suspend") or {}).get("attempt")
+    except (OSError, ValueError):
+        return None
+
+
 def _watch(job: Job, job_dir: Path, timeout: Optional[int],
            on_tick: Optional[Callable[[str], bool]], use_tmux: bool,
            tick_seconds: float) -> dict:
@@ -1773,6 +1783,17 @@ def _watch(job: Job, job_dir: Path, timeout: Optional[int],
         proc = _launch(job_dir, session)
     except subprocess.CalledProcessError as e:
         raise RuntimeError(f"could not start tmux: {(e.stderr or b'').decode()[:300]}") from e
+
+    attempt = _attempt(job_dir)
+
+    def suspension() -> Optional[dict]:
+        """This go's own. One that the runner had lost, and that _launch ended,
+        may still have left its suspended.json as it went."""
+        left = suspend.read_suspended(job_dir)
+        if left and left.get("attempt") != attempt:
+            (job_dir / suspend.SUSPENDED_FILE).unlink(missing_ok=True)
+            return None
+        return left
 
     log_path, exit_path = job_dir / "log.txt", job_dir / "exit_code"
     offset = 0
@@ -1794,7 +1815,7 @@ def _watch(job: Job, job_dir: Path, timeout: Optional[int],
 
     while True:
         ended = proc is not None and proc.poll() is not None
-        suspended = suspend.read_suspended(job_dir)
+        suspended = suspension()
         done = exit_path.exists() or ended or suspended is not None
         text = drain()
         if on_tick and on_tick(text) and (suspended or not done):
