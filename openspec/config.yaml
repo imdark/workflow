@@ -1,0 +1,13 @@
+schema: spec-driven
+skillsScope: project
+
+# `context` and `rules` point at the live docs. They are not a copy of them.
+context: >-
+  wf: the command-line tool and device runner (Python). Read CLAUDE.md and openspec/README.md in full. The README
+  says how specs here are written and lists every capability. Runners and the terminal service restart themselves
+  when this repo is pulled, so what merges to main is live at once.
+
+rules:
+  specs:
+    - "Follow openspec/README.md: a requirement states what the code does, names what a caller can observe, and each capability keeps a sources.md beside its spec.md."
+    - "A contract between NotesGraph, wf and Gale is specified once, in the repo that serves it."
