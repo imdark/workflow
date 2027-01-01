@@ -188,6 +188,23 @@ def test_a_run_claimed_by_another_runner_stops_and_reports_nothing(
     assert discarded == [], "its checkpoint is not thrown away"
 
 
+@pytest.mark.parametrize("lost", [False, True])
+def test_the_query_log_is_sent_unless_the_claim_is_lost(monkeypatch, events, discarded, lost):
+    sent = []
+    monkeypatch.setattr(jobs, "_send_query_log", lambda client, job, reporter: sent.append(job.id))
+
+    def body(on_tick):
+        if lost:
+            server.give_to("other")
+        tick_or_stop(on_tick, "a line\n")
+        return "ok"
+    runs(monkeypatch, body)
+    server = Registry()
+    serve(server, "laptop", once=True, on_event=events)
+    assert events.seen == ["claimed", "lost" if lost else "done"]
+    assert sent == ([] if lost else ["job1"]), "the log in the folder is the other runner's"
+
+
 @pytest.mark.parametrize("fails", [False, True])
 def test_a_refused_last_report_is_not_turned_into_a_failure(
         monkeypatch, events, discarded, fails):
