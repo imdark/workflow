@@ -368,6 +368,8 @@ def run(job_dir: Path, out: TextIO = sys.stdout) -> int:
             moved = handed_over(job_dir).get("cwd")
             if moved and moved != cwd:
                 retarget_tools(job_dir, moved)
+                if spec.get("claude"):
+                    loop_gate.works_in(job_dir, Path(moved))
             cwd = moved or cwd
             Path(cwd).mkdir(parents=True, exist_ok=True)
             narrator.recorder = ChangeRecorder(cwd)

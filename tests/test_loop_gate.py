@@ -18,7 +18,7 @@ from workflow.deploy import agent_mcp, loop_gate, query_log, steer_hook
 from workflow.deploy.check_command import checks_in, covers
 
 ROOT = Path(__file__).parent.parent
-GREEN = {"stdout": "Tests 3 passed"}
+GREEN = {"stdout": " Test Files  1 passed (1)\n      Tests  3 passed (3)"}
 
 
 class Gate:
@@ -72,23 +72,35 @@ def gate(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("command, kinds", [
     ("npx vitest run tools/agent-runner", ["vitest"]),
-    ("scripts/typecheck.sh --changed packages/x", ["typecheck.sh"]),
-    ("scripts/lint.sh --fix packages/x", ["lint.sh"]),
-    ("CI=1 yarn test", ["yarn test"]),
+    ("scripts/typecheck.sh --changed packages/x", ["scripts/typecheck.sh"]),
+    ("scripts/lint.sh --fix packages/x", ["scripts/lint.sh"]),
+    ("CI=1 yarn test", ["test script"]),
     ("cargo test -p y-octo", ["cargo test"]),
     ("/x/.venv/bin/python -m pytest -q tests && ruff check .", ["pytest", "ruff"]),
     ("git status", []),
     ('rg -n "jest|vitest" src', []),
     ('git commit -m "fix vitest; yarn test"', []),
     ("cat > a.sh <<'EOF'\nyarn test\nEOF", []),
-    ("yarn dev & yarn test", ["yarn test"]),
+    ("yarn dev & yarn test", ["test script"]),
     ("tsc; yarn test && yarn lint & mypy .", ["tsc", "mypy"]),
-    ("yarn test |& tail -5", ["yarn test"]),
+    ("yarn test |& tail -5", ["test script"]),
+    ("cat > a.py <<'EOF'\nit's\nEOF\npytest -q", ["pytest"]),
+    ("# don't\npytest", ["pytest"]),
+    ("yarn workspace a test", ["test script in a"]),
+    ("pnpm --filter a test", ["test script in a"]),
+    ("npm --prefix a test", ["test script"]),
+    ("docker exec app pytest", ["pytest in app"]),
+    ("OUT=$(pytest -q)", ["pytest"]),
+    ("timeout 60 uv run pytest", ["pytest"]),
+    ("pip install pytest ruff", []),
+    ("ruff --version && pytest --help", []),
+    ("pytest --collect-only -q", []),
+    ("# run pytest later\nls", []),
+    ("sort pytest.log; which pytest", []),
+    ("chmod +x scripts/typecheck.sh", []),
 ])
 def test_a_check_is_a_command_that_runs_one_not_one_that_names_it(command, kinds):
-    # `python -m pytest` may be named by either pattern; what matters is one check.
-    assert [check.kind.split()[-1] if "pytest" in check.kind else check.kind
-            for check in checks_in(command)] == kinds
+    assert [check.kind for check in checks_in(command)] == kinds
 
 
 @pytest.mark.parametrize("red, green, covered", [
@@ -100,6 +112,21 @@ def test_a_check_is_a_command_that_runs_one_not_one_that_names_it(command, kinds
     ("npx vitest run a.ts", "npx vitest run a.ts -t one", False),
     ("npx vitest run a.ts -t one", "npx vitest run a.ts", True),
     ("yarn test", "yarn lint", False),
+    ("pytest tests", "pytest tests --ignore=tests/test_bad.py", False),
+    ("pytest tests", "pytest tests --deselect tests/test_bad.py::x", False),
+    ("pytest tests", "pytest tests --lf", False),
+    ("cd a && yarn test", "cd b && yarn test", False),
+    ("cd a && yarn test", "yarn --cwd a test", True),
+    ("yarn workspace a test", "yarn workspace b test", False),
+    ("cd tests && pytest test_a.py", "pytest tests", True),
+    ("tsc -p a", "tsc -p b", False),
+    ("python -m pytest tests", "uv run pytest tests", True),
+    ("pytest tests/a.py", ".venv/bin/python -m pytest tests/a.py", True),
+    ("pytest -n 4 tests", "pytest tests", True),
+    ("pytest tests/a.py", "pytest -n auto --tb short", True),
+    ("npm test", "yarn test", True),
+    ("npx jest", "npx jest --bail src/a.ts", False),
+    ("npx eslint .", "npx eslint --color src", False),
 ])
 def test_a_failed_check_is_covered_by_the_same_one_as_wide_or_wider(red, green, covered):
     assert covers(checks_in(green)[0], checks_in(red)[0]) is covered
@@ -216,6 +243,150 @@ def test_a_check_that_printed_failures_did_not_pass(gate, response):
     assert "failed and has not passed" in gate.stop()
 
 
+PLAINLY = "did not count"
+
+
+@pytest.mark.parametrize("command, printed", [
+    ("pytest -q 2>&1 | tail -3", "!!! Interrupted: 1 error during collection !!!\n1 error in 0.10s"),
+    ("pytest 2>&1 | tail -3", "=== 12 passed, 2 errors in 0.10s ==="),
+    ("mypy . | tail -5", "Found 3 errors in 1 file (checked 9 source files)"),
+    ("ruff check . || true", "Found 3 errors."),
+    ("npx eslint . | tail", "✖ 3 problems (3 errors, 0 warnings)"),
+    ("cargo check 2>&1 | tail", "error: could not compile `x` (bin \"x\") due to 1 previous error"),
+    ("npx vitest run | tail -4", " Tests  9 passed (9)\n Errors  1 error"),
+    ('pytest > o.txt 2>&1; echo "exit=$?"', "exit=1"),
+])
+def test_a_check_whose_exit_code_is_hidden_failed_if_its_output_says_so(gate, command, printed):
+    gate.ok("Edit", gate.edit)
+    gate.ok("Bash", {"command": command}, {"stdout": printed})
+    assert "failed and has not passed since" in gate.stop()
+
+
+@pytest.mark.parametrize("command, printed", [
+    ("pytest -q | tail -3", ""),
+    ("pytest -q | tail -3", "zsh: command not found: pytest"),
+    ("pytest -q | tail -3", "no tests ran in 0.01s"),
+    ("go build ./... ; true", "./a.go:3:2: undefined: x"),
+    ("npx tsc --noEmit\nls", "src"),
+    ("pytest || echo bad", "bad"),
+    ("npx jest | tail -3", "Tests:       9 passed, 9 total\nSnapshots:   0 total\nTime:        1 s"),
+    ("go test ./... | head -1", "ok  \tx/a\t0.1s"),
+    ("pytest && echo good || echo bad", "bad"),
+])
+def test_a_check_that_shows_no_result_did_not_pass_and_is_to_be_run_plainly(gate, command, printed):
+    gate.ok("Edit", gate.edit)
+    gate.ok("Bash", {"command": command}, {"stdout": printed})
+    said = gate.stop()
+    assert "you edited src/a.py" in said and "has not passed since" not in said
+    assert PLAINLY in said and "on its own" in said
+    gate.ok("Bash", {"command": "pytest"})
+    assert gate.stop() == "" and gate.left() == {}
+
+
+@pytest.mark.parametrize("command, printed", [
+    ("pytest -q 2>&1 | tail -3", "........ [100%]\n12 passed in 0.10s"),
+    ("pytest > o.txt 2>&1; tail -3 o.txt", "=== 12 passed, 1 warning in 0.10s ==="),
+    ("npx vitest run | tail -4", "\x1b[32m Test Files  2 passed (2)\n      Tests  9 passed (9)\x1b[0m"),
+    ("ruff check . | tail -1", "All checks passed!"),
+    ('npx tsc --noEmit; echo "exit: $?"', "exit: 0"),
+    ("set -o pipefail; npx tsc | tail", ""),
+    ("cd x && pytest", ""),
+    ("cd x; pytest", ""),
+    ("pytest || exit 1", ""),
+    ("(pytest)", ""),
+    ("set -- ''; pytest", ""),
+    ("pytest | tail -2", "logs/x.py::test_it prints FAIL\n3 passed in 0.1s"),
+])
+def test_a_pass_the_exit_code_or_the_output_shows_counts(gate, command, printed):
+    gate.ok("Edit", gate.edit)
+    gate.ok("Bash", {"command": command}, {"stdout": printed})
+    assert gate.stop() == ""
+
+
+def test_one_check_passing_shows_nothing_of_another_on_the_line(gate):
+    gate.ok("Edit", gate.edit)
+    gate.fail("Bash", {"command": "pytest"})
+    gate.ok("Bash", {"command": "pytest; ruff check ."}, {"stdout": "All checks passed!"})
+    assert "`pytest` failed" in gate.stop()
+
+
+@pytest.mark.parametrize("printed", [
+    " ✓ shows 2 failed uploads\n Tests  3 passed (3)",
+    "PASS logs FAIL on error\n3 passed",
+    "tests/a.py::test_FAIL PASSED\n1 passed in 0.1s",
+])
+def test_a_test_named_after_a_failure_is_not_one(gate, printed):
+    gate.ok("Edit", gate.edit)
+    gate.ok("Bash", {"command": "yarn test"}, {"stdout": printed})
+    assert gate.stop() == ""
+
+
+def test_a_failing_test_that_prints_command_not_found_failed(gate):
+    gate.ok("Edit", gate.edit)
+    gate.fail("Bash", {"command": "yarn test"},
+              "Exit code 1\n FAIL a.spec.ts\n sh: foo: command not found\n Tests 1 failed")
+    assert "`yarn test` failed" in gate.stop()
+
+
+def test_a_missing_pytest_did_not_fail(gate):
+    gate.ok("Edit", gate.edit)
+    gate.fail("Bash", {"command": "python -m pytest"}, "Exit code 1\n/usr/bin/python: No module named pytest")
+    assert gate.state()["failing"] == []
+    gate.ok("Bash", {"command": ".venv/bin/python -m pytest"})
+    assert gate.stop() == ""
+
+
+def test_the_same_words_in_another_directory_are_another_check(gate):
+    a, b = str(gate.checkout / "a"), str(gate.checkout / "b")
+    gate.ok("Edit", gate.edit)
+    # A failed line leaves the shell where it was; one that works moves it.
+    gate.fail("Bash", {"command": "cd a && yarn test"}, cwd=str(gate.checkout))
+    gate.ok("Bash", {"command": "cd b && yarn test"}, GREEN, cwd=b)
+    assert "`yarn test` failed in a and has not passed since" in gate.stop()
+    gate.ok("Bash", {"command": "cd ../a"}, cwd=a)
+    gate.ok("Bash", {"command": "yarn test"}, GREEN, cwd=a)
+    assert gate.stop() == ""
+
+
+def test_a_cd_that_failed_leaves_no_check_failing(gate):
+    gate.ok("Edit", gate.edit)
+    gate.fail("Bash", {"command": "cd nope && pytest"},
+              "Exit code 1\n(eval):cd:1: no such file or directory: nope", cwd=str(gate.checkout))
+    gate.ok("Bash", {"command": "pytest"}, cwd=str(gate.checkout))
+    assert gate.stop() == ""
+
+
+def test_a_check_after_a_cd_that_failed_ran_where_the_shell_stood(gate):
+    a = str(gate.checkout / "a")
+    gate.ok("Edit", gate.edit)
+    gate.fail("Bash", {"command": "yarn test"}, cwd=a)
+    gate.ok("Bash", {"command": "cd a; yarn test"}, cwd=a,
+            response={"stdout": GREEN["stdout"], "stderr": "(eval):cd:1: no such file or directory: a"})
+    assert gate.stop() == ""
+
+
+def test_only_the_check_that_failed_on_a_line_of_two_is_failing(gate):
+    gate.ok("Edit", gate.edit)
+    gate.fail("Bash", {"command": "ruff check . && pytest"}, "Exit code 1\nAll checks passed!\n1 failed in 1s")
+    assert [check[0] for check in gate.state()["failing"]] == ["pytest"]
+
+
+def test_a_helpers_cd_does_not_move_the_main_agent(gate):
+    top = str(gate.checkout)
+    gate.ok("Edit", gate.edit)
+    gate.fail("Bash", {"command": "cd a && yarn test"}, cwd=top)
+    gate.ok("Bash", {"command": "cd a && yarn test"}, GREEN, cwd=top, agent_id="a1")
+    assert gate.stop() == ""
+
+
+def test_an_automations_tool_fails_by_the_exit_code_in_its_text(gate):
+    gate.ok("Edit", gate.edit)
+    gate.ok("mcp__automation__typecheck", {}, [{"type": "text", "text": "exit code 2\nbroken"}])
+    assert "mcp__automation__typecheck` failed" in gate.stop()
+    gate.ok("mcp__automation__typecheck", {}, [{"type": "text", "text": "exit code 0\nfine"}])
+    assert gate.stop() == ""
+
+
 def test_zero_failures_is_a_pass(gate):
     gate.ok("Edit", gate.edit)
     gate.ok("Bash", {"command": "yarn test"}, {"stdout": "12 passed, 0 failed"})
@@ -305,13 +476,13 @@ def test_a_check_in_the_background_passes_only_once_it_ended_well(gate):
     assert run.stop() == "" and gate.left() == {}
 
 
-@pytest.mark.parametrize("status, summary, printed", [
-    ("failed", "failed with exit code 1", ""),
-    ("completed", "completed (exit code 0)", "2 failed, 3 passed"),
+@pytest.mark.parametrize("command, status, summary, printed", [
+    ("yarn test", "failed", "failed with exit code 1", ""),
+    ("yarn test | tail -5", "completed", "completed (exit code 0)", "2 failed, 3 passed"),
 ])
-def test_a_check_that_failed_in_the_background_is_a_failing_check(gate, status, summary, printed):
+def test_a_check_that_failed_in_the_background_is_a_failing_check(gate, command, status, summary, printed):
     gate.ok("Edit", gate.edit)
-    run = Background(gate, "yarn test | tail -5")
+    run = Background(gate, command)
     run.ends(status, summary, printed)
     for _ in range(3):
         assert "`yarn test` failed" in run.stop("Not verified: flaky.")
@@ -339,6 +510,36 @@ def test_a_background_failure_is_made_good_by_the_check_passing_after_it(gate):
     run.ends("failed", "failed with exit code 1")
     gate.ok("Bash", {"command": "yarn test"}, GREEN, transcript_path=str(run.transcript))
     assert run.stop() == ""
+
+
+def test_a_background_check_that_shows_no_result_is_to_be_run_plainly(gate):
+    gate.ok("Edit", gate.edit)
+    run = Background(gate, "yarn test | tail -5")
+    run.ends("completed", "completed (exit code 0)")
+    assert PLAINLY in run.stop()
+
+
+def test_a_background_check_that_is_not_installed_did_not_fail(gate):
+    gate.ok("Edit", gate.edit)
+    run = Background(gate, "pytest")
+    run.ends("failed", "failed with exit code 127", "zsh: command not found: pytest")
+    assert "`pytest` failed" not in run.stop()
+
+
+def test_a_background_failure_on_older_code_is_made_good_by_a_pass_before_it_ends(gate):
+    run = Background(gate, "pytest")
+    gate.ok("Edit", gate.edit, transcript_path=str(run.transcript))
+    gate.ok("Bash", {"command": "pytest"}, GREEN, transcript_path=str(run.transcript))
+    run.ends("failed", "failed with exit code 1")
+    assert run.stop() == ""
+
+
+def test_a_background_failure_no_pass_covers_still_counts(gate):
+    run = Background(gate, "pytest")
+    gate.ok("Edit", gate.edit, transcript_path=str(run.transcript))
+    gate.ok("Bash", {"command": "pytest tests/a.py"}, GREEN, transcript_path=str(run.transcript))
+    run.ends("failed", "failed with exit code 1")
+    assert "`pytest` failed" in run.stop()
 
 
 def test_a_resumed_run_waits_for_no_background_check_of_the_last_one(gate):

@@ -34,7 +34,7 @@ A daemon SHALL take an exclusive lock on `~/.wf/ssh/daemon.lock` and write its p
 
 ### Requirement: The daemon answers one JSON request per connection
 
-A client SHALL send one line holding a JSON object with `op` (`open`, `exec`, `read`, `interrupt`, `close`, `list`, `ping` or `shutdown`) and that operation's arguments. The daemon SHALL answer with one line, `{"ok": true, ...}` with the result or `{"ok": false, "error": "<message>"}`, and close the connection. An unknown or missing `op` SHALL be answered with the error `unknown op`.
+A client SHALL send one line holding a JSON object with `op` (`open`, `exec`, `read`, `interrupt`, `close`, `list`, `fetch`, `ping` or `shutdown`) and that operation's arguments. The daemon SHALL answer with one line, `{"ok": true, ...}` with the result or `{"ok": false, "error": "<message>"}`, and close the connection. An unknown or missing `op` SHALL be answered with the error `unknown op`.
 
 #### Scenario: an unknown operation
 
@@ -130,6 +130,74 @@ Commands of one session SHALL run in the same remote shell, so a `cd` or `export
 
 - **WHEN** the command is `printf 'no newline'; echo oops >&2; false`
 - **THEN** `stdout` is `no newline`, `stderr` is `oops` and a newline, and `exit_code` is 1
+
+### Requirement: A finished command's answer lists the files it made and changed
+
+When a command of `ssh_exec` has made or changed files on the host, the answer that reports its end SHALL add `remote`, the `user@host` they are on, and `files`, one line each: `A` (made) or `M` (changed), the size in bytes and the absolute path. Where the host does not tell when a file was made, a new file SHALL be `M`. With no such file the answer SHALL have neither.
+
+#### Scenario: a file is made
+
+- **WHEN** a command writes 17 bytes to the new file `/srv/app/new.txt` on `build-box`, as `root`
+- **THEN** the answer has `remote: "root@build-box"` and `files: ["A 17 /srv/app/new.txt"]`
+
+### Requirement: An answer lists at most 40 files, each once
+
+At most 40 files SHALL be listed, the last changed; `files_not_listed` SHALL count the others. A file already listed in the session SHALL NOT be listed again until it changes again.
+
+#### Scenario: a file that is let be
+
+- **WHEN** a command makes a file and the session's next command makes another
+- **THEN** the second answer lists only the second file
+
+### Requirement: Files are looked for where the command had to do with
+
+The daemon SHALL look in the directory the command started in, the one it ended in, and at the paths the command names: 8 folders deep, 2 in a home folder and 1 in `/`. It SHALL NOT go into version control, dependency and cache folders such as `.git` and `node_modules`.
+
+#### Scenario: a file outside the directory
+
+- **WHEN** a command run in `/srv` writes to a path in another folder, which it names
+- **THEN** that file is listed
+
+### Requirement: Looking for files never fails a command
+
+The daemon SHALL look with a second command over the shared connection, and SHALL NOT look after a command made only of commands that change no file, such as `ls` and `cat`. A look that fails or takes more than 6 seconds SHALL leave the answer without files.
+
+#### Scenario: a command that only reads
+
+- **WHEN** the command is `cat a.txt | wc -l`
+- **THEN** no look is made and the answer has no `files`
+
+### Requirement: Files written in the background are listed later
+
+Once a command has started something in the background, the files that it writes SHALL be listed with later commands of the session.
+
+#### Scenario: a file written after the command ended
+
+- **WHEN** a command leaves a job running that writes a file a second later, and another command is run after that
+- **THEN** the second answer lists the file
+
+### Requirement: The daemon fetches a file from a host
+
+The operation `fetch` SHALL take `remote` (`user@host`) and an absolute `path`, and answer with `path`, `size` and the first 32 MiB of the file as base64 `data`, within 25 seconds. A folder, a missing file and one that may not be read SHALL each be answered with an error saying so.
+
+#### Scenario: a file that was deleted
+
+- **WHEN** a file is fetched that is not on the host any more
+- **THEN** the answer is the error `it is no longer there`
+
+### Requirement: A file can be fetched after its session is closed
+
+`fetch` SHALL use a session to the host, or, with none, the settings the last one was opened with, which the daemon keeps in `~/.wf/ssh/hosts.json` (mode 0600). A password SHALL NOT be kept there, so without a session such a host's files cannot be fetched.
+
+#### Scenario: a session opened with a key has been closed
+
+- **WHEN** a file is fetched from its host
+- **THEN** the answer holds the file
+
+#### Scenario: a session opened with a password has been closed
+
+- **WHEN** a file is fetched from its host
+- **THEN** the answer is an error saying that the password is not kept
 
 ### Requirement: One call waits at most 100 seconds
 

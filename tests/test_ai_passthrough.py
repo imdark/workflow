@@ -20,8 +20,8 @@ def test_claude_command_pipes_prompt_and_quotes_args():
     cmd = claude_command(Path("/t/x y.txt"), Path("/t/p.prompt"), ["--model", "opus", "-p", "say hi"])
     import shlex
     words = shlex.split(cmd)
-    assert words[:5] == ["script", "-q", "/t/x y.txt", "bash", "-c"]
-    assert words[5] == "cat /t/p.prompt | claude --model opus -p 'say hi'"
+    assert words[words.index("--transcript") + 1] == "/t/x y.txt"
+    assert words[words.index("--"):] == ["--", "bash", "-c", "cat /t/p.prompt | claude --model opus -p 'say hi'"]
 
 
 def test_claude_command_without_prompt_keeps_stdin_free():

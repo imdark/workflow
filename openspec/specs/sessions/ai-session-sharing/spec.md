@@ -197,12 +197,12 @@ A report SHALL leave out `conversation` and `conversationCwd` while the transcri
 
 ### Requirement: A reported session at a terminal shares its terminal through a socket
 
-When the session has a wf session id, its standard input is a terminal, `ai.attach` is not false and `WF_TERMINAL_SESSION` is not set, wf SHALL run the harness through its own Python and the `workflow.ai_attach` module, with `--transcript <file> --socket ~/.wf/ai-sessions/<id>.sock -- bash -c <claude command>`. Otherwise it SHALL run it under `script` with no socket.
+When the session has a wf session id, its standard input is a terminal, `ai.attach` is not false and `WF_TERMINAL_SESSION` is not set, wf SHALL run the harness through its own Python and the `workflow.ai_attach` module, with `--transcript <file> --socket ~/.wf/ai-sessions/<id>.sock -- bash -c <claude command>`. Otherwise it SHALL run it the same way without `--socket`.
 
 #### Scenario: with and without a socket
 
 - **WHEN** the command line is built for the argument `-r`, first for transcript `/t/x.txt` with no socket, then for transcript `/t/x y.txt` with the socket of session `abc123`
-- **THEN** the first starts `script -q /t/x.txt bash -c`, and the second runs `-m workflow.ai_attach` with `--transcript '/t/x y.txt'`, `--socket <that socket>` and ends `-- bash -c 'claude -r'`
+- **THEN** the first runs `-m workflow.ai_attach --transcript /t/x.txt -- bash -c` with no `--socket`, and the second runs `-m workflow.ai_attach` with `--transcript '/t/x y.txt'`, `--socket <that socket>` and ends `-- bash -c 'claude -r'`
 
 ### Requirement: The sharing program stands in for script
 
@@ -212,6 +212,11 @@ When the session has a wf session id, its standard input is a terminal, `ai.atta
 
 - **WHEN** it runs a command in a terminal of 111 columns and 33 rows, and "typed" and Enter are typed
 - **THEN** the command sees a 33 by 111 screen and reads "typed", the program exits 0, and the terminal is not left in raw mode
+
+#### Scenario: the terminal is resized with no socket
+
+- **WHEN** a session without a socket runs in a terminal of 161 columns and 43 rows, which then becomes 112 by 41
+- **THEN** the harness is told 41 rows and 112 columns
 
 #### Scenario: the exit status
 
@@ -288,7 +293,7 @@ When a viewer is first sent `r`, wf SHALL make the harness draw its screen again
 
 ### Requirement: A viewer that came in through one session is answered about that session only
 
-A watcher bound to one wf session SHALL be answered only about that session. Its `sessions` request lists that session's conversations whatever `wf` it names. A `transcript`, `changes`, `file` or `log` request about another conversation SHALL get the error `not a conversation of this session`, and a `peek` or `pasted` request that names another `wf` SHALL get `not a session that can be asked about here`. A watcher bound to no session MAY ask about any session on the machine.
+A watcher bound to one wf session SHALL be answered only about that session. Its `sessions` request lists that session's conversations whatever `wf` it names. A `transcript`, `changes`, `file` or `log` request about another conversation SHALL get the error `not a conversation of this session`, and a `peek`, `pasted` or `fetch` request that names another `wf` SHALL get `not a session that can be asked about here`. A watcher bound to no session MAY ask about any session on the machine.
 
 #### Scenario: two sessions on one machine
 

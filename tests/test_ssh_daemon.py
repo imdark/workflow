@@ -14,9 +14,10 @@ from workflow import ssh_daemon
 
 
 @pytest.fixture
-def daemon(monkeypatch):
+def daemon(monkeypatch, tmp_path):
     monkeypatch.setattr(ssh_daemon, "ssh_argv",
                         lambda host, *a: ["sh", "-c", ssh_daemon.REMOTE_SHELL])
+    monkeypatch.setattr(ssh_daemon, "HOSTS_PATH", tmp_path / "hosts.json")
     return ssh_daemon.Daemon()
 
 
@@ -42,8 +43,9 @@ def test_ssh_argv_password_uses_sshpass_without_batch_mode():
     assert argv[-2:] == ["box", ssh_daemon.REMOTE_SHELL]
 
 
-def test_password_reaches_ssh_env_not_argv_or_listing(monkeypatch):
+def test_password_reaches_ssh_env_not_argv_or_listing(monkeypatch, tmp_path):
     monkeypatch.setattr(ssh_daemon.shutil, "which", lambda name: "/usr/bin/" + name)
+    monkeypatch.setattr(ssh_daemon, "HOSTS_PATH", tmp_path / "hosts.json")
     seen = {}
 
     def fake_argv(host, user, port, identity_file, options, password=False):
