@@ -149,6 +149,33 @@ def test_a_download_that_failed_says_why():
     assert (row["source"], row["failed"]) == ("fetch_source", "exit code 1 refused")
 
 
+@pytest.mark.parametrize("url, logged", [
+    ("https://me:p@ss;w0rd@a.com/x", "https://a.com/x"),
+    ("https://ghp_abc@a.com/x", "https://a.com/x"),
+    ("https://a.com/x?q=film&api_key=sk-1;2&page=2", "https://a.com/x?q=film&api_key=REDACTED&page=2"),
+    ("https://a.com/?apiKey=s1&X-Amz-Signature=s2&X-Amz-Credential=s3&AWSAccessKeyId=s4",
+     "https://a.com/?apiKey=REDACTED&X-Amz-Signature=REDACTED&X-Amz-Credential=REDACTED"
+     "&AWSAccessKeyId=REDACTED"),
+    ("https://a.com/cb#access_token=s1", "https://a.com/cb#access_token=REDACTED"),
+    # Not secrets: what was looked up must stay readable.
+    ("https://medium.com/@someone?keywords=film&author=ann", "https://medium.com/@someone?keywords=film&author=ann"),
+])
+def test_the_secrets_in_a_url_are_not_logged(url, logged):
+    gather = {"calls": [{"tool": "omniseek_read", "args": {"target": url}}]}
+    for tool, args in [("Bash", {"command": f"curl -s '{url}' | head"}),
+                       ("WebFetch", {"url": url}),
+                       ("mcp__automation__fetch_source", {"url": url}),
+                       ("mcp__omniseek__omniseek_read", {"target": url}),
+                       ("mcp__omniseek__omniseek_gather", gather)]:
+        [row] = lookups_of(tool, args, {"stdout": "page"})
+        assert row["query"] == logged, tool
+    # Nor in a tool's other arguments, a search, or what an error repeats.
+    [other] = lookups_of("mcp__omniseek__omniseek_feed", {"url": url}, None)
+    assert other["query"] == json.dumps({"url": logged}, separators=(",", ":"))
+    assert lookups_of("WebSearch", {"query": f"what is {url}"}, {})[0]["query"] == f"what is {logged}"
+    assert lookups_of("WebFetch", {"url": "u"}, None, f"GET {url} refused")[0]["failed"] == f"GET {logged} refused"
+
+
 # The log
 
 def test_the_log_lists_gaps_first_numbered_as_they_ran_helpers_marked(tmp_path):
