@@ -381,7 +381,14 @@ def run(job_dir: Path, out: TextIO = sys.stdout) -> int:
             try:
                 work = plan_work.work_of(spec.get("work"))
                 if work and not spec.get("resumed"):
-                    plan_work.prepare(cwd or os.getcwd(), work, narrator.say)
+                    repo = cwd or os.getcwd()
+                    unmerged = plan_work.merge_start(job_dir, repo)
+                    plan_work.prepare(repo, work, narrator.say)
+                    plan_work.merges_done(job_dir, repo, unmerged)
+                    # Only Claude Code runs the hooks that see a check pass.
+                    if (spec.get("claude") and work.merge and not work.branch
+                            and plan_work.merged_code(repo, unmerged)):
+                        loop_gate.reviews_code(job_dir)
             except plan_work.WorkError as e:
                 narrator.error = str(e)
                 narrator.say(f"✗ {narrator.error}")

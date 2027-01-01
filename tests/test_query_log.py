@@ -5,6 +5,7 @@ tools/agent-runner/src/__tests__/query-log.spec.ts), so the two stay alike."""
 
 import io
 import json
+import os
 import re
 import shlex
 import stat
@@ -279,7 +280,7 @@ for call in plan["calls"]:
     fire(call)
 sent_back = []
 while len(sent_back) < 10:
-    said = fire({{"hook_event_name": "Stop", "last_assistant_message": "the answer"}})
+    said = fire({{"hook_event_name": "Stop", "last_assistant_message": plan["answer"]}})
     if not said:
         break
     sent_back.append(said[0]["reason"])
@@ -302,7 +303,8 @@ json.dump({{"tools": [t["name"] for t in answers[0]["tools"]], "log": answers[1]
 print(json.dumps({{"type": "system", "subtype": "init", "session_id": "s-1"}}), flush=True)
 ok = plan["end"] == "done"
 print(json.dumps({{"type": "result", "subtype": "success" if ok else "error_during_execution",
-                  "is_error": not ok, "result": "the answer" if ok else "boom", "num_turns": 1}}), flush=True)
+                  "is_error": not ok, "result": plan["answer"] if ok else "boom", "num_turns": 1,
+                  "total_cost_usd": 0.5}}), flush=True)
 sys.exit(0 if ok else 1)
 """
 
@@ -385,8 +387,9 @@ def run(ng, tmp_path, monkeypatch):
     monkeypatch.setattr(jobs, "run_job", lambda *a, **kw: real_run_job(*a, tick_seconds=0.05, **kw))
     monkeypatch.chdir(tmp_path)
 
-    def go(model="research", end="done", calls=(EMPTY_SEARCH, DEAD_PAGE), then=(), **payload):
-        plan.write_text(json.dumps({"calls": list(calls), "then": list(then), "end": end}))
+    def go(model="research", end="done", calls=(EMPTY_SEARCH, DEAD_PAGE), then=(), answer="the answer",
+           **payload):
+        plan.write_text(json.dumps({"calls": list(calls), "then": list(then), "end": end, "answer": answer}))
         job = jobs.Job.from_payload({"id": "job-1", "model": model, "instructions": "Survey X", **payload})
         client = jobs.JobClient(ng.url, "ws-1", token="pat")
         jobs._run_claimed(client, job, {"agent": {"omniseek": {"url": ng.url}}}, lambda *a: None)
@@ -460,6 +463,80 @@ def test_a_run_with_a_green_test_ends_at_its_first_stop(run, ng, repo):
 def test_a_run_that_fixes_the_test_ends_with_nothing_added_to_its_answer(run, ng, repo):
     seen = run(model="claude-code", calls=[EDIT, RED], then=[[EDIT, GREEN]])
     assert len(seen["sent_back"]) == 1 and ng.reports[-1]["result"] == "the answer"
+
+
+@pytest.fixture
+def merges(tmp_path, monkeypatch):
+    """A checkout, and the `work` of a plan step that reads it with one commit merged in."""
+    for who in ("AUTHOR", "COMMITTER"):
+        monkeypatch.setenv(f"GIT_{who}_NAME", "t")
+        monkeypatch.setenv(f"GIT_{who}_EMAIL", "t@example.invalid")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
+    origin, path = tmp_path / "origin.git", tmp_path / "repo"
+
+    def git(*args):
+        subprocess.run(["git", "-C", str(path), *args], check=True, capture_output=True)
+
+    def write(name):
+        (path / name).parent.mkdir(exist_ok=True)
+        (path / name).write_text(f"{name}\n")
+        git("add", "-A")
+        git("commit", "-q", "-m", name)
+
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(origin)], check=True)
+    subprocess.run(["git", "init", "-q", "-b", "main", str(path)], check=True)
+    git("remote", "add", "origin", str(origin))
+    write("README.md")
+    git("push", "-q", "origin", "main")
+    monkeypatch.setattr(jobs, "job_workdir", lambda *a: path)
+
+    def of(name, **work):
+        git("checkout", "-q", "-b", "plan/r/build")
+        write(name)
+        git("push", "-q", "origin", "plan/r/build")
+        git("checkout", "-q", "main")
+        return {"branch": None, "merge": ["plan/r/build"], "writablePaths": [], **work}
+    return of
+
+
+PASS = "Looks good.\n\nVERDICT: PASS"
+
+
+def test_a_review_that_passes_code_it_never_checked_is_sent_back_then_fails(run, ng, merges):
+    seen = run(model="claude-code", calls=[], answer=PASS, work=merges("src/a.py"))
+    assert [f"round {n} of 3" in why for n, why in enumerate(seen["sent_back"], 1)] == [True] * 3
+    assert "your verdict is PASS but no test, typecheck or lint command has passed" in seen["sent_back"][0]
+    assert ng.reports[-1]["status"] == "error"
+    assert "the review passed code it did not check" in ng.reports[-1]["error"]
+    assert ng.reports[-1]["costUsd"] == 0.5
+
+
+def test_a_review_that_ran_a_passing_check_may_pass_the_code(run, ng, merges):
+    seen = run(model="claude-code", calls=[], then=[[GREEN]], answer=PASS, work=merges("src/a.py"))
+    assert len(seen["sent_back"]) == 1
+    assert (ng.reports[-1]["status"], ng.reports[-1]["result"]) == ("done", PASS)
+
+
+@pytest.mark.parametrize("answer, file, work", [
+    ("It breaks.\n\nVERDICT: FAIL", "src/a.py", {}),
+    (PASS, "docs/guía.md", {}),  # nothing to run on prose
+    (PASS, "src/a.py", {"branch": "plan/r/next", "writablePaths": None}),  # it builds, not reviews
+    (PASS, "src/a.py", {"merge": []}),
+])
+def test_other_plan_steps_need_no_check_of_their_own(run, ng, merges, answer, file, work):
+    seen = run(model="claude-code", calls=[], answer=answer, work=merges(file, **work))
+    assert seen["sent_back"] == []
+    assert (ng.reports[-1]["status"], ng.reports[-1]["result"]) == ("done", answer)
+
+
+@pytest.mark.parametrize("file, ends", [("src/a.py", "error"), ("docs/guide.md", "done")])
+def test_a_review_started_over_on_the_merged_work_still_knows_what_was_merged(run, ng, merges, file, ends):
+    """Its worktree is kept: the merge is already there when it starts again."""
+    work = merges(file)
+    for _ in range(2):
+        seen = run(model="claude-code", calls=[], answer=PASS, work=work)
+        assert len(seen["sent_back"]) == (3 if ends == "error" else 0)
+        assert ng.reports[-1]["status"] == ends
 
 
 def test_the_log_is_kept_when_the_run_fails(run, ng):
