@@ -10,7 +10,8 @@ from workflow.deploy.check_command import Check
 
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 # The counts before one in a summary line: "3 passed, 1 skipped, ".
-COUNTS = r"^[= \t]*(?:\d+ [a-z]+(?:ed|s)?\s*[,|]\s*)*"
+# One way to match each: a long list of counts would otherwise take forever.
+COUNTS = r"^[= \t]*(?:\d+ [a-z]+[ \t]*[,|][ \t]*)*"
 
 # A count of failures, as the summary of a whole run gives it.
 FAILED_TESTS = re.compile("|".join([

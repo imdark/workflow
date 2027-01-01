@@ -653,3 +653,13 @@ def test_a_gate_that_breaks_lets_the_run_go_on(gate, monkeypatch, capsys):
     monkeypatch.setattr(loop_gate, "sent_back", broken)
     gate.ok("Edit", gate.edit)
     assert gate.stop() == "" and "disk full" in capsys.readouterr().err
+
+
+def test_a_long_list_of_counts_is_read_at_once():
+    # In a process of its own, so that a slow pattern fails here and doesn't hang.
+    code = ("from workflow.deploy.check_command import checks_in\n"
+            "from workflow.deploy.check_output import verdicts\n"
+            "print(verdicts(checks_in('pytest | tail'), True, '3 passed, ' * 5000 + 'x')[0][1])")
+    told = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=10,
+                          cwd=Path(__file__).parent.parent)
+    assert told.stdout.strip() == "passed", told.stderr
