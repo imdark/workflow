@@ -130,3 +130,4 @@ def test_a_gate_that_cannot_be_checked_stays_shut(run, tmp_path):
 def test_a_gate_it_cannot_read_stops_the_run_rather_than_running_ungated(tmp_path, gates):
     with pytest.raises(ValueError, match="gate"):
         Run(tmp_path, gates=gates)
+    assert not (tmp_path / "mcp.json").exists(), "it holds the token, and no run is there to remove it"

@@ -895,6 +895,9 @@ def claude_code_argv(job: Job, prompt: str, job_dir: Path,
         **automation_mcp,
         **(extra_mcp or {}),
     }}
+    # Raises on a gate it can't read: before the token is on disk, as only a
+    # run that started removes it.
+    gates = approval_gate.gates_of(job.profile)
     fd = os.open(mcp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as f:
         json.dump(mcp_config, f)
@@ -940,8 +943,7 @@ def claude_code_argv(job: Job, prompt: str, job_dir: Path,
         # Not the repo's own settings file (see repo_config).
         "--setting-sources", "user",
         "--settings", run_settings(mcp_path, rules, session_context, job.work,
-                                   subagent_repo_note(workdir) if workdir else "",
-                                   approval_gate.gates_of(profile)),
+                                   subagent_repo_note(workdir) if workdir else "", gates),
         *(["--plugin-dir", str(plugin_dir)] if plugin_dir else []),
         *(["--plugin-dir", str(skills_dir)] if skills_dir else []),
         *(["--plugin-dir", str(repo_dir)] if repo_dir else []),
