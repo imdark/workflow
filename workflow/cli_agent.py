@@ -12,8 +12,9 @@ console = Console()
 agent_app = typer.Typer(help="Serve remote agent jobs on this machine", no_args_is_help=True)
 
 
-def _client_and_device(device: Optional[str]):
-    """Resolve the registry client and which device key this machine is."""
+def _client_and_device(device: Optional[str], known: Optional[str] = None):
+    """Resolve the registry client and which device key this machine is
+    (`known`: found out before, and not asked of the registry again)."""
     from workflow.config import load_effective_config
     from workflow.deploy.jobs import JobClient
     from workflow.deploy.registry import get_registry
@@ -26,8 +27,11 @@ def _client_and_device(device: Optional[str]):
         console.print("💡 Set deploy.notesgraph.workspace, then 'wf deploy notes-login <token>'")
         raise typer.Exit(1)
 
-    registry = get_registry()
-    if device:
+    registry = get_registry() if not known else None
+    if known:
+        from types import SimpleNamespace
+        resolved = SimpleNamespace(id=known)
+    elif device:
         resolved = registry.get(device)
         if not resolved:
             console.print(f"❌ No target '{device}' registered")

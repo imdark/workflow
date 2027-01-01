@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import re
 import shutil
 import stat
 from pathlib import Path
@@ -342,6 +343,154 @@ def test_an_update_waits_on_a_session_in_use_but_only_so_long(monkeypatch):
     # It kept printing, so idleness never ended it: the cap did.
     assert "cutting" in events and out.count("tick") > 15
     assert exits and exits[0] != 0
+
+
+# --- an update that keeps the sessions ----------------------------------------------
+
+LIVES = """
+import asyncio, os, sys
+from workflow.deploy import agent_terminal, terminal_handover, terminal_serve
+from pathlib import Path
+terminal_serve.UPDATE_POLL_SECONDS = terminal_serve.QUIET_SECONDS = 0.1
+taken = terminal_handover.taken()
+lock = agent_terminal.Held(Path(sys.argv[2]))
+if taken:
+    lock.adopt(taken["lock"])
+assert lock.take()
+print("LIFE", os.getpid(), "again" if taken else "first", flush=True)
+kept = asyncio.run(terminal_serve.serve(
+    sys.argv[1], "tok", "w", "dev", allow_shell=True, direct=False,
+    stop_when=None if taken else (lambda: os.path.exists(sys.argv[3])),
+    can_keep=terminal_handover.ready, taken=taken))
+terminal_handover.restart(kept, lock.fileno())
+"""
+
+
+def test_an_update_keeps_the_sessions_running(tmp_path, monkeypatch):
+    """The service becomes the new code: same process, same shell, nothing printed lost."""
+    import subprocess
+    import sys
+
+    from workflow.deploy import agent_terminal
+
+    monkeypatch.setenv("SHELL", "/bin/sh")
+    monkeypatch.setenv("PYTHONPATH", str(Path(__file__).resolve().parents[1]))
+    script, update, lock = tmp_path / "lives.py", tmp_path / "updated", tmp_path / "lock"
+    script.write_text(LIVES)
+    attached, exits, out = [], [], []
+
+    def text():
+        return "".join(b["data"] for b in out)
+
+    async def until(what):
+        for _ in range(200):
+            if what():
+                return
+            await asyncio.sleep(0.1)
+        raise AssertionError((attached, exits, text()))
+
+    # (The stand-in's own server is needed to type with.)
+    import socketio
+    from aiohttp import web
+
+    async def scenario():
+        sio = socketio.AsyncServer(async_mode="aiohttp")
+        app = web.Application()
+        sio.attach(app)
+
+        @sio.on("terminal:device:attach")
+        async def attach(sid, body):
+            attached.append(sid)
+            shell = {"id": "s", "harness": "shell", "cols": 80, "rows": 24}
+            return {"data": {"pending": [] if out else [shell], "live": [shell] if out else []}}
+
+        @sio.on("terminal:device:exit")
+        async def exited(sid, body):
+            exits.append(body["code"])
+
+        @sio.on("terminal:device:output")
+        async def got_output(sid, body):
+            out.append(body)
+
+        async def types(data):
+            await sio.emit("terminal:stdin", {"sessionId": "s", "data": data}, to=attached[-1])
+
+        runner, url = await start(app)
+        log = open(tmp_path / "log", "w+")
+        service = subprocess.Popen([sys.executable, str(script), url, str(lock), str(update)],
+                                   stdout=log, stderr=subprocess.STDOUT)
+        try:
+            await until(lambda: out)
+            await types("mine=kept; echo before-$((40+2)); (i=0; while [ $i -lt 60 ]; do "
+                        "echo n$i-; i=$((i+1)); sleep 0.1; done) &\n")
+            await until(lambda: "before-42" in text() and "n3-" in text())
+            update.touch()
+            await until(lambda: len(set(attached)) == 2)
+            # (Nobody else could take over the terminals meanwhile, nor can now.)
+            assert not agent_terminal.Held(lock).take()
+            await until(lambda: "n59-" in text())
+            await types("echo it-is-$mine; exit 7\n")
+            await until(lambda: exits)
+            log.seek(0)
+            return service.pid, log.read()
+        finally:
+            service.kill()
+            service.wait()
+            await runner.cleanup()
+
+    pid, log = asyncio.run(scenario())
+    assert f"LIFE {pid} first" in log and f"LIFE {pid} again" in log, log
+    assert "it-is-kept" in text() and exits == [7]
+    # Every line once, in order, and each piece of output numbered where the last one ended.
+    assert [int(n) for n in re.findall(r"n(\d+)-", text())] == list(range(60))
+    at = 0
+    for piece in out:
+        assert piece["offset"] == at
+        at += len(piece["data"].encode("utf-16-le")) // 2
+
+
+def test_code_that_does_not_load_is_not_handed_the_sessions(monkeypatch):
+    """The old limits hold then."""
+    monkeypatch.setattr("workflow.deploy.terminal_serve.QUIET_SECONDS", 0.0)
+    events, exits, out = drain(monkeypatch, "sleep 30", drain_idle=0.3, can_keep=lambda: False)
+    assert "cutting" in events and "keeping" not in events
+    assert exits and "wf was updated" in out
+
+
+def test_what_a_session_prints_while_handed_over_is_not_lost():
+    asked = []
+
+    async def go():
+        sent = []
+
+        async def emit(ev, body):
+            sent.append((ev, body))
+
+        d = Device("w", "dev", emit, overrides={"claude": "cat"})
+        await d.spawn({"id": "s", "harness": "claude"})
+        d.stdin("s", "caf\u00e9\n")
+        assert d.quiet_seconds() < 0.5  # (the restart waits for a moment without typing)
+        await asyncio.sleep(0.3)
+        state = json.loads(json.dumps(await d.hand_over()))
+        # What is printed while nobody reads waits for who reads next.
+        d.stdin("s", "later\n")
+        await asyncio.sleep(0.2)
+        asked.append("".join(b["data"] for e, b in sent if e == "terminal:device:output"))
+        assert not any(e == "terminal:device:exit" for e, _ in sent)
+        nxt = Device("w", "dev", emit)
+        nxt.take_back(state)
+        await asyncio.sleep(0.3)
+        asked.append("".join(b["data"] for e, b in sent if e == "terminal:device:output"))
+        nxt.kill("s")
+        for _ in range(50):
+            if any(e == "terminal:device:exit" for e, _ in sent):
+                break
+            await asyncio.sleep(0.1)
+        assert [e for e, _ in sent].count("terminal:device:exit") == 1
+
+    asyncio.run(go())
+    assert "caf\u00e9" in asked[0] and "later" not in asked[0]
+    assert "later" in asked[1]
 
 
 # --- the service -----------------------------------------------------------------
