@@ -1288,3 +1288,18 @@ def test_a_task_run_signs_in_with_the_api_key(tmp_path, monkeypatch, started, co
     assert json.loads(path.read_text())["env"].get("ANTHROPIC_API_KEY") == expected
     job_exec._scrub(path.parent)
     assert "ANTHROPIC_API_KEY" not in json.loads(path.read_text())["env"]
+
+
+def test_with_the_credential_proxy_the_key_is_not_in_the_runs_environment(tmp_path, monkeypatch, started):
+    from workflow.deploy import api_key
+
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.setattr(api_key, "stored_key", lambda: "sk-ant-test")
+    monkeypatch.setattr("workflow.deploy.jobs._watch",
+                        lambda *a: {"result": "", "steps": 1, "session": None})
+    run_job(job(model="workflow"), config={"agent": {"credential_proxy": True}},
+            use_tmux=False, client=client())
+
+    spec = json.loads((tmp_path / "job-1234abcd" / "cmd.json").read_text())
+    assert spec.pop("proxiedKey") == "sk-ant-test"
+    assert "sk-ant-test" not in json.dumps(spec)

@@ -10,7 +10,8 @@ Where the key comes from, first found wins:
   - ANTHROPIC_API_KEY in the runner's own environment;
   - the Keychain (`wf agent api-key set`).
 `agent.api_key: false` in the wf config turns it off, so runs go back to the
-subscription.
+subscription. `agent.credential_proxy: true` gives the run a placeholder in
+the key's place, and a local proxy adds the key (credential_proxy.py).
 
 The key's balance is prepaid and separate from the subscription. A run the
 API refuses with "Credit balance is too low" goes on with the subscription
@@ -116,6 +117,9 @@ def key_source(config: dict) -> str:
     if until:
         return (f"the Claude subscription until {time.strftime('%H:%M', time.localtime(until))}: "
                 f"the key ({source}) was out of credit")
+    from workflow.deploy import credential_proxy
+    if credential_proxy.enabled(config):
+        return f"{source}, added by a local proxy (agent.credential_proxy: true)"
     return source
 
 

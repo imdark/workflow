@@ -100,7 +100,9 @@ def start(config=None, foreground: bool = False) -> dict:
     log = LOG_FILE.open("a")
     # Started from a session that already goes through the proxy, the daemon
     # would inherit its own address and capture whatever it runs itself.
-    env = {k: v for k, v in os.environ.items()
+    # Nor a task run's credential proxy, which ends with the run.
+    from workflow.deploy.credential_proxy import outside
+    env = {k: v for k, v in outside(dict(os.environ)).items()
            if k not in ("ANTHROPIC_BASE_URL", "OPENAI_BASE_URL", "ANTHROPIC_CUSTOM_HEADERS")}
     process = subprocess.Popen(
         [sys.executable, *module_args("workflow.proxy.daemon", "--serve")],

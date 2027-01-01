@@ -1815,6 +1815,7 @@ def run_job(job: Job, config: Optional[dict] = None, timeout: Optional[int] = No
     resume: Optional[str] = None
 
     env: dict = {}
+    proxied_key: Optional[str] = None
     workdir: Optional[Path] = None
     issue = repo_path = None
     rules = ""
@@ -1932,15 +1933,20 @@ def run_job(job: Job, config: Optional[dict] = None, timeout: Optional[int] = No
         if claude_job:
             # Task runs are billed to the API key when there is one (it
             # wins over the subscription); wf ai sessions never get it.
+            from workflow.deploy import credential_proxy
             from workflow.deploy.api_key import ENV_VAR, task_api_key
             api_key = task_api_key(config)
-            if api_key:
+            if api_key and credential_proxy.enabled(config):
+                proxied_key = api_key
+            elif api_key:
                 env[ENV_VAR] = api_key
         from workflow.deploy.profile_automation import write_private
         # Owner-only: its env and a profile's steps carry tokens.
         write_private(job_dir / "cmd.json", (
             {"argv": argv, "provider": provider, "env": env,
              "cwd": str(workdir) if workdir else None,
+             # For job_exec's proxy, which takes it out before anything runs.
+             **({"proxiedKey": proxied_key} if proxied_key else {}),
              **({"claude": True} if job.model in CLAUDE_MODELS or profiled else {}),
              **({"automation": automation} if automation else {}),
              **({"resumed": True} if resume else {}),

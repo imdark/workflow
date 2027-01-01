@@ -126,10 +126,14 @@ _SYSTEM_PROMPT = ("You read records of coding-agent sessions and write short, fa
 
 def _env(config: dict) -> dict:
     """The environment for a ladder call, never routed through our own proxy."""
+    from workflow.deploy.credential_proxy import MARK_BASE_URL
     from workflow.proxy.daemon import base_url
 
     env = dict(os.environ)
     own = base_url(config)
+    # In a run with a credential proxy, this address stands for that one.
+    if env.pop(MARK_BASE_URL, "").startswith(own):
+        env.pop("ANTHROPIC_BASE_URL", None)
     for name in ("ANTHROPIC_BASE_URL", "OPENAI_BASE_URL"):
         if env.get(name, "").startswith(own):
             del env[name]
