@@ -64,6 +64,7 @@ A small change edits the spec directly. A large feature can start as a proposal 
 
 ### safety
 
+- `safety/approval-gates`: Holds the tools an agent profile names until the person approves
 - `safety/push-guard`: Asks a person before a run pushes files that run by themselves
 - `safety/repo-trust-limits`: What a run takes from a repo: its settings ignored, skill grants stripped, secret files denied
 - `safety/run-hardening`: No repeat fetches of a failing site; wf never imports itself from the repo a run works in

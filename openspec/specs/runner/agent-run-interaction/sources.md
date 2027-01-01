@@ -18,7 +18,9 @@
 
 - `runner/agent-job-runner`: starts the server for every Claude Code run, names `mcp__run__approve` as the permission prompt tool, sets the tool timeouts, reads the `waiting-*` files, and prints "? asking you" in the transcript and in `wf agent logs`.
 - `runner/agent-run-loops`: what else the hook sends a run back over at the stop, and the `query_log` tool a research run's server has.
+- `runner/device-automations`: asks about a paid tool's cost over the same connection.
 - `runner/agent-run-records`: the loop and context warnings the same `PostToolUse` hook adds after the instructions.
+- `safety/approval-gates`: records each answer to `ask_user`, for the tools that wait for one.
 - `safety/push-guard`: asks its "Push it?" question over the same connection.
 - `notes-graph: runners/runner-protocol`: the routes used here (`questions`, `questions/<id>`, `questions/<id>/answer`, `title`, `artifacts`, `steer/take`) and their limits.
 - `notes-graph: agents/run-questions-and-approvals`: what a question, a permission, "Allow all" and a steering instruction are, and that each instruction is handed out once.
