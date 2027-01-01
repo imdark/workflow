@@ -13,6 +13,7 @@
 ## Tests
 
 - `tests/test_ladder_calls.py`: the call's environment, model and arguments, the ladder's own calls, the system prompt left out of the transcript.
+- `tests/test_credential_proxy.py`: a call made in a task run with a credential proxy (`test_a_ladder_call_in_the_run_is_not_captured`).
 - `tests/test_ladder_signin.py`: accounts tried in order, the messages for a failed call, the status file, missed sessions and catching up.
 - `tests/test_proxy_capture.py`: the cleaning of text, harness prompts, the cut of a long tool result.
 

@@ -1,6 +1,7 @@
 """The proxy that keeps the API key out of a task run
 (workflow/deploy/credential_proxy.py). The API is a TLS server on this machine."""
 
+import asyncio
 import base64
 import http.client
 import io
@@ -167,6 +168,36 @@ def test_a_run_behind_the_capture_proxy_gets_the_key_there(api, started):
     assert answers == [200, 403]
     assert capture.seen == [{"path": "/v1/messages?beta=true", "key": KEY, "size": 2,
                              "host": f"127.0.0.1:{capture.server_port}"}]
+
+
+def test_an_answer_given_before_the_body_was_read_still_arrives():
+    """The API can refuse a request (its balance, say) and stop reading it."""
+    class Writer:
+        def __init__(self, gone=False):
+            self.gone, self.data = gone, b""
+
+        def write(self, data):
+            self.data += data
+
+        async def drain(self):
+            if self.gone:
+                raise ConnectionResetError()
+
+        def can_write_eof(self):
+            return False
+
+        def close(self):
+            pass
+
+    async def go():
+        body, answer, run = asyncio.StreamReader(), asyncio.StreamReader(), Writer()
+        body.feed_data(b"a long body")
+        asyncio.get_running_loop().call_later(0.05, answer.feed_data, b"400 too low")
+        asyncio.get_running_loop().call_later(0.1, answer.feed_eof)
+        await credential_proxy._exchange(body, run, answer, Writer(gone=True))
+        return run.data
+
+    assert asyncio.run(go()) == b"400 too low"
 
 
 def test_the_runs_own_certificates_are_kept(api, started, tmp_path):

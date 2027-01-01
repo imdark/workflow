@@ -454,7 +454,7 @@ With `--foreground` (`-f`), `wf proxy start` SHALL print `Proxy listening on <ad
 
 ### Requirement: The background proxy does not inherit a session's proxy settings
 
-The detached proxy SHALL be started without `ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL` and `ANTHROPIC_CUSTOM_HEADERS` in its environment, and with the rest of the caller's environment.
+The detached proxy SHALL be started without `ANTHROPIC_BASE_URL`, `OPENAI_BASE_URL` and `ANTHROPIC_CUSTOM_HEADERS` in its environment, and with the rest of the caller's environment. Started from a task run with a credential proxy (see `runner/agent-service`), it SHALL also lose the variables that point at that proxy, which ends with the run.
 
 #### Scenario: started from a session that goes through the proxy
 
