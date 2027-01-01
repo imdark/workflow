@@ -5,11 +5,12 @@
 - `workflow/deploy/supervisor.py`: the supervisord config, the `wf-agent` program file, the launchd agent and systemd unit, the captured environment, install, uninstall and status (`install_program`, `uninstall`, `status`, `service_env`, `Paths`).
 - `workflow/deploy/updates.py`: noticing that wf's code changed (`code_fingerprint`, `UpdateWatch`).
 - `workflow/deploy/api_key.py`: where the API key comes from, the off switch, leaving out other logins, the out-of-credit skip, the status texts (`task_api_key`, `key_source`, `agent_env`, `mark_out_of_credit`).
+- `workflow/deploy/credential_proxy.py`: the proxy that holds the key for one run: its setting (`enabled`), certificate, token, what it reads and what it passes through (`CredentialProxy`), and the variables a process that outlives the run must lose (`outside`).
 - `workflow/deploy/prereqs.py`: the tmux check and its messages (`check_tmux`, `tmux_missing_message`, `INSTALL_COMMANDS`).
 - `workflow/cli_agent.py`: `wf agent install`, `uninstall`, `status`, `api-key`, and the tmux check and `--exit-on-update` of `wf agent serve`.
 - `workflow/cli_deploy.py`: the tmux check `wf deploy run` makes on agent targets (`_agent_prereqs_ok`).
 - `workflow/deploy/jobs.py`: the serve loop stopping its claims when told to (`serve`), and giving a task run the key (`run_job`).
-- `workflow/deploy/job_exec.py`: going on with the subscription after "Credit balance is too low" (`_after_credit_argv`), and removing the key from `cmd.json` (`_scrub`).
+- `workflow/deploy/job_exec.py`: going on with the subscription after "Credit balance is too low" (`_after_credit_argv`), removing the key from `cmd.json` (`_scrub`), and starting and ending the run's credential proxy (`run`).
 
 ## Tests
 
@@ -17,7 +18,8 @@
 - `tests/test_agent_api_key.py`: key sources, the off switch, other logins left out, the out-of-credit fallback and skip.
 - `tests/test_agent_prereqs.py`: the tmux check, its install commands and messages, `wf deploy run` and `wf agent serve` stopping without tmux.
 - `tests/test_terminal_serve.py`: a second program under the same supervisord, removing one program while another stays, a running supervisord left alone.
-- `tests/test_agent_claude_code.py`: a task run's `cmd.json` getting the key and losing it when the run is over.
+- `tests/test_agent_claude_code.py`: a task run's `cmd.json` getting the key and losing it when the run is over, and the key kept apart from the run's environment with the credential proxy on.
+- `tests/test_credential_proxy.py`: the credential proxy against a local stand-in for the API: the placeholder, the token, other hosts, a base URL the run had, running out of credit, a proxy that cannot start, the setting.
 
 ## Related specs
 

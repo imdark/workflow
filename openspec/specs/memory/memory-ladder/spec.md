@@ -95,7 +95,7 @@ For the provider `claude` (the default of `ai.provider`, and the fallback for a 
 
 ### Requirement: A ladder call does not go through wf's own proxy
 
-A ladder call SHALL run without `ANTHROPIC_BASE_URL` or `OPENAI_BASE_URL` when they start with the capture proxy's own address, without `ANTHROPIC_CUSTOM_HEADERS`, and with `DISABLE_PROMPT_CACHING=1`. A base URL that points anywhere else SHALL be kept.
+A ladder call SHALL run without `ANTHROPIC_BASE_URL` or `OPENAI_BASE_URL` when they start with the capture proxy's own address, without `ANTHROPIC_CUSTOM_HEADERS`, and with `DISABLE_PROMPT_CACHING=1`. A base URL that points anywhere else SHALL be kept. In a task run with a credential proxy (see `runner/agent-service`), `ANTHROPIC_BASE_URL` SHALL also be dropped when the address it stands for is the capture proxy's.
 
 #### Scenario: started from a session that goes through the proxy
 

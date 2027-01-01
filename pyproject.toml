@@ -34,6 +34,8 @@ dependencies = [
     # machine. Has native parts (PyAV); without it a viewer elsewhere that
     # asks for a channel gets no answer.
     "aiortc>=1.9",
+    # The credential proxy's certificate. aiortc needs it too.
+    "cryptography>=42",
 ]
 
 [project.optional-dependencies]

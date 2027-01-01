@@ -170,6 +170,66 @@ When a run is given the API key, `CLAUDE_CODE_OAUTH_TOKEN` and `ANTHROPIC_AUTH_T
 - **WHEN** the same runner starts a run that carries no key
 - **THEN** the agent's environment still has both logins
 
+### Requirement: agent.credential_proxy gives the run a placeholder for the key
+
+With `agent.credential_proxy: true` in the wf config, a run that would get the key SHALL get `ANTHROPIC_API_KEY=credential-proxy-placeholder`, `HTTPS_PROXY` set to a proxy on 127.0.0.1 that wf starts for that run, and `NODE_EXTRA_CA_CERTS` set to a file with that proxy's certificate after any certificates the run already had. The proxy SHALL end with the run. Any value but `true` SHALL leave it off, which is the default.
+
+#### Scenario: a run with the proxy
+
+- **WHEN** a run is started with the setting on
+- **THEN** its agent's environment holds the placeholder and not the key
+
+#### Scenario: not set
+
+- **WHEN** the config has no `agent.credential_proxy`
+- **THEN** the run gets the key itself in `ANTHROPIC_API_KEY`
+
+### Requirement: The run's proxy puts the key only where the placeholder was
+
+The proxy SHALL put the key in the `x-api-key` header of a request to `api.anthropic.com:443` that holds the placeholder there, and SHALL pass on a request with another key, or none, without adding the key. It SHALL pass connections to any other host through unread.
+
+#### Scenario: the placeholder
+
+- **WHEN** the agent sends the placeholder to api.anthropic.com
+- **THEN** the API receives the key
+
+#### Scenario: another key
+
+- **WHEN** the agent sends `x-api-key: sk-ant-other`
+- **THEN** the API receives `sk-ant-other`
+
+#### Scenario: another host
+
+- **WHEN** a client in the run connects to another host through the proxy
+- **THEN** it sees that host's own certificate
+
+### Requirement: Only the run can use its proxy
+
+The proxy SHALL answer 407 to a proxied connection that does not carry the run's own random token, and 403 to a direct request that does not.
+
+#### Scenario: no token
+
+- **WHEN** a program connects to the proxy without the token
+- **THEN** it is refused and nothing reaches the API
+
+### Requirement: The key is added in front of a base URL the run already had
+
+When the run's `ANTHROPIC_BASE_URL` names a host other than api.anthropic.com (the capture proxy's address, for one), the run SHALL get an address on its own proxy in its place, and the proxy SHALL put the key in the request and send it on to the original address and path.
+
+#### Scenario: a run that goes through the capture proxy
+
+- **WHEN** the run's `ANTHROPIC_BASE_URL` was the capture proxy and the agent sends the placeholder
+- **THEN** the capture proxy receives the request with the key
+
+### Requirement: A run whose proxy cannot start does not get the key
+
+With the setting on, when the proxy cannot start or the run's environment already has an `HTTPS_PROXY`, wf SHALL say in the transcript why the proxy could not start, and run the agent without the key or the placeholder, on the runner's own Claude sign-in.
+
+#### Scenario: the proxy fails
+
+- **WHEN** the proxy cannot start
+- **THEN** the agent runs with no `ANTHROPIC_API_KEY`, and the transcript says the run uses the Claude subscription
+
 ### Requirement: A key that is out of credit hands the run to the subscription
 
 When a run on the API key ends with "Credit balance is too low", wf SHALL say so in the transcript and run the agent again without the key, on the runner's own Claude sign-in. A run that had gone past its first turn SHALL continue in the same session with a prompt saying it was cut off by a billing error; one refused on its first turn SHALL be given its task again. The same error in a run that carried no key SHALL stay the run's error.
@@ -188,6 +248,15 @@ When a run on the API key ends with "Credit balance is too low", wf SHALL say so
 
 - **WHEN** a run that carries no key ends with "Credit balance is too low"
 - **THEN** the run fails with that error and the key is not skipped
+
+### Requirement: Going on with the subscription ends the run's proxy
+
+When a run behind a credential proxy is handed to the subscription, wf SHALL end the proxy and start the agent again without the placeholder and without the variables that point at the proxy.
+
+#### Scenario: out of credit behind the proxy
+
+- **WHEN** a run with `agent.credential_proxy: true` is refused for its balance
+- **THEN** the agent is started again with no `ANTHROPIC_API_KEY` and no `HTTPS_PROXY`
 
 ### Requirement: An out-of-credit key is skipped for 30 minutes
 
@@ -231,9 +300,18 @@ After a run finds the key out of credit, later task runs SHALL start without the
 - **WHEN** the keychain holds a key and the environment has `ANTHROPIC_API_KEY`
 - **THEN** the status text starts "ANTHROPIC_API_KEY"
 
+### Requirement: wf agent api-key status says when a local proxy adds the key
+
+With `agent.credential_proxy: true`, the status text of a key in use SHALL end with ", added by a local proxy (agent.credential_proxy: true)".
+
+#### Scenario: a key in the keychain and the proxy on
+
+- **WHEN** only the keychain holds a key and the config has `agent.credential_proxy: true`
+- **THEN** the status text is "the Keychain, added by a local proxy (agent.credential_proxy: true)"
+
 ### Requirement: The key is not left in the run's files
 
-When a run ends, wf SHALL remove `ANTHROPIC_API_KEY` from the run's stored command file (`cmd.json`).
+When a run ends, wf SHALL remove `ANTHROPIC_API_KEY` from the run's stored command file (`cmd.json`). A key meant for the run's credential proxy SHALL be taken out of that file before the run's setup steps or its agent start.
 
 #### Scenario: a finished run
 

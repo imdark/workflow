@@ -17,3 +17,4 @@ desktop-notifier
 aiohttp
 python-socketio
 aiortc
+cryptography

@@ -11,6 +11,8 @@ NotesGraph.
 Files in <job-dir>:
     cmd.json     written by the runner: {"argv": [...], "provider": "...",
                  "env": {...extra environment}, "cwd": "where to run" | null,
+                 "proxiedKey"?: the API key for the run's credential proxy,
+                     taken out of the file before anything runs,
                  "resumed"?: true when it resumes an interrupted attempt,
                      or the session of the run it follows up,
                  "followsUp"?: the id of the ended run it follows up,
@@ -50,6 +52,7 @@ from typing import Optional, TextIO
 from workflow.deploy.checkpoint import Checkpointer, run_base
 from workflow.deploy.api_key import (
     ENV_VAR as API_KEY_ENV, agent_env, is_out_of_credit, mark_out_of_credit)
+from workflow.deploy.credential_proxy import CredentialProxy, ProxyError
 from workflow.deploy.profile_automation import (SECRET_ENV, TOOLS_FILE, handed_over,
                                                 kill_running, retarget_tools, run_steps,
                                                 write_private)
@@ -218,6 +221,10 @@ OUT_OF_CREDIT_LINE = (
     "the Claude subscription. Add credit in the Anthropic Console to bill runs "
     "to the key again.")
 
+NO_PROXY_LINE = (
+    "! Billing: the proxy that keeps the API key out of the run could not start "
+    "({why}), so this run uses the Claude subscription.")
+
 OUT_OF_CREDIT_PROMPT = (
     "The run was cut off by a billing error, not by anything you did. It is "
     "sorted out: go on with the task from where you stopped.")
@@ -334,6 +341,9 @@ def _automation_steps(spec: dict, phase: str, cwd: Optional[str], say) -> None:
 
 def run(job_dir: Path, out: TextIO = sys.stdout) -> int:
     spec = json.loads((job_dir / "cmd.json").read_text())
+    proxied_key = spec.pop("proxiedKey", None)
+    if proxied_key:
+        write_private(job_dir / "cmd.json", spec)
     argv = spec["argv"]
     cwd = spec.get("cwd") or None
     automation = spec.get("automation") or {}
@@ -435,14 +445,23 @@ def run(job_dir: Path, out: TextIO = sys.stdout) -> int:
                 prepared, work = False, None
         # No cwd: the runner's own checkout, not the job's.
         start = run_base(job_dir, cwd)
-        extra_env = spec.get("env") or {}
-        checkpoints = Checkpointer(job_dir, cwd, start, extra_env, spec.get("job"))
+        extra_env = own_env = spec.get("env") or {}
+        proxy = None
+        checkpoints = Checkpointer(job_dir, cwd, start, own_env, spec.get("job"))
         try:
             if not prepared:
                 raise _SetupFailed()
             if stop.requested:
                 raise _Stopped()
             base_env = dict(os.environ)
+            if proxied_key:
+                proxy = CredentialProxy(proxied_key)
+                try:
+                    extra_env = {**own_env, **proxy.start(job_dir, {**base_env, **own_env})}
+                except ProxyError as e:
+                    # Never with the key itself: the setting says not to.
+                    narrator.say(NO_PROXY_LINE.format(why=e))
+                    base_env.pop(API_KEY_ENV, None)
             while True:
                 if limit:
                     talk = suspend.ClaudeTalk(job_dir, limit["afterMs"] / 1000)
@@ -474,7 +493,10 @@ def run(job_dir: Path, out: TextIO = sys.stdout) -> int:
                 # on it (api_key.task_api_key).
                 mark_out_of_credit()
                 narrator.say(OUT_OF_CREDIT_LINE)
-                extra_env = {k: v for k, v in extra_env.items() if k != API_KEY_ENV}
+                # Without the proxy's variables either: it stops here.
+                extra_env = {k: v for k, v in own_env.items() if k != API_KEY_ENV}
+                if proxy:
+                    proxy.close()
                 # The runner's own environment may be where the key came from.
                 base_env.pop(API_KEY_ENV, None)
                 argv = _after_credit_argv(argv, narrator)
@@ -495,6 +517,8 @@ def run(job_dir: Path, out: TextIO = sys.stdout) -> int:
                 talk.end()
             # Teardown must not run under an agent still writing there.
             _end_agent(proc)
+            if proxy:
+                proxy.close()
             suspended = bool(talk and talk.question and not stop.requested)
             if work and not stop.requested and not suspended:
                 _hand_on(work, cwd or os.getcwd(), narrator, code, job_dir)

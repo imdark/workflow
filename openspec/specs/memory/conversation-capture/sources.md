@@ -23,6 +23,7 @@
 - `tests/test_ssh_files.py`: the `fetch` op.
 - `tests/test_agent_watch.py`: the watch ops, the link file, the `x-wf-session` header kept from the provider, `/_wf/watch` through the proxy.
 - `tests/test_ladder_calls.py`: the background proxy's environment (`test_the_daemon_does_not_inherit_its_own_address`).
+- `tests/test_credential_proxy.py`: the variables a process that outlives a task run loses (`test_a_process_that_outlives_the_run_gets_none_of_it`).
 
 ## Related specs
 

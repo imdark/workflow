@@ -504,6 +504,30 @@ agent:
 The run's `cmd.json` loses the key when the run ends. Setup and teardown
 steps and the run's own tools never see it.
 
+Any command a run starts can read the key in its environment. To give the run
+a placeholder instead:
+
+```yaml
+# ~/.wf/config.yaml
+agent:
+  credential_proxy: true   # off by default
+```
+
+Each run then gets its own proxy on this machine, which ends with the run. The
+run reaches it through `HTTPS_PROXY`, trusts it through `NODE_EXTRA_CA_CERTS`,
+and the proxy puts the key in requests to api.anthropic.com. Other hosts pass
+through untouched, so `git`, `gh` and `curl` work as before. What to know:
+
+- It keeps the key out of the run's environment and files. It does not stop a
+  run that goes looking: the run is the same macOS user, so it can ask the
+  Keychain itself. Closing that takes a separate user.
+- Keep the key in the Keychain. One exported in the runner's own environment
+  is still in the runner's processes, where the run can find it.
+- `curl` or Python calling api.anthropic.com from inside a run fail on the
+  proxy's certificate, which only Node programs are told about.
+- If the proxy can't start, or the machine already has an `HTTPS_PROXY`, the
+  run says so and uses the subscription. It never gets the key instead.
+
 ### Keeping a Mac awake during a run
 
 On a Mac, every job `wf agent serve` runs holds off sleep until it ends
