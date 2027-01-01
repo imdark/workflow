@@ -23,7 +23,7 @@
 
 - `sessions/ai-session-launch`: `wf ai`, the session's folder, the order of the arguments wf adds, and the `x-wf-session` line that names the session in each model request.
 - `terminals/direct-terminal-channel`: the framed socket protocol reused here, the data channels that reach a session's socket from another machine, and the `watch` channel that binds a watcher to one session.
-- `memory/conversation-capture`: the watch requests and their answers (`sessions`, `transcript`, `changes`, `file`, `log`, `peek`, `pasted`), `/_wf/watch`, and the file that pairs a wf session with its conversations.
+- `memory/conversation-capture`: the watch requests and their answers (`sessions`, `transcript`, `changes`, `file`, `log`, `peek`, `pasted`, `fetch`), `/_wf/watch`, and the file that pairs a wf session with its conversations.
 - `terminals/remote-terminal`: terminal sessions NotesGraph starts, which set `WF_TERMINAL_SESSION`, use the same state hooks and state file, and report their own place.
 - `runner/device-registry`: the registry the machine's key is read from.
 - `setup/install-and-config`: `deploy.notesgraph.*` and the `ai.*` keys in `~/.wf/config.yaml`.
@@ -56,7 +56,7 @@
 - A viewer can say how big its screen is: sizes out of range, and a size said before the viewer has caught up.
 - The harness is told the size of the screen used last: wf's own terminal being typed in or resized after a viewer was used.
 - The screen is drawn again for a viewer that has just caught up.
-- A viewer that came in through one session is answered about that session only: `peek` and `pasted` for another `wf`.
+- A viewer that came in through one session is answered about that session only: `peek`, `pasted` and `fetch` for another `wf`.
 
 ## Open questions
 

@@ -378,9 +378,9 @@ With `op` `log`, `id`, `root`, `since` and `until` (seconds since 1970), the ans
 - **WHEN** `since` is `"a"` and `until` is 1
 - **THEN** the answer has `ok` false
 
-### Requirement: The peek and pasted ops are asked by wf session
+### Requirement: The peek, pasted and fetch ops are asked by wf session
 
-The `peek` and `pasted` ops SHALL take `wf`, a wf session id, and look at that session's conversations whose transcript is on the machine, newest first. Without a `wf` string the error SHALL be `not a session that can be asked about here`. When the session has no such conversation the error SHALL be `nothing is known of that session's agent on this machine`.
+The `peek`, `pasted` and `fetch` ops SHALL take `wf`, a wf session id, and look at that session's conversations whose transcript is on the machine, newest first. Without a `wf` string the error SHALL be `not a session that can be asked about here`. When the session has no such conversation the error SHALL be `nothing is known of that session's agent on this machine`.
 
 #### Scenario: a session nothing is known of
 
@@ -410,6 +410,15 @@ With `op` `peek` and an absolute `path` (else the error is `a path to peek at is
 
 - **WHEN** the path is a link in the repository that leads outside it, or `relative.txt`
 - **THEN** the answer has `ok` false
+
+### Requirement: The fetch op returns a file a session made over ssh
+
+With `op` `fetch`, `wf`, `remote` (`user@host`) and an absolute `path`, the answer SHALL give the file's `size` and its first 32 MiB as base64 `data`, got from that host by the ssh daemon (`tools/ssh-sessions`). One line of a transcript of the session MUST name both `remote` and `path`, as the answer of an `ssh_*` tool does; otherwise the error SHALL be `not a file this session made or changed over ssh`. When the daemon cannot give the file, the answer SHALL have `ok` false and say why.
+
+#### Scenario: a file the session was told of, and another
+
+- **WHEN** a file is fetched that an `ssh_exec` answer in the transcript lists, and then one on the same host that nothing names
+- **THEN** the first answer holds the file and the second has `ok` false
 
 ### Requirement: The pasted op returns a picture pasted into a session
 

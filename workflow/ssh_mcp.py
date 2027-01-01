@@ -146,7 +146,8 @@ def build_server():
         timeout: Annotated[float, f"Seconds to wait (at most {MAX_WAIT_SECONDS}); a command still running after it keeps running (follow with ssh_read)"] = 90,
         max_output: Annotated[int, "Characters kept per stream; longer output keeps its end"] = 30000,
     ) -> str:
-        """Run a command in an open session. Returns stdout, stderr, exit_code and cwd; stdin is /dev/null."""
+        """Run a command in an open session. Returns stdout, stderr, exit_code and cwd; stdin is /dev/null.
+        `files`, when there, are the files it made (A) or changed (M) on `remote`, each with its size in bytes."""
         timeout = min(float(timeout), MAX_WAIT_SECONDS)
         return await _atool("exec", timeout + SLACK_SECONDS, session_id=session_id, command=command,
                      timeout=timeout, max_output=max_output)
