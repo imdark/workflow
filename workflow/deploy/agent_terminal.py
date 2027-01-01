@@ -57,6 +57,16 @@ class Held:
         self._file = handle
         return True
 
+    def fileno(self) -> Optional[int]:
+        """The open file the lock is on, while it is ours."""
+        return self._file.fileno() if self._file is not None else None
+
+    def adopt(self, fd: Optional[int]) -> None:
+        """Hold the lock that this process had before it became new code
+        (terminal_handover): it is on the open file `fd`."""
+        if fd is not None:
+            self._file = os.fdopen(fd, "a+")
+
     def holder(self) -> Optional[int]:
         """The process that wrote itself into the lock last, for saying who has it."""
         try:

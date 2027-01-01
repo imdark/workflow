@@ -26,7 +26,8 @@ def terminal_serve(
     cwd: Optional[Path] = typer.Option(None, "--cwd", help="Folder harnesses start in"),
     exit_on_update: bool = typer.Option(
         False, "--exit-on-update",
-        help="When wf's code changes, exit once no session is running, or once "
+        help="When wf's code changes, go on as the new code, sessions and all. "
+             "Where that can't be done, exit once no session is running, or once "
              "those left are idle for 15 minutes, or after 2 hours (for a "
              "supervisor to restart it on the new code; see `wf terminal install`)"),
 ):
@@ -47,9 +48,13 @@ def terminal_serve(
     keeps it to the same machine or network).
     """
     from workflow.cli_agent import _client_and_device
+    from workflow.deploy import terminal_handover
     from workflow.deploy.terminal_serve import NotesGraphMcp, serve
 
-    client, target = _client_and_device(device)
+    # (First of all: nothing started from here is to have the sessions' terminals.)
+    taken = terminal_handover.taken()
+    # (With sessions in hand, NotesGraph being out of reach just now must not end them.)
+    client, target = _client_and_device(device, *([taken.get("device")] if taken else []))
     if not client.token:
         console.print("❌ No NotesGraph token; run 'wf deploy notes-login <token>'")
         raise typer.Exit(1)
@@ -75,8 +80,10 @@ def terminal_serve(
         elif kind == "attached":
             console.print(f"   [green]✓[/green] connected to {client.url}")
         elif kind == "stopping":
-            console.print(f"♻️  wf was updated: exiting to restart on the new code once the "
-                          f"sessions here ({detail} running) are done or idle")
+            console.print(f"♻️  wf was updated: restarting on the new code "
+                          f"({detail} session(s) running)")
+        elif kind == "keeping":
+            console.print(f"♻️  Restarting on the new code; the {detail} session(s) here go on")
         elif kind == "cutting":
             console.print(f"♻️  Done waiting: ending {detail} idle or long-running "
                           "session(s) to restart")
@@ -93,6 +100,8 @@ def terminal_serve(
 
     from workflow.deploy import agent_terminal
     lock = agent_terminal.Held()
+    if taken:
+        lock.adopt(taken.get("lock"))
     waited = False
     try:
         while not lock.take():
@@ -110,15 +119,19 @@ def terminal_serve(
         return
 
     try:
-        asyncio.run(serve(client.url, client.token, client.workspace, target.id,
+        kept = asyncio.run(serve(client.url, client.token, client.workspace, target.id,
                           cwd=str(cwd.resolve()) if cwd else None, overrides=overrides,
                           allow_shell=allow_shell, mcp=mcp, stop_when=stop_when,
                           on_event=on_event, direct=direct,
                           ice_servers=settings.get("ice_servers"),
-                          local_socket=terminal_direct.LOCAL_SOCKET if direct else None))
+                          local_socket=terminal_direct.LOCAL_SOCKET if direct else None,
+                          can_keep=terminal_handover.ready if exit_on_update else None,
+                          taken=taken))
     except KeyboardInterrupt:
         console.print("\n🛑 Stopped")
         return
+    if kept is not None:
+        terminal_handover.restart({**kept, "device": target.id}, lock.fileno())
     if stop_when is not None:
         console.print("♻️  Exiting for the update")
 
@@ -131,8 +144,7 @@ def terminal_install(
     """Run `wf terminal serve` as a service, beside the agent runner.
 
     Same supervisord as `wf agent install`: started at login, and back on the
-    new code after a `git pull` in wf's checkout, once no session is running
-    (idle sessions hold the restart up for 15 minutes, busy ones for 2 hours).
+    new code after a `git pull` in wf's checkout, with its sessions still running.
     Logs: ~/.wf/logs/wf-terminal.log.
     """
     from workflow.cli_agent import _client_and_device

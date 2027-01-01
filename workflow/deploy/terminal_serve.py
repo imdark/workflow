@@ -71,6 +71,10 @@ UPDATE_POLL_SECONDS = 10.0
 DRAIN_IDLE_SECONDS = 15 * 60.0
 # ...and after this long the restart goes ahead whatever is still running.
 DRAIN_MAX_SECONDS = 2 * 60 * 60.0
+# Where the sessions can be kept over the restart (terminal_handover) it waits
+# only for a moment when nobody has typed into one for this long: what is
+# typed while the service is away from NotesGraph is lost.
+QUIET_SECONDS = 5.0
 # How often each session is looked at for where it works now (see Device.look_places).
 PLACE_POLL_SECONDS = 2.0
 # Output kept per session while the socket is down, sent on reconnect.
@@ -233,6 +237,16 @@ class Pty:
     active: float = 0.0
     # wf's own Claude, whose hooks say where it works (else its process's folder does).
     hooked: bool = False
+    # When it was last typed into.
+    typed: float = 0.0
+    # What it printed that is not sent on yet; then KEEP, to stop reading it and leave it running.
+    queue: Optional[asyncio.Queue] = None
+    # The start of a character whose rest has not been read yet.
+    tail: bytes = b""
+
+
+# Put in a session's queue: stop here, the session goes on (Device.hand_over).
+KEEP = object()
 
 
 @dataclass
@@ -399,7 +413,7 @@ class Device:
 
     async def _pump(self, p: Pty) -> None:
         loop = asyncio.get_running_loop()
-        queue: asyncio.Queue = asyncio.Queue()
+        queue = p.queue = asyncio.Queue()
 
         def on_readable():
             try:
@@ -411,10 +425,14 @@ class Device:
                 loop.remove_reader(p.fd)
 
         loop.add_reader(p.fd, on_readable)
-        decoder_tail = b""
+        decoder_tail = p.tail
+        kept = False
         try:
             while True:
                 data = await queue.get()
+                if data is KEEP:
+                    kept, p.tail = True, decoder_tail
+                    return
                 if not data:
                     break
                 p.active = self.clock()
@@ -433,19 +451,24 @@ class Device:
                 if text:
                     await self._output(p.id, text)
         finally:
-            code = await self._reap(p)
-            self.ptys.pop(p.id, None)
-            try:
-                os.close(p.fd)
-            except OSError:
-                pass
-            if p.session_dir:
-                shutil.rmtree(p.session_dir, ignore_errors=True)
-            from workflow.ai_state import clear_state
-            clear_state(p.id, *([self.state_dir] if self.state_dir else []))
-            self.places.pop(p.id, None)
-            self._ended(p.id)
-            await self._send("terminal:device:exit", {**self._ref(p.id), "code": code})
+            if not kept:
+                await self._over(p)
+
+    async def _over(self, p: Pty) -> None:
+        """Session `p` has closed its terminal: wait for it to end, and say so."""
+        code = await self._reap(p)
+        self.ptys.pop(p.id, None)
+        try:
+            os.close(p.fd)
+        except OSError:
+            pass
+        if p.session_dir:
+            shutil.rmtree(p.session_dir, ignore_errors=True)
+        from workflow.ai_state import clear_state
+        clear_state(p.id, *([self.state_dir] if self.state_dir else []))
+        self.places.pop(p.id, None)
+        self._ended(p.id)
+        await self._send("terminal:device:exit", {**self._ref(p.id), "code": code})
 
     async def _reap(self, p: Pty) -> int:
         for _ in range(50):
@@ -502,7 +525,7 @@ class Device:
     def stdin(self, session_id: str, data: str) -> None:
         p = self.ptys.get(str(session_id))
         if p:
-            p.active = self.clock()
+            p.active = p.typed = self.clock()
             os.write(p.fd, data.encode("utf-8"))
 
     def resize(self, session_id: str, cols: int, rows: int) -> None:
@@ -520,6 +543,59 @@ class Device:
         """How long since any session printed or was typed into."""
         now = self.clock()
         return min((now - p.active for p in self.ptys.values()), default=0.0)
+
+    def quiet_seconds(self) -> float:
+        """How long since any session was typed into."""
+        now = self.clock()
+        return min((now - p.typed for p in self.ptys.values()), default=now)
+
+    async def hand_over(self) -> dict:
+        """Stop reading the sessions and say all there is to know of them, for
+        another Device to go on with (`take_back`). They run on meanwhile:
+        what they print waits in their ptys."""
+        loop = asyncio.get_running_loop()
+        # (One being started just now is let start.)
+        while any(p.reader is None for p in self.ptys.values()):
+            await asyncio.sleep(0.01)
+        readers = []
+        for p in list(self.ptys.values()):
+            readers.append(p.reader)
+            # (Not begun reading yet: give it its turn.)
+            while p.queue is None:
+                await asyncio.sleep(0)
+            if p.id not in self.ptys:
+                continue
+            loop.remove_reader(p.fd)
+            p.queue.put_nowait(KEEP)
+        # (What was read already is sent on, or kept for when NotesGraph is back. One that
+        # ended by now ends as ever.)
+        await asyncio.gather(*readers, return_exceptions=True)
+        rings = self.direct.rings if self.direct else {}
+        return {
+            "sessions": [{
+                "id": p.id, "pid": p.pid, "fd": p.fd, "killed": p.killed, "hooked": p.hooked,
+                "active": p.active, "typed": p.typed, "tail": p.tail.hex(),
+                "session_dir": str(p.session_dir) if p.session_dir else None,
+                "printed": self.printed.get(p.id, 0),
+                "recent": [[o, text] for o, text in rings[p.id].since(-1)] if p.id in rings else [],
+            } for p in self.ptys.values()],
+            "backlog": {sid: list(queue) for sid, queue in self.backlog.items() if queue},
+        }
+
+    def take_back(self, state: dict) -> None:
+        """Go on with the sessions of `hand_over`, in the process that started them."""
+        for s in state["sessions"]:
+            p = Pty(id=s["id"], pid=s["pid"], fd=s["fd"], killed=s["killed"], hooked=s["hooked"],
+                    active=s["active"], typed=s["typed"], tail=bytes.fromhex(s["tail"]),
+                    session_dir=Path(s["session_dir"]) if s["session_dir"] else None)
+            self.ptys[p.id] = p
+            self.printed[p.id] = s["printed"]
+            if self.direct:
+                for offset, text in s["recent"]:
+                    self.direct.rings.setdefault(p.id, terminal_direct.Ring()).add(offset, text)
+            p.reader = asyncio.create_task(self._pump(p))
+        for sid, queue in state["backlog"].items():
+            self.backlog[sid] = deque((event, payload) for event, payload in queue)
 
     async def kill_all(self, notice: Optional[str] = None) -> None:
         for p in list(self.ptys.values()):
@@ -540,7 +616,9 @@ async def serve(url: str, token: str, workspace_id: str, device_key: str,
                 drain_max: Optional[float] = None,
                 direct: bool = True,
                 ice_servers: Optional[list] = None,
-                local_socket: Optional[Path] = None) -> None:
+                local_socket: Optional[Path] = None,
+                can_keep: Optional[Callable[[], bool]] = None,
+                taken: Optional[dict] = None) -> Optional[dict]:
     """Stay connected and run sessions until cancelled.
 
     With `stop_when` (an UpdateWatch), returns once it says so and no session
@@ -549,6 +627,11 @@ async def serve(url: str, token: str, workspace_id: str, device_key: str,
     the wait is bounded: sessions all idle for `drain_idle` seconds (default
     DRAIN_IDLE_SECONDS), or still running `drain_max` seconds after the update
     (default DRAIN_MAX_SECONDS), are ended for the restart.
+
+    With `can_keep` (terminal_handover.ready) the sessions need not end for
+    it: once `stop_when` says so, `can_keep` does too, and nobody has typed
+    for QUIET_SECONDS, returns the running sessions (Device.hand_over), for
+    the caller to hand to the new code, which gives them here as `taken`.
 
     With `direct`, viewers on this machine are taken at `local_socket` (a
     Unix socket; None: nowhere), and (with aiortc installed) a browser that
@@ -588,7 +671,13 @@ async def serve(url: str, token: str, workspace_id: str, device_key: str,
         watching = session_direct.Pipes(signal, ice_servers, on_event=on_event,
                                         here=lambda sid: sid in device.ptys)
     signalling: set = set()
+    if taken:
+        # (Before connecting: a session not known here is said to be over.)
+        device.take_back(taken)
     stopping = False
+    # Whether the sessions go on over the restart, as far as is known.
+    keeping = can_keep is not None
+    kept = None
     # Past waiting: what is asked for now is left for the next process.
     leaving = False
     notice = None
@@ -628,7 +717,7 @@ async def serve(url: str, token: str, workspace_id: str, device_key: str,
         on_event("spawn", session)
         await device.spawn(session)
         sid = str(session.get("id") or "")
-        if stopping and sid in device.ptys:
+        if stopping and not keeping and sid in device.ptys:
             # Started on the old code while waiting to restart: said, as the
             # restart may end it once everything here is idle.
             await device._output(sid, "[wf] wf was updated and restarts once the sessions here are "
@@ -692,6 +781,21 @@ async def serve(url: str, token: str, workspace_id: str, device_key: str,
                     if not device.ptys:
                         leaving = True
                         break
+                    def moment():
+                        return (device.quiet_seconds() >= QUIET_SECONDS
+                                or device.clock() - since >= drain_max)
+
+                    if can_keep and moment():
+                        # (Asked each time: code being changed may load a moment later.)
+                        keeping = await asyncio.to_thread(can_keep)
+                        if keeping and moment() and device.ptys:
+                            leaving = True
+                            on_event("keeping", len(device.ptys))
+                            kept = await device.hand_over()
+                            break
+                    if keeping:
+                        await asyncio.sleep(min(1.0, UPDATE_POLL_SECONDS))
+                        continue
                     if (device.idle_seconds() >= drain_idle
                             or device.clock() - since >= drain_max):
                         leaving = True
@@ -701,7 +805,15 @@ async def serve(url: str, token: str, workspace_id: str, device_key: str,
                 await asyncio.sleep(UPDATE_POLL_SECONDS)
     finally:
         places.cancel()
-        await device.kill_all(notice)
+        if kept is None:
+            await device.kill_all(notice)
+        else:
+            try:
+                # Answered once all that was sent before it has been taken in.
+                await sio.call("terminal:device:attach",
+                               {"workspaceId": workspace_id, "deviceKey": device_key}, timeout=5)
+            except Exception:  # not connected, say: what was not sent is handed over
+                pass
         if device.direct:
             await device.direct.close()
         if pipes:
@@ -709,3 +821,4 @@ async def serve(url: str, token: str, workspace_id: str, device_key: str,
         if watching:
             await watching.close()
         await sio.disconnect()
+    return kept

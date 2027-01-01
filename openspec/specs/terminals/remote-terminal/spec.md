@@ -227,9 +227,27 @@ Every 2 seconds the device SHALL look at where each session works and send `term
 - **WHEN** a session started in folder `a` changes to folder `b`, is looked at twice, and then its hooks write the folder `/code/wt` and the conversation `conv-9`
 - **THEN** two places are sent: `cwd` `b`, then `cwd` `/code/wt` with `conversation` `conv-9`
 
+### Requirement: An update of wf keeps the sessions running
+
+With `--exit-on-update`, once wf's code has changed, the process SHALL become the new code with its sessions still running, keeping its process id and its lock. It SHALL do so once nobody has typed into a session for 5 seconds, or 2 hours after it saw the update, and only when the new code loads and takes sessions in the form they are handed over in.
+
+#### Scenario: a shell with a variable set
+
+- **WHEN** an update is seen while a shell runs in which a variable was set
+- **THEN** the process attaches again under the same process id, the shell still has the variable, and `exit 7` in it is reported with code 7
+
+### Requirement: Nothing a session prints during an update is lost
+
+When the process becomes the new code it SHALL keep each session's output offset, its output not sent yet and its recent output, and SHALL send afterwards what the session printed meanwhile. What is handed over SHALL be readable by the user only and SHALL NOT be left on disk.
+
+#### Scenario: a shell with a job printing
+
+- **WHEN** an update is seen while a job in a shell prints a numbered line every tenth of a second
+- **THEN** every line arrives once and in order, with offsets that follow on each other
+
 ### Requirement: An update of wf waits for sessions, within limits
 
-With `--exit-on-update`, once wf's code has changed the process SHALL check every 10 seconds and exit when no session runs. It SHALL end the sessions and exit once every session has neither printed nor been typed into for 15 minutes, or 2 hours after it saw the update. Sessions it ends SHALL first be told "[wf] wf was updated and is restarting: session ended".
+With `--exit-on-update`, once wf's code has changed the process SHALL check every 10 seconds and exit when no session runs. When the sessions cannot be kept, because the new code does not load or takes them in another form, it SHALL end the sessions and exit once every session has neither printed nor been typed into for 15 minutes, or 2 hours after it saw the update. Sessions it ends SHALL first be told "[wf] wf was updated and is restarting: session ended".
 
 #### Scenario: nothing running
 
@@ -246,13 +264,18 @@ With `--exit-on-update`, once wf's code has changed the process SHALL check ever
 - **WHEN** the idle limit is 0.3 seconds and a session sleeps, or the limits are 0.5 and 1.5 seconds and a session keeps printing
 - **THEN** each is ended with a non-zero code, the idle one after output holding "wf was updated", the busy one only at the longer limit
 
+#### Scenario: the new code does not load
+
+- **WHEN** an update is seen, the new code does not load, and a session is idle past the limit
+- **THEN** the session is ended after output holding "wf was updated"
+
 ### Requirement: Sessions asked for while waiting to restart still start
 
-While the process waits for sessions before a restart, it SHALL still start a session asked for, and SHALL print in it "[wf] wf was updated and restarts once the sessions here are idle: this one may be ended then". Once it has decided to exit it SHALL ignore `terminal:spawn`, leaving the session for the next process to find as pending.
+While the process waits for sessions before a restart, it SHALL still start a session asked for and, when the sessions are not expected to be kept, SHALL print in it "[wf] wf was updated and restarts once the sessions here are idle: this one may be ended then". Once it has decided to exit it SHALL ignore `terminal:spawn`, leaving the session for the next process to find as pending.
 
 #### Scenario: a shell asked for during the wait
 
-- **WHEN** an update is seen while session `s` runs and the gateway then asks for a shell `t`
+- **WHEN** an update is seen while session `s` runs, sessions cannot be kept, and the gateway then asks for a shell `t`
 - **THEN** both `s` and `t` are started and `t`'s output holds "may be ended"
 
 ### Requirement: Stopping ends the sessions
@@ -312,7 +335,7 @@ When `wf agent serve --exit-on-update` has finished its jobs for an update of wf
 
 ### Requirement: wf terminal serve says what it serves
 
-`wf terminal serve` SHALL print the target it serves, with "(shell allowed)" when `terminal.allow_shell` is on, "connected to <url>" after each attach, a line with the harness and the first 8 characters of the id for each `terminal:spawn`, a line when it starts waiting for sessions before a restart and one when it stops waiting, "Exiting for the update" when it exits for one, and "Stopped" on Ctrl-C.
+`wf terminal serve` SHALL print the target it serves, with "(shell allowed)" when `terminal.allow_shell` is on, "connected to <url>" after each attach, a line with the harness and the first 8 characters of the id for each `terminal:spawn`, a line when it sees an update with sessions running, one when it restarts with them going on or stops waiting for them, "Exiting for the update" when it exits for one, and "Stopped" on Ctrl-C.
 
 #### Scenario: a shell is allowed
 

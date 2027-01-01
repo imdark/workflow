@@ -3,6 +3,7 @@
 ## Code
 
 - `workflow/deploy/terminal_serve.py`: the device side: the connection and its events (`serve`), a harness's command (`harness_argv`), wf's own Claude (`claude_launch`, `NotesGraphMcp`), sessions in a pseudo-terminal, output, exits, the backlog and places (`Device`), and the limits (`CHUNK`, `BACKLOG_LIMIT`, `DRAIN_IDLE_SECONDS`, `DRAIN_MAX_SECONDS`, `UPDATE_POLL_SECONDS`, `PLACE_POLL_SECONDS`, `SESSION_ID`, `MODEL`).
+- `workflow/deploy/terminal_handover.py`: becoming the new code with the sessions still running (`ready`, `restart`, `taken`, `FORMAT`); what is handed over is made and taken back in `terminal_serve.py` (`Device.hand_over`, `Device.take_back`, `QUIET_SECONDS`).
 - `workflow/cli_terminal.py`: `wf terminal serve`, `install`, `uninstall` and `status`, and what `serve` prints.
 - `workflow/deploy/agent_terminal.py`: the lock (`Held`, `LOCK`), whether the runner serves terminals (`wanted`, `for_runner`), and how it gives way (`Terminals`, `service_installed`).
 - `workflow/cli_agent.py`: where `wf agent serve` starts its terminals and waits for them on an update (`agent_serve`), and how the workspace, target and token are found (`_client_and_device`).
@@ -16,7 +17,7 @@
 
 ## Tests
 
-- `tests/test_terminal_serve.py`: commands, the shell switch, sessions, folders, wf's own Claude, the environment, a fake gateway, updates, the service, session ids, a dropped connection, places.
+- `tests/test_terminal_serve.py`: commands, the shell switch, sessions, folders, wf's own Claude, the environment, a fake gateway, updates, an update that keeps the sessions, the service, session ids, a dropped connection, places.
 - `tests/test_agent_terminal.py`: the lock, the runner's terminals, giving way, a failure to serve.
 - `tests/test_terminal_direct.py`: output offsets (`test_output_is_numbered_where_it_starts`).
 
@@ -57,6 +58,8 @@
 - The end of a session is reported with how it ended: the kill after 5 seconds and the negative signal number.
 - A dropped connection does not stop a harness or lose its exit: the 512 × 1024 character limit.
 - The gateway is told where each session works: the 2 second interval, `conversationCwd`, and saying places again after an attach.
+- An update of wf keeps the sessions running: the 2 hour limit on waiting for a pause in typing.
+- Nothing a session prints during an update is lost: who can read what is handed over.
 - An update of wf waits for sessions, within limits: the 10 second check and the default limits of 15 minutes and 2 hours.
 - Sessions asked for while waiting to restart still start: ignoring `terminal:spawn` once the process has decided to exit.
 - Stopping ends the sessions.
