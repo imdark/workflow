@@ -44,7 +44,11 @@ class Proc:
 def talk(tmp_path, monkeypatch):
     made = suspend.ClaudeTalk(tmp_path, 60, clock=lambda: 100.0)
     made.proc = Proc()
-    monkeypatch.setattr(suspend, "kill_tree", lambda proc: setattr(proc, "killed", True))
+
+    def kill_tree(proc, still):
+        proc.killed = still()
+        return proc.killed
+    monkeypatch.setattr(suspend, "kill_tree", kill_tree)
     monkeypatch.setattr(made, "spent", lambda: {"costUsd": 0.5, "tokens": 9})
     return made
 
@@ -118,6 +122,24 @@ def test_an_answer_while_the_spend_is_read_calls_it_off(talk, tmp_path, monkeypa
     feed(talk, calls("ask"))
     monkeypatch.setattr(talk, "spent", lambda: (tmp_path / "waiting-q1").unlink())
     assert not talk._maybe_suspend() and not talk.proc.killed and talk.question is None
+
+
+def test_an_answer_while_its_processes_are_listed_leaves_it_running(tmp_path, monkeypatch):
+    proc = subprocess.Popen([sys.executable, "-c", "import sys; print(sys.stdin.readline())"],
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    talk = suspend.ClaudeTalk(tmp_path, 60)
+    talk.proc = proc
+    monkeypatch.setattr(talk, "spent", lambda: None)
+    ask_file(tmp_path)
+    feed(talk, calls("ask"))
+    monkeypatch.setattr(suspend, "descendants",
+                        lambda pid: (tmp_path / "waiting-q1").unlink() or [])
+    try:
+        assert not talk._maybe_suspend() and talk.question is None
+        assert proc.communicate("the answer\n", timeout=10)[0].strip() == "the answer"
+        assert proc.returncode == 0
+    finally:
+        proc.kill()
 
 
 def test_the_input_closes_at_the_runs_own_result(talk):

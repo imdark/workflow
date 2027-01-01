@@ -218,16 +218,28 @@ def descendants(pid: int) -> list:
     return found
 
 
-def kill_tree(proc: subprocess.Popen) -> None:
+def kill_tree(proc: subprocess.Popen, still: Callable[[], bool] = lambda: True) -> bool:
     """SIGKILL Claude, then what it had started. Claude goes first, so it
-    never sees a server or hook fail."""
-    under = descendants(proc.pid)
-    proc.kill()
+    never sees a server or hook fail. Listing what it started takes a moment,
+    so it is paused meanwhile: when `still` is then false, it goes on
+    untouched, and False is returned."""
+    proc.send_signal(signal.SIGSTOP)
+    killed = False
+    try:
+        under = descendants(proc.pid)
+        if not still():
+            return False
+        proc.kill()
+        killed = True
+    finally:
+        if not killed:
+            proc.send_signal(signal.SIGCONT)
     for pid in under:
         try:
             os.kill(pid, signal.SIGKILL)
         except (ProcessLookupError, PermissionError):
             pass
+    return True
 
 
 def tokens_of(by_model: Optional[dict]) -> Optional[int]:
@@ -387,10 +399,15 @@ class ClaudeTalk:
         if question is None:
             return False
         spent = self.spent()
-        # Asking took a moment: the answer may have come meanwhile.
-        still = self._waited_out()
-        if still is None or still["id"] != question["id"] or self._over.is_set():
+
+        def still() -> bool:
+            # Asking took a moment: the answer may have come meanwhile.
+            now = self._waited_out()
+            return now is not None and now["id"] == question["id"] and not self._over.is_set()
+        # Checked again with Claude paused. An answer takes its marker away
+        # before it reaches Claude, so with the marker there, Claude has done
+        # nothing with one.
+        if not still() or not kill_tree(self.proc, still):
             return False
         self.question, self.spent_at_end = question, spent
-        kill_tree(self.proc)
         return True
