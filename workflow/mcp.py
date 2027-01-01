@@ -17,6 +17,11 @@ from workflow import gale_mcp  # noqa: E402
 
 gale_mcp.register(mcp)
 
+# Who uses a symbol, and where it is declared, from one shared TypeScript server.
+from workflow import code_index  # noqa: E402
+
+code_index.register(mcp)
+
 
 @mcp.tool()
 def get_current_task_info() -> str:

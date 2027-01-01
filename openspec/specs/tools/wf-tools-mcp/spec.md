@@ -7,7 +7,7 @@
 
 ### Requirement: The server is named wf-tools and speaks MCP on stdio
 
-Running the module `workflow.mcp` with no argument SHALL serve an MCP server named `wf-tools` on standard input and output. It SHALL offer the tools in this spec and the `gale_*` tools.
+Running the module `workflow.mcp` with no argument SHALL serve an MCP server named `wf-tools` on standard input and output. It SHALL offer the tools in this spec, the `gale_*` tools, `find_references` and `find_definition`.
 
 #### Scenario: the server is started in a repository folder
 
