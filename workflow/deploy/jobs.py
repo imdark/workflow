@@ -54,6 +54,9 @@ HEARTBEAT_SECONDS = 60
 DEFAULT_POLL_SECONDS = 5
 # How often a running job's new transcript text is sent up.
 TICK_SECONDS = 2
+# The waits between tries at reporting a finished run. With each try's own
+# timeout they stay within the lease, so nobody claims the job meanwhile.
+DONE_RETRY_SECONDS = (2, 5, 15, 30)
 # Per-job working directories: prompt, transcript, result.
 JOB_ROOT = Path.home() / ".wf" / "agent-jobs"
 # Jobs one runner works on at once.
@@ -1952,6 +1955,22 @@ class _Reporter:
         return self.stop_reason is not None
 
 
+def _report_done(client: JobClient, job_id: str, **fields) -> None:
+    """Report a run that finished, trying again while the server can't be
+    reached or fails: its work is done, and one lost report must not turn it
+    into an error. An answer that refuses the report is final."""
+    for wait in (*DONE_RETRY_SECONDS, None):
+        try:
+            client.report(job_id, status="done", **fields)
+            return
+        except ClaimLost:
+            raise
+        except NotesGraphError as e:
+            if wait is None or getattr(e, "status", 500) < 500:
+                raise
+        time.sleep(wait)
+
+
 def _run_automation(client: JobClient, job: Job, config, emit) -> bool:
     """Run an automation job's code and report how it ended."""
     emit("claimed", job, "")
@@ -1960,8 +1979,8 @@ def _run_automation(client: JobClient, job: Job, config, emit) -> bool:
         result = automations.run_automation(job.payload or {}, job.secrets,
                                              on_tick=reporter,
                                              caffeinate=keep_awake(config or {}))
-        client.report(job.id, status="done", result=result,
-                      **({"logAppend": reporter.pending} if reporter.pending else {}))
+        _report_done(client, job.id, result=result,
+                     **({"logAppend": reporter.pending} if reporter.pending else {}))
         emit("done", job)
         return True
     except automations.AutomationCancelled:
@@ -2040,10 +2059,10 @@ def _run_claimed(client: JobClient, job: Job, config, emit) -> bool:
     try:
         outcome = run_job(job, config, on_tick=reporter,
                           use_tmux=session is not None, client=client, folder=folder)
-        client.report(job.id, status="done", result=outcome["result"],
-                      steps=outcome["steps"], **outcome.get("usage", {}),
-                      **({"changes": outcome["changes"]} if outcome.get("changes") else {}),
-                      **({"logAppend": reporter.pending} if reporter.pending else {}))
+        _report_done(client, job.id, result=outcome["result"],
+                     steps=outcome["steps"], **outcome.get("usage", {}),
+                     **({"changes": outcome["changes"]} if outcome.get("changes") else {}),
+                     **({"logAppend": reporter.pending} if reporter.pending else {}))
         # Done and reported: nothing will continue it. A failed run keeps its
         # checkpoint, to be continued from.
         _discard(folder)

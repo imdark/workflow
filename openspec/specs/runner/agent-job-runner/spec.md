@@ -169,6 +169,20 @@ A runner whose job folder another runner has taken over SHALL end its run as one
 - **WHEN** B starts the job while A is still preparing it
 - **THEN** A launches nothing
 
+### Requirement: A finished run's report is tried again
+
+When the `done` report of a finished run, of kind `automation` too, gets no answer or a server error (5xx), the runner SHALL send it again after 2, 5, 15 and 30 seconds. So SHALL it when the report is refused for its claim and the job cannot be read. If the last try fails too, or the server refuses the report with another error, the runner SHALL report the job as `error` with the reason.
+
+#### Scenario: one failed read
+
+- **WHEN** the `done` report is answered 409, reading the job fails once, and the job is still this runner's
+- **THEN** the job is reported `done` at the second try, and never `error`
+
+#### Scenario: the server stays away
+
+- **WHEN** every try fails
+- **THEN** `done` was sent 5 times, and then one `error` report
+
 ### Requirement: Each job has its own folder
 
 A job SHALL keep its files in `~/.wf/agent-jobs/<job id>/`: `cmd.json` (what to run, readable by the owner only), `log.txt` (the transcript), `result.json`, and `exit_code`, written last and by rename, whose presence means the run is over. A new attempt at the same job SHALL first delete `log.txt`, `result.json`, `exit_code`, `stopped` and every `waiting-*` file. `mcp.json`, which holds the NotesGraph token, SHALL be mode 0600 and SHALL be deleted when the run ends.

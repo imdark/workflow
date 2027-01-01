@@ -17,7 +17,7 @@
 ## Tests
 
 - `tests/test_agent_jobs.py`: claiming, slots, the reporter, the prompt, narration, command jobs, routing of the model choice, cost and changes in reports, keeping a Mac awake.
-- `tests/test_agent_job_claims.py`: the claim sent with each report, a run whose claim is lost, a job given to its own runner again, two runners on one machine (with tmux and without).
+- `tests/test_agent_job_claims.py`: the claim sent with each report, a run whose claim is lost, a job given to its own runner again, two runners on one machine (with tmux and without), the tries at a finished run's report.
 - `tests/test_agent_claude_code.py`: the Claude Code command line, `mcp.json`, allowed tools, profiles and their skills, research and OmniSeek, workflow jobs as tasks, the claude-code worktree, the time limit and waiting markers.
 - `tests/test_agent_logs.py`: `wf agent logs` and following a job.
 - `tests/test_agent_prereqs.py`: `wf agent serve` refuses to start without tmux.
@@ -94,7 +94,6 @@
 - A comment in `claude_code_argv` says a run's time limit bounds it in place of a turn limit, and `_watch` leaves time spent on an open question out of that limit (tested in `tests/test_agent_claude_code.py`). `wf agent serve` gives a time limit only to command jobs, which cannot ask. Is a time limit for Claude Code jobs meant to be set?
 - A job's `tools` and `maxSteps` are read from the claim and never used. Are they meant to limit a device run, or only the in-tab loop?
 - After a cancel the runner does not read the transcript again, so lines written while the run stops ("✗ stopped", teardown output) stay in `log.txt` and are not sent to the server. Is that wanted?
-- When the `done` report itself fails, `_run_claimed` falls into its error path and reports the finished job as `error`, with the report's failure as the error text. Should a finished run whose report failed be retried as `done` instead?
 - Mismatch with `notes-graph: runners/runner-protocol`: the server answers 413 to a report over 2 MB. `_Reporter` keeps the whole unsent transcript and sends it again with each report, so every later report, the last one included, is refused too, the lease runs out and the run is claimed again. Should a long transcript be sent in parts?
 - Mismatch with `notes-graph: runners/runner-protocol`: `gates`, a tool's `paid` and `headroom` in a job's profile are not read. A gated tool (`mcp__automation__render` of the video editor) runs with no "Approve" given, and a paid tool always refuses to run, saying the runner has to be updated.
 - Mismatch with `notes-graph: runners/runner-protocol`: a library skill or a skill note comes in the profile as a server path (`/api/registry/...`), which needs the runner's token. `profile_skills_plugin` opens it as a full URL with no token, so it is left out and nothing says so. A skill's `files` are not fetched either.

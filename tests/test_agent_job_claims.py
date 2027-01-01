@@ -315,6 +315,49 @@ def test_a_refusal_that_cannot_be_checked_is_a_failed_report(
     assert server.reports[0]["logAppend"] == "one\ntwo\n"
 
 
+# --- the last report of a finished run --------------------------------------------
+
+
+@pytest.fixture
+def waits(monkeypatch):
+    seen = []
+    monkeypatch.setattr(jobs.time, "sleep", seen.append)
+    return seen
+
+
+def test_a_finished_run_is_done_though_its_claim_could_not_be_read(
+        monkeypatch, events, discarded, waits):
+    def body(on_tick):
+        server.give_to(server.holder)
+        server.read_error = NotesGraphError("registry unreachable")
+        return "ok"
+    runs(monkeypatch, body)
+    server = Registry()
+    monkeypatch.setattr(jobs.time, "sleep", lambda s: (
+        waits.append(s), setattr(server, "read_error", None)))
+    assert serve(server, "laptop", once=True, on_event=events) == 1
+    assert [(r["status"], r["claim"]) for r in server.reports] == [("done", 2)]
+    assert waits == [2]
+    assert events.seen == ["claimed", "done"]
+
+
+@pytest.mark.parametrize("error, tries", [
+    (NotesGraphError("registry unreachable"), 5), (http_error(502), 5), (http_error(413), 1)])
+def test_reporting_a_finished_run_is_given_up_in_the_end(
+        monkeypatch, events, discarded, waits, error, tries):
+    runs(monkeypatch, lambda on_tick: "ok")
+    server = Registry()
+    sent = []
+
+    def report(job_id, **fields):
+        sent.append(fields["status"])
+        raise error
+    server.report = report
+    assert serve(server, "laptop", once=True, on_event=events) == 0
+    assert sent == ["done"] * tries + ["error"]
+    assert events.seen == ["claimed", "failed"]
+
+
 # --- a real process is stopped, and its work stays -------------------------------
 
 
