@@ -5,7 +5,7 @@
 - `workflow/deploy/agent_mcp.py`: the `run` MCP server. `TOOLS` (the four tools and their input schemas), `handle` and `main` (the protocol), `call_tool` (each tool's result), `Questions` (ask, poll, title, artifacts, steers, retries), `progress_heartbeat`, `steer_note`, `local_only_reason`, `post_bytes`, `notify`, `notifier_app`, `MacQuestion` and `show_question` (the Mac notification).
 - `workflow/deploy/steer_hook.py`: the `PostToolUse` and `Stop` hook that hands instructions to the model; `questions_for` reads the connection from `mcp.json`.
 - `workflow/deploy/ask_notifier.swift`: the Mac app: the notification, its buttons, the dialog, the cancel and click files.
-- `workflow/deploy/jobs.py`: `claude_code_argv` writes the `run` server into `mcp.json` with its environment and timeout; `run_settings` attaches the steering hook with a 30 second limit.
+- `workflow/deploy/jobs.py`: `claude_code_argv` writes the `run` server into `mcp.json` with its environment and timeout; `run_settings` attaches the steering hook with a 30 second limit, 60 at the stop.
 - `workflow/net.py`: the errors that count as a network failure. An HTTP error status is one of them.
 
 ## Tests
@@ -17,6 +17,7 @@
 ## Related specs
 
 - `runner/agent-job-runner`: starts the server for every Claude Code run, names `mcp__run__approve` as the permission prompt tool, sets the tool timeouts, reads the `waiting-*` files, and prints "? asking you" in the transcript and in `wf agent logs`.
+- `runner/agent-run-loops`: what else the hook sends a run back over at the stop, and the `query_log` tool a research run's server has.
 - `runner/device-automations`: asks about a paid tool's cost over the same connection.
 - `runner/agent-run-records`: the loop and context warnings the same `PostToolUse` hook adds after the instructions.
 - `safety/approval-gates`: records each answer to `ask_user`, for the tools that wait for one.

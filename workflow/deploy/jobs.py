@@ -37,7 +37,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
 
-from workflow.deploy import approval_gate, automations, checkpoint, query_log
+from workflow.deploy import approval_gate, automations, checkpoint, loop_gate, query_log
 from workflow.deploy.agent_mcp import Questions
 from workflow.deploy.notes import NotesReader
 from workflow.deploy.paid import is_paid
@@ -645,6 +645,12 @@ Work in three passes:
    mcp__run__query_log, which lists every search and fetch this run made, and
    name from it, not from memory, what found nothing or failed.
 
+The log also decides when the research is over, not your sense of being done.
+A run that stops with open gaps is sent back to search again, a few rounds at
+most. So before you write the findings, try each gap again with other words or
+another source, and close the ones a later lookup answered by passing their
+numbers to mcp__run__query_log as closed.
+
 Write the findings into the note you were started from, or a new note linked
 from it, with mcp__notesgraph, so they outlast the run.
 """
@@ -811,7 +817,9 @@ def run_settings(mcp_path: Path, rules: str = "", session_context: str = "",
 
     Steering, always: hooks that hand the agent what the person sends the run
     from NotesGraph while it works, after each tool call and when it is about
-    to stop (see steer_hook.py). Also always: a PreToolUse hook that refuses
+    to stop (see steer_hook.py). The same hooks, and one after a failed tool
+    call, send it back to work when it stops with a failing check or an
+    unanswered search (loop_gate.py). Also always: a PreToolUse hook that refuses
     WebFetch to a site that already failed twice in the run (fetch_guard.py),
     and one that asks the person before a push of files that run by
     themselves, such as CI workflows and Claude hooks (push_guard.py).
@@ -827,9 +835,12 @@ def run_settings(mcp_path: Path, rules: str = "", session_context: str = "",
     """
     command = shlex.join([sys.executable, *module_args("workflow.deploy.steer_hook", str(mcp_path))])
     hook = [{"hooks": [{"type": "command", "command": command, "timeout": 30}]}]
+    # Longer: asking NotesGraph can take 30 seconds by itself, and a hook that
+    # runs out of time lets a run with a failing check end.
+    stop = [{"hooks": [{"type": "command", "command": command, "timeout": 60}]}]
     guard = shlex.join([sys.executable, *module_args("workflow.deploy.fetch_guard")])
     push = shlex.join([sys.executable, *module_args("workflow.deploy.push_guard", str(mcp_path))])
-    hooks = {"PostToolUse": hook, "Stop": hook,
+    hooks = {"PostToolUse": hook, "PostToolUseFailure": hook, "Stop": stop,
              "PreToolUse": [{"matcher": "WebFetch",
                              "hooks": [{"type": "command", "command": guard, "timeout": 10}]},
                             # Waits for the person's answer. One that fails or runs
@@ -848,7 +859,7 @@ def run_settings(mcp_path: Path, rules: str = "", session_context: str = "",
         logged = [{"matcher": query_log.MATCHER,
                    "hooks": [{"type": "command", "command": record, "timeout": 30}]}]
         hooks["PostToolUse"] = hook + logged
-        hooks["PostToolUseFailure"] = logged
+        hooks["PostToolUseFailure"] = hook + logged
     hooks["PreToolUse"] += approval_gate.hook_settings(mcp_path, gates or [])
     hooks["SubagentStart"] = _context_hook(job_dir, "SubagentStart", subagent_prompt(rules, repo_note))
     if session_context.strip():
@@ -1735,6 +1746,8 @@ def run_job(job: Job, config: Optional[dict] = None, timeout: Optional[int] = No
              "job": {"id": job.id, "agentId": job.agent_id, "agentName": job.agent_name,
                      "title": job.title, "model": job.model,
                      "maxCostUsd": job.max_cost_usd}}))
+        if claude_job:
+            loop_gate.start(job_dir, workdir, resumed=bool(resume))
         if repo_path:
             from workflow.pid_manager import create_ai_pid_file
             from workflow.session import task_branch_name
@@ -2098,6 +2111,15 @@ def _send_query_log(client: JobClient, job: Job, reporter: _Reporter) -> None:
         reporter.pending += f"\n  Query log: not sent to the run ({refused}).\n"
 
 
+def _with_left_over(job: Job, reporter: _Reporter, result: str) -> str:
+    """The run's result, with what its loops left open (loop_gate.py) added to
+    it and to the transcript."""
+    for label, what in loop_gate.left_over(JOB_ROOT / job.id, result):
+        reporter.pending += f"\n! {label}: {what}\n"
+        result += f"\n\n{label}: {what}."
+    return result
+
+
 def _run_claimed(client: JobClient, job: Job, config, emit) -> bool:
     """Run a claimed job and report how it ended. True if it finished."""
     if job.kind == "automation":
@@ -2115,7 +2137,8 @@ def _run_claimed(client: JobClient, job: Job, config, emit) -> bool:
             # Lost: the folder and the run's files are another runner's by now.
             if reporter.stop_reason != "lost" and not folder.taken_over():
                 _send_query_log(client, job, reporter)
-        _report_done(client, job.id, result=outcome["result"],
+        result = _with_left_over(job, reporter, outcome["result"])
+        _report_done(client, job.id, result=result,
                      steps=outcome["steps"], **outcome.get("usage", {}),
                      **({"changes": outcome["changes"]} if outcome.get("changes") else {}),
                      **({"logAppend": reporter.pending} if reporter.pending else {}))

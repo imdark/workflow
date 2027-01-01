@@ -197,6 +197,8 @@ def test_the_log_lists_gaps_first_numbered_as_they_ran_helpers_marked(tmp_path):
         "| # | Source | Query or URL | Result |",
         "| --- | --- | --- | --- |",
         "| 1 | web | found \\| th\\\\is | 1 hit |",
+        "",
+        "Still open: 2.",
     ])
     assert stat.S_IMODE((tmp_path / query_log.FILE_NAME).stat().st_mode) == 0o600
 
@@ -257,17 +259,32 @@ def test_the_hook_starts_only_for_tools_that_can_look_something_up():
 # On a run
 
 # Claude Code as far as this goes: runs the hooks its settings name for each
-# call, asks the `run` server for its tools and the log, and ends as told.
+# call, asks the `run` server for its tools and the log, and ends as told once
+# no Stop hook sends it back. Each time one does, it makes the next calls in
+# `then` and stops again.
 CLAUDE = """#!{python}
 import json, os, re, subprocess, sys
 argv = sys.argv
 settings = json.loads(argv[argv.index("--settings") + 1])
 servers = json.load(open(argv[argv.index("--mcp-config") + 1]))["mcpServers"]
 plan = json.load(open({plan!r}))
+def fire(call):
+    call = json.loads(json.dumps(call).replace("$CWD", os.getcwd()))
+    said = [subprocess.run(group["hooks"][0]["command"], shell=True, input=json.dumps(call), text=True,
+                           check=True, capture_output=True).stdout
+            for group in settings["hooks"].get(call["hook_event_name"], [])
+            if re.search(group.get("matcher") or "", call.get("tool_name", ""))]
+    return [json.loads(out) for out in said if out]
 for call in plan["calls"]:
-    for group in settings["hooks"].get(call["hook_event_name"], []):
-        if re.search(group.get("matcher") or "", call["tool_name"]) and "query_log" in group["hooks"][0]["command"]:
-            subprocess.run(group["hooks"][0]["command"], shell=True, input=json.dumps(call), text=True, check=True)
+    fire(call)
+sent_back = []
+while len(sent_back) < 10:
+    said = fire({{"hook_event_name": "Stop", "last_assistant_message": "the answer"}})
+    if not said:
+        break
+    sent_back.append(said[0]["reason"])
+    for call in plan["then"].pop(0) if plan["then"] else []:
+        fire(call)
 run = servers["run"]
 asks = [{{"jsonrpc": "2.0", "id": 1, "method": "tools/list"}},
         {{"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {{"name": "query_log"}}}}]
@@ -281,7 +298,7 @@ for ask in asks:
 server.stdin.close()
 server.wait()
 json.dump({{"tools": [t["name"] for t in answers[0]["tools"]], "log": answers[1]["content"][0]["text"],
-           "events": sorted(settings["hooks"])}}, open({seen!r}, "w"))
+           "hooks": json.dumps(settings["hooks"]), "sent_back": sent_back}}, open({seen!r}, "w"))
 print(json.dumps({{"type": "system", "subtype": "init", "session_id": "s-1"}}), flush=True)
 ok = plan["end"] == "done"
 print(json.dumps({{"type": "result", "subtype": "success" if ok else "error_during_execution",
@@ -368,8 +385,8 @@ def run(ng, tmp_path, monkeypatch):
     monkeypatch.setattr(jobs, "run_job", lambda *a, **kw: real_run_job(*a, tick_seconds=0.05, **kw))
     monkeypatch.chdir(tmp_path)
 
-    def go(model="research", end="done", calls=(EMPTY_SEARCH, DEAD_PAGE), **payload):
-        plan.write_text(json.dumps({"calls": list(calls), "end": end}))
+    def go(model="research", end="done", calls=(EMPTY_SEARCH, DEAD_PAGE), then=(), **payload):
+        plan.write_text(json.dumps({"calls": list(calls), "then": list(then), "end": end}))
         job = jobs.Job.from_payload({"id": "job-1", "model": model, "instructions": "Survey X", **payload})
         client = jobs.JobClient(ng.url, "ws-1", token="pat")
         jobs._run_claimed(client, job, {"agent": {"omniseek": {"url": ng.url}}}, lambda *a: None)
@@ -389,7 +406,60 @@ def test_a_research_run_reads_its_log_and_leaves_it_as_a_file(run, ng):
     [(name, body)] = ng.files
     assert name == "query-log.md" and body.startswith("# Query log\n\n1 search and 1 fetch")
     assert all(row in body for row in ROWS)
-    assert (ng.reports[-1]["status"], ng.reports[-1]["result"]) == ("done", "the answer")
+    assert ng.reports[-1]["status"] == "done"
+
+
+def test_a_research_run_with_open_gaps_is_sent_back_three_times_then_says_so(run, ng):
+    seen = run()
+    assert len(seen["sent_back"]) == 3
+    assert "1. web: lost film 1927 (0 hits)" in seen["sent_back"][0]
+    assert "2. web: https://gone.example (failed: ENOTFOUND)" in seen["sent_back"][0]
+    left = "Open gaps: 2 searches or fetches still unanswered after 3 more rounds of searching (see query-log.md)"
+    assert ng.reports[-1]["result"] == f"the answer\n\n{left}."
+    assert f"! {left}" in ng.reports[-1]["logAppend"]
+
+
+def test_a_research_run_ends_once_its_searches_are_answered(run, ng):
+    found = {**EMPTY_SEARCH, "tool_response": {"results": [{"content": [{}]}]}}
+    page = {**DEAD_PAGE, "hook_event_name": "PostToolUse", "tool_response": {"code": 200}}
+    seen = run(then=[[found, page]])
+    assert len(seen["sent_back"]) == 1
+    assert ng.reports[-1]["result"] == "the answer"
+
+
+EDIT = {"hook_event_name": "PostToolUse", "tool_name": "Edit",
+        "tool_input": {"file_path": "$CWD/src/a.py"}, "tool_response": {}}
+RED = {"hook_event_name": "PostToolUseFailure", "tool_name": "Bash",
+       "tool_input": {"command": "pytest tests/test_a.py"}, "error": "Exit code 1"}
+GREEN = {**RED, "hook_event_name": "PostToolUse", "tool_response": {"stdout": "3 passed"}}
+
+
+@pytest.fixture
+def repo(tmp_path, monkeypatch):
+    """What a claude-code job works in: a folder of its own, not the job's."""
+    path = tmp_path / "repo"
+    path.mkdir()
+    monkeypatch.setattr(jobs, "job_workdir", lambda *a: path)
+
+
+def test_a_run_done_with_a_red_test_is_sent_back_and_the_fourth_stop_ends_it(run, ng, repo):
+    seen = run(model="claude-code", calls=[EDIT, RED])
+    assert [f"round {n} of 3" in why for n, why in enumerate(seen["sent_back"], 1)] == [True] * 3
+    assert "`pytest tests/test_a.py` failed and has not passed since" in seen["sent_back"][0]
+    assert ng.reports[-1]["status"] == "done"
+    assert ng.reports[-1]["result"].startswith(
+        "the answer\n\nNot verified: `pytest tests/test_a.py` failed and has not passed since")
+    assert "! Not verified: `pytest tests/test_a.py`" in ng.reports[-1]["logAppend"]
+
+
+def test_a_run_with_a_green_test_ends_at_its_first_stop(run, ng, repo):
+    seen = run(model="claude-code", calls=[EDIT, GREEN])
+    assert seen["sent_back"] == [] and ng.reports[-1]["result"] == "the answer"
+
+
+def test_a_run_that_fixes_the_test_ends_with_nothing_added_to_its_answer(run, ng, repo):
+    seen = run(model="claude-code", calls=[EDIT, RED], then=[[EDIT, GREEN]])
+    assert len(seen["sent_back"]) == 1 and ng.reports[-1]["result"] == "the answer"
 
 
 def test_the_log_is_kept_when_the_run_fails(run, ng):
@@ -401,14 +471,14 @@ def test_the_log_is_kept_when_the_run_fails(run, ng):
 def test_a_log_that_cannot_be_sent_never_costs_the_run_its_answer(run, ng):
     ng.refuse = True
     run()
-    assert (ng.reports[-1]["status"], ng.reports[-1]["result"]) == ("done", "the answer")
+    assert ng.reports[-1]["status"] == "done" and ng.reports[-1]["result"].startswith("the answer")
     assert "Query log: not sent to the run (HTTP 400: not taking files)" in ng.reports[-1]["logAppend"]
 
 
 def test_other_runs_keep_no_log(run, ng):
     seen = run(model="claude-code")
     assert "query_log" not in seen["tools"] and "unknown tool" in seen["log"]
-    assert "PostToolUseFailure" not in seen["events"]
+    assert "workflow.deploy.query_log" not in seen["hooks"]
     assert ng.reports[-1]["status"] == "done" and ng.files == []
 
 
@@ -435,7 +505,8 @@ def test_the_agent_may_read_the_log_without_asking_and_is_told_to():
 def test_the_hook_command_records_from_any_folder(tmp_path, monkeypatch):
     settings = json.loads(jobs.run_settings(tmp_path / "mcp.json", log_queries=True))
     [steer, logged] = settings["hooks"]["PostToolUse"]
-    assert "steer_hook" in steer["hooks"][0]["command"] and settings["hooks"]["PostToolUseFailure"] == [logged]
+    assert "steer_hook" in steer["hooks"][0]["command"]
+    assert settings["hooks"]["PostToolUseFailure"] == [steer, logged]
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()
     subprocess.run(shlex.split(logged["hooks"][0]["command"]), input=json.dumps(EMPTY_SEARCH),

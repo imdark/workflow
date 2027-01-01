@@ -16,7 +16,7 @@ and one returns at once:
                the text of the block it started from
 
 A research run also has query_log, which lists what it searched and fetched
-so far (see query_log.py).
+so far and closes the gaps in it (see query_log.py).
 
 While a tool is blocked it keeps a `waiting-<question id>` file in the job
 directory, so the runner can stop counting that time against the job's
@@ -240,9 +240,27 @@ QUERY_LOG_TOOL = {
         "included: the source, the query or URL, and how many hits came back "
         "or why it failed. The ones that found nothing or failed come first. "
         "Recorded as they happen, so read it before you write the gap ledger "
-        "and build the ledger from it."
+        "and build the ledger from it. A lookup that got nothing stays an open "
+        "gap until a later one of the same query or URL works, or you name the "
+        "later lookup that answered it in `closed`."
     ),
-    "inputSchema": {"type": "object", "properties": {}},
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "closed": {
+                "type": "array",
+                "description": (
+                    "Gaps answered since: the number of the lookup that got "
+                    "nothing, and of the later one that answered it."
+                ),
+                "items": {
+                    "type": "object",
+                    "properties": {"gap": {"type": "integer"}, "by": {"type": "integer"}},
+                    "required": ["gap", "by"],
+                },
+            },
+        },
+    },
 }
 
 
@@ -647,8 +665,13 @@ def call_tool(questions: Questions, name: str, args: dict,
             return with_steers(f"Run renamed to: {kept}")
 
         if name == "query_log" and questions.query_log and questions.job_dir:
-            return with_steers(query_log.render(query_log.read(questions.job_dir),
-                                                moved=questions.query_log == "moved"))
+            refused = query_log.close(questions.job_dir, args.get("closed"))
+            listed = "\n".join(f"- {why}" for why in refused)
+            return with_steers(
+                (f"Not closed:\n{listed}\n\n" if refused else "")
+                + query_log.render(query_log.read(questions.job_dir),
+                                   moved=questions.query_log == "moved",
+                                   closed_gaps=query_log.closed(questions.job_dir)))
 
         if name == "approve":
             tool = str(args.get("tool_name") or "a tool")
