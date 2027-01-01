@@ -25,7 +25,8 @@ notification pane (ask_notifier.swift, built on first use); without swiftc
 it falls back to a plain notification.
 
 Configured by environment, set by the runner: NG_URL, NG_WORKSPACE, NG_JOB,
-NG_TOKEN and NG_JOB_DIR. Speaks newline-delimited JSON-RPC on stdio; stdout
+NG_TOKEN, NG_JOB_DIR and NG_CLAIM_FILE (the claim the runner holds on the job,
+sent with each write; see write_claim). Speaks newline-delimited JSON-RPC on stdio; stdout
 is the protocol, so nothing else may be printed there.
 """
 
@@ -69,6 +70,29 @@ RETRY_PAUSE_SECONDS = 5.0
 # How often a waiting ask_user or approve sends MCP progress, well inside
 # Claude Code's idle timeout for a silent tool call.
 HEARTBEAT_SECONDS = 20.0
+# Past the end of any transcript: reads a job without its text.
+NO_LOG = 2 ** 53 - 1
+
+
+def write_claim(path: Path, claim: Optional[int], runner: Optional[str]) -> None:
+    """Leave the claim `runner` holds on a job where the processes of its run
+    read it: a file, since the runner can be given a new claim on the job
+    while they are running. None (an older server) leaves no file."""
+    if claim is None:
+        path.unlink(missing_ok=True)
+        return
+    part = path.with_name(path.name + ".part")
+    part.write_text(json.dumps({"claim": claim, "runner": runner}))
+    part.replace(path)
+
+
+def read_claim(path: Optional[Path]) -> tuple:
+    """(claim, runner) as write_claim left them; (None, None) without one."""
+    try:
+        held = json.loads(path.read_text()) if path else {}
+        return held.get("claim"), held.get("runner")
+    except (OSError, ValueError, AttributeError):
+        return None, None
 
 
 def local_only_reason(path: str) -> Optional[str]:
@@ -229,7 +253,7 @@ TOOLS = [
 
 
 class JobCancelled(Exception):
-    pass
+    """The run is over, or another runner's now: the agent is to stop."""
 
 
 # Text goes in as arguments, not spliced into the script, so quotes and
@@ -383,7 +407,9 @@ class Questions:
     def __init__(self, url: str, workspace: str, job: str, token: str,
                  job_dir: Optional[Path] = None, poll_seconds: float = POLL_SECONDS,
                  notify_after: float = NOTIFY_AFTER_SECONDS,
-                 retry_for: float = RETRY_FOR_SECONDS):
+                 retry_for: float = RETRY_FOR_SECONDS,
+                 claim_file: Optional[Path] = None):
+        self.claim_file = claim_file
         self.job_url = f"{url.rstrip('/')}/api/registry/workspaces/{workspace}/jobs/{job}"
         self.base = f"{self.job_url}/questions"
         self.token, self.job_dir, self.poll_seconds = token, job_dir, poll_seconds
@@ -414,21 +440,48 @@ class Questions:
                 time.sleep(pause)
                 waited += max(pause, 0.1)
 
+    def _claimed(self, send: Callable[[Optional[int]], dict], retry: bool = True) -> dict:
+        """Make a write with the claim the runner holds: `send(claim)`.
+
+        A 409 says the job was claimed again since. By this same runner (the
+        server hands a job back to the one still running it): sent again with
+        the new claim. By another: JobCancelled, as the run is no longer ours."""
+        claim, runner = read_claim(self.claim_file)
+        try:
+            return send(claim)
+        except (urllib.error.HTTPError, UploadRefused) as e:
+            if claim is None or e.status != 409:
+                raise
+        now, holder = read_claim(self.claim_file)
+        if now == claim or holder != runner:
+            # The runner may not have heard of its new claim yet, or the file
+            # is a second runner's: two on one machine share the job's folder.
+            job = self._request("GET", f"{self.job_url}?logFrom={NO_LOG}", retry=retry).get("job") or {}
+            now = job.get("claimSeq") if job.get("claimedBy") == runner else None
+        if now is None or now == claim:
+            raise JobCancelled("another runner has claimed this run")
+        return send(now)
+
+    def _post(self, url: str, payload: dict, retry: bool = True) -> dict:
+        """POST a write to the job, with the claim held on it."""
+        return self._claimed(lambda claim: self._request(
+            "POST", url, payload if claim is None else {**payload, "claim": claim}, retry), retry)
+
     def take_steers(self) -> list:
         """The instructions sent to the run since the last take, each once.
 
         Empty when the server can't be reached: they wait there for the
-        next step, and a failed read is no reason to stop the run."""
+        next step, and a failed read is no reason to stop the run. Raises
+        JobCancelled once another runner has the job: they are for that one."""
         try:
             # No waiting out a rate limit: they keep for the next take.
-            return self._request("POST", f"{self.job_url}/steer/take", {},
-                                 retry=False).get("steers") or []
+            return self._post(f"{self.job_url}/steer/take", {}, retry=False).get("steers") or []
         except (*NETWORK_ERRORS, ValueError):
             return []
 
     def set_title(self, title: str) -> str:
         """Rename the job; returns the title the server kept."""
-        self.title = self._request("POST", f"{self.job_url}/title", {"title": title})["job"]["title"]
+        self.title = self._post(f"{self.job_url}/title", {"title": title})["job"]["title"]
         return self.title
 
     def upload_artifact(self, path: str, name: Optional[str] = None) -> dict:
@@ -454,17 +507,22 @@ class Questions:
                 f"{MAX_ARTIFACT_BYTES // (1024 * 1024)} MB. Upload a shorter or lower-resolution "
                 "preview (720p, or a clip of the part in question) instead.")
         shown = (name or file.name).strip() or file.name
-        # Always octet-stream: the server's raw body parser takes no other
-        # type (any other gets a 400 before the body is read), and it reads
-        # the file's type from the name.
-        status, body = post_bytes(
-            f"{self.job_url}/artifacts?name={urllib.parse.quote(shown)}",
-            file.read_bytes(),
-            {"Authorization": f"Bearer {self.token}", "Content-Type": "application/octet-stream"},
-            timeout=600)
-        if status >= 400:
-            raise UploadRefused(status, error_message(body))
-        return json.loads(body.decode("utf-8") or "{}")["artifact"]
+        data = file.read_bytes()
+
+        def send(claim: Optional[int]) -> dict:
+            # Always octet-stream: the server's raw body parser takes no other
+            # type (any other gets a 400 before the body is read), and it reads
+            # the file's type from the name.
+            status, body = post_bytes(
+                f"{self.job_url}/artifacts?name={urllib.parse.quote(shown)}"
+                + ("" if claim is None else f"&claim={claim}"),
+                data,
+                {"Authorization": f"Bearer {self.token}", "Content-Type": "application/octet-stream"},
+                timeout=600)
+            if status >= 400:
+                raise UploadRefused(status, error_message(body))
+            return json.loads(body.decode("utf-8") or "{}")
+        return self._claimed(send)["artifact"]
 
     def ask(self, kind: str, text: str, detail: Optional[str] = None,
             options: Optional[list] = None, attachments: Optional[list] = None,
@@ -474,12 +532,12 @@ class Questions:
         `heartbeat` is called on every poll while it waits: Claude Code
         aborts a tool call that sends nothing for a few minutes, and a
         person can take hours to answer."""
-        question = self._request("POST", self.base,
-                                 {"kind": kind, "text": text, "detail": detail,
-                                  "options": options or [],
-                                  # Only when given: a server from before
-                                  # attachments may refuse a field it doesn't know.
-                                  **({"attachments": attachments} if attachments else {})})["question"]
+        question = self._post(self.base,
+                              {"kind": kind, "text": text, "detail": detail,
+                               "options": options or [],
+                               # Only when given: a server from before
+                               # attachments may refuse a field it doesn't know.
+                               **({"attachments": attachments} if attachments else {})})["question"]
         if question.get("answeredAt"):
             # Allowed on the spot ("Allow all", or one of the run's own
             # tools): a notification would only flash up and vanish.
@@ -701,7 +759,8 @@ def handle(questions: Questions, message: dict,
 def main() -> None:
     env = os.environ
     questions = Questions(env["NG_URL"], env["NG_WORKSPACE"], env["NG_JOB"],
-                          env["NG_TOKEN"], Path(env["NG_JOB_DIR"]) if env.get("NG_JOB_DIR") else None)
+                          env["NG_TOKEN"], Path(env["NG_JOB_DIR"]) if env.get("NG_JOB_DIR") else None,
+                          claim_file=Path(env["NG_CLAIM_FILE"]) if env.get("NG_CLAIM_FILE") else None)
     lock = threading.Lock()
 
     def send(message: dict) -> None:

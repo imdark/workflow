@@ -2,7 +2,7 @@
 
 ## Code
 
-- `workflow/deploy/agent_mcp.py`: the `run` MCP server. `TOOLS` (the four tools and their input schemas), `handle` and `main` (the protocol), `call_tool` (each tool's result), `Questions` (ask, poll, title, artifacts, steers, retries), `progress_heartbeat`, `steer_note`, `local_only_reason`, `post_bytes`, `notify`, `notifier_app`, `MacQuestion` and `show_question` (the Mac notification).
+- `workflow/deploy/agent_mcp.py`: the `run` MCP server. `TOOLS` (the four tools and their input schemas), `handle` and `main` (the protocol), `call_tool` (each tool's result), `Questions` (ask, poll, title, artifacts, steers, retries, the claim and its refusal), `write_claim` and `read_claim` (the claim file), `progress_heartbeat`, `steer_note`, `local_only_reason`, `post_bytes`, `notify`, `notifier_app`, `MacQuestion` and `show_question` (the Mac notification).
 - `workflow/deploy/steer_hook.py`: the `PostToolUse` and `Stop` hook that hands instructions to the model; `questions_for` reads the connection from `mcp.json`.
 - `workflow/deploy/ask_notifier.swift`: the Mac app: the notification, its buttons, the dialog, the cancel and click files.
 - `workflow/deploy/jobs.py`: `claude_code_argv` writes the `run` server into `mcp.json` with its environment and timeout; `run_settings` attaches the steering hook with a 30 second limit.
@@ -11,6 +11,7 @@
 ## Tests
 
 - `tests/test_agent_claude_code.py`: the protocol, `ask_user`, `approve`, `set_title`, the waiting file, progress, a cancelled run, rate limits, steering through tools and through the hook, the Mac notification and answering from it.
+- `tests/test_agent_call_claims.py`: the claim sent with each write, a claim that is lost or renewed, against a local server that keeps the claim rule.
 - `tests/test_agent_profile_automations.py`: `upload_artifact`, its limits and refusals, the `.verify` rule, attachments on a question, and what the tools advertise.
 - `tests/test_dropped_connection.py`: a reply cut during a poll, a tool call and a take of instructions.
 

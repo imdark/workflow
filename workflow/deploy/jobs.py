@@ -38,6 +38,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from workflow.deploy import automations, checkpoint
+from workflow.deploy.agent_mcp import NO_LOG, write_claim
 from workflow.deploy.notes import NotesReader
 from workflow.deploy.push_guard import TIMEOUT_SECONDS as PUSH_TIMEOUT_SECONDS
 from workflow.deploy.registry.notesgraph import NotesGraphError, load_token
@@ -124,12 +125,13 @@ class Job:
 
 
 class ClaimLost(NotesGraphError):
-    """A report was refused: the job's lease lapsed and another runner claimed
-    it, so the run is that runner's now and this one is to stop."""
+    """A report or checkpoint was refused: the job's lease lapsed and another
+    runner claimed it, so the run is that runner's now and this one is to stop."""
 
 
-# Past the end of any transcript: reads a job without its text.
-NO_LOG = 2 ** 53 - 1
+# In the job directory: the claim held on the job, for the processes of its
+# run (see JobClient.share_claim).
+CLAIM_FILE = "claim.json"
 
 
 class JobClient:
@@ -141,10 +143,15 @@ class JobClient:
         self.workspace = workspace
         self.token = token or load_token()
         self.timeout = timeout
-        # The claim held on each job (its `claimSeq`), sent with its reports,
-        # and the runner that claimed them. An older server gives no claimSeq.
+        # The claim held on each job (its `claimSeq`), sent with its reports
+        # and checkpoints, and the runner that claimed them. An older server
+        # gives no claimSeq.
         self._claims: dict = {}
         self._runner_id: Optional[str] = None
+        # Where each running job's claim is kept for its processes, written
+        # under the lock so a file never goes back to an earlier claim.
+        self._claim_files: dict = {}
+        self._claims_lock = threading.Lock()
 
     def _request(self, method: str, path: str, payload: Optional[dict] = None,
                  raw=None, raw_size: Optional[int] = None) -> dict:
@@ -241,8 +248,20 @@ class JobClient:
         return Job.from_payload(job)
 
     def _note_claim(self, job: dict) -> None:
-        if isinstance(job.get("claimSeq"), int):
+        if not isinstance(job.get("claimSeq"), int):
+            return
+        with self._claims_lock:
             self._claims[job["id"]] = job["claimSeq"]
+            path = self._claim_files.get(job["id"])
+            if path is not None and path.parent.is_dir():
+                write_claim(path, job["claimSeq"], self._runner_id)
+
+    def share_claim(self, job_id: str, path: Path) -> None:
+        """Keep the claim held on a job in `path`, now and when it changes,
+        for the processes of its run to send with their own calls."""
+        with self._claims_lock:
+            self._claim_files[job_id] = path
+            write_claim(path, self._claims.get(job_id), self._runner_id)
 
     def refresh_max_jobs(self, device_key: str) -> Optional[int]:
         """Read the device's jobs at once without claiming (see serve)."""
@@ -253,20 +272,23 @@ class JobClient:
     def report(self, job_id: str, **fields) -> Optional[dict]:
         """Report on a job with the claim held on it; returns the job as the
         server now has it. Raises ClaimLost once another runner has the job."""
+        return self._claimed(job_id, lambda claim: self._request(
+            "POST", f"{self._base()}/jobs/{job_id}/report",
+            {"leaseSeconds": LEASE_SECONDS, **fields,
+             **({} if claim is None else {"claim": claim})})).get("job")
+
+    def _claimed(self, job_id: str, send: Callable[[Optional[int]], dict]) -> dict:
+        """Make a write to a job with the claim held on it: `send(claim)`, sent
+        again with the new one when this runner was given the job again."""
         claim = self._claims.get(job_id)
         try:
-            return self._send_report(job_id, claim, fields)
+            return send(claim)
         except NotesGraphError as e:
             if claim is None or getattr(e, "status", None) != 409:
                 raise
             if not self._claimed_again_here(job_id, claim):
                 raise ClaimLost(str(e)) from e
-        return self._send_report(job_id, self._claims[job_id], fields)
-
-    def _send_report(self, job_id: str, claim: Optional[int], fields: dict) -> Optional[dict]:
-        return self._request("POST", f"{self._base()}/jobs/{job_id}/report",
-                             {"leaseSeconds": LEASE_SECONDS, **fields,
-                              **({} if claim is None else {"claim": claim})}).get("job")
+        return send(self._claims[job_id])
 
     def _claimed_again_here(self, job_id: str, refused: int) -> bool:
         """Whether the claim that replaced `refused` is this runner's own: the
@@ -281,11 +303,15 @@ class JobClient:
 
     def upload_checkpoint(self, job_id: str, seq: int, path: Path) -> dict:
         """Send a running job's checkpoint (a gzipped tar, see checkpoint.pack);
-        returns {seq, at, size} as the server kept it."""
-        with open(path, "rb") as body:
-            return self._request(
-                "POST", f"{self._base()}/jobs/{job_id}/checkpoint?seq={int(seq)}",
-                raw=body, raw_size=os.fstat(body.fileno()).st_size).get("checkpoint") or {}
+        returns {seq, at, size} as the server kept it. Raises ClaimLost once
+        another runner has the job."""
+        def send(claim: Optional[int]) -> dict:
+            with open(path, "rb") as body:
+                return self._request(
+                    "POST", f"{self._base()}/jobs/{job_id}/checkpoint?seq={int(seq)}"
+                    + ("" if claim is None else f"&claim={claim}"),
+                    raw=body, raw_size=os.fstat(body.fileno()).st_size)
+        return self._claimed(job_id, send).get("checkpoint") or {}
 
     def list_jobs(self, device_key: Optional[str] = None) -> list:
         query = f"?device={device_key}" if device_key else ""
@@ -921,7 +947,8 @@ def claude_code_argv(job: Job, prompt: str, job_dir: Path,
     } if tools_spec else {}
     from workflow import run_origin
 
-    mcp_config = {"mcpServers": {
+    client.share_claim(job.id, job_dir / CLAIM_FILE)
+    mcp_config ={"mcpServers": {
         # NotesGraph's own MCP endpoint, as the user who owns this runner. The
         # run header makes each edit's "Edited via MCP" stamp link this run.
         "notesgraph": {
@@ -936,7 +963,8 @@ def claude_code_argv(job: Job, prompt: str, job_dir: Path,
             "args": module_args("workflow.deploy.agent_mcp"),
             "env": {"NG_URL": client.url, "NG_WORKSPACE": client.workspace,
                     "NG_JOB": job.id, "NG_TOKEN": client.token or "",
-                    "NG_JOB_DIR": str(job_dir)},
+                    "NG_JOB_DIR": str(job_dir),
+                    "NG_CLAIM_FILE": str(job_dir / CLAIM_FILE)},
             # ask_user and approve wait for a person, as long as they take.
             # Claude Code caps a timeout at this; its idle timeout is kept
             # off by the progress agent_mcp sends while a question waits.
@@ -1834,18 +1862,20 @@ class _CheckpointUploader:
     tried again on a later tick, by then perhaps with a newer checkpoint in
     its place. A server from before checkpoints (404) is not asked again for
     this job; one that refuses a checkpoint (400: too big, or the job has
-    stopped running) is not sent that one again.
+    stopped running) is not sent that one again. Once another runner has the
+    job (`lost`) nothing more is sent, and the reporter stops the run.
     """
 
     def __init__(self, client: JobClient, job_id: str, job_dir: Path):
         self.client, self.job_id, self.job_dir = client, job_id, job_dir
         self.sent = 0
         self.unsupported = False
+        self.lost = False
         self.thread: Optional[threading.Thread] = None
 
     def tick(self) -> bool:
         """Start sending a newer checkpoint if there is one; True if started."""
-        if self.unsupported or (self.thread is not None and self.thread.is_alive()):
+        if self.unsupported or self.lost or(self.thread is not None and self.thread.is_alive()):
             return False
         if checkpoint.newest_seq(self.job_dir) <= self.sent:
             return False
@@ -1863,7 +1893,7 @@ class _CheckpointUploader:
         """Send the newest checkpoint now, after any upload in flight; True
         if the server has it."""
         self.wait()
-        if self.unsupported:
+        if self.unsupported or self.lost:
             return False
         newest = checkpoint.newest_seq(self.job_dir)
         if not newest:
@@ -1884,6 +1914,9 @@ class _CheckpointUploader:
             self.client.upload_checkpoint(self.job_id, seq, dest)
             self.sent = seq
             return True
+        except ClaimLost:
+            self.lost = True
+            return False
         except NotesGraphError as e:
             status = getattr(e, "status", None)
             if status == 404 or getattr(e, "no_api", False):
@@ -1925,6 +1958,9 @@ class _Reporter:
 
     def __call__(self, text: str) -> bool:
         if self.uploader is not None:
+            if self.uploader.lost:
+                self.stop_reason = "lost"
+                return True
             self.uploader.tick()
         self.pending += text
         if not self.pending and time.monotonic() - self.last < HEARTBEAT_SECONDS:
