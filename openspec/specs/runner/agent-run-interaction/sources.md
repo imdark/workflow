@@ -17,6 +17,7 @@
 ## Related specs
 
 - `runner/agent-job-runner`: starts the server for every Claude Code run, names `mcp__run__approve` as the permission prompt tool, sets the tool timeouts, reads the `waiting-*` files, and prints "? asking you" in the transcript and in `wf agent logs`.
+- `runner/device-automations`: asks about a paid tool's cost over the same connection.
 - `runner/agent-run-records`: the loop and context warnings the same `PostToolUse` hook adds after the instructions.
 - `safety/push-guard`: asks its "Push it?" question over the same connection.
 - `notes-graph: runners/runner-protocol`: the routes used here (`questions`, `questions/<id>`, `questions/<id>/answer`, `title`, `artifacts`, `steer/take`) and their limits.
