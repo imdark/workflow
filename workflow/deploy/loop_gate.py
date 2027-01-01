@@ -16,6 +16,10 @@ After MAX_ROUNDS, counted over all of these, the stop is let through, and
 <why>" ends the first three sooner, but only once sent back and with no
 check failing: that is for checks that can't run here.
 
+A call's exit code is not always its check's (`pytest | tail`, `pytest; ls`).
+Then the output has to show the pass (check_output.py). A check that shows
+nothing either way counts as not run, and the run is told to run it plainly.
+
 A check left running in the background counts when it ends, with the exit
 code Claude Code gives it, not when it starts. The cloud runner does not do
 this yet.
@@ -36,6 +40,8 @@ from typing import Any, Iterator, Optional
 
 from workflow.deploy import query_log
 from workflow.deploy.check_command import Check, checks_in, covers
+from workflow.deploy.check_output import CD_FAILED, verdicts
+from workflow.deploy.shell_line import moves
 
 FILE_NAME = "gate.json"
 MAX_ROUNDS = 3
@@ -47,9 +53,6 @@ FILE_TOOLS = {"Edit", "MultiEdit", "Write", "NotebookEdit"}
 # Files whose edits need no test run: prose, data and logs.
 NOT_CODE = {"", ".md", ".mdx", ".markdown", ".txt", ".rst", ".csv", ".tsv", ".log",
             ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp"}
-
-# Output that says a check failed though the command exited 0 (a pipe to `tail`).
-FAILED_OUTPUT = re.compile(r"\bFAIL(ED)?\b|\berror TS\d+|\b[1-9]\d* (failed|failing)\b")
 
 # Shell commands whose non-zero exit is an answer, not a failure (no match, no file).
 LOOKUP_COMMAND = re.compile(
@@ -67,8 +70,8 @@ CHECK_TOOL = re.compile(r"__(run_tests|typecheck|lint|test)$")
 NOT_VERIFIED = re.compile(r"\bnot verified\b\W*:", re.I)
 # A plan's check step passing the work.
 PASSES_REVIEW = re.compile(r"^\W*VERDICT:\s*PASS\b", re.I | re.M)
-# The check never ran: its tool isn't installed here.
-NOT_INSTALLED = re.compile(r"\bcommand not found\b|\bexit code 127\b", re.I)
+# How a tool of the automation gives its command's exit code: the call succeeds all the same.
+TOOL_EXIT = re.compile(r"\s*exit code (\d+)", re.I)
 
 # How Claude Code tells of a background command that ended.
 TASK_ID = re.compile(r"<task-id>([^<]+)</task-id>")
@@ -80,6 +83,8 @@ START = {
     "edited": False,  # whether the run changed code at all
     "edited_since_check": None,  # the last code file edited since a check last passed
     "failing": [],  # checks that failed and have not passed since
+    "hidden": None,  # the last check whose result didn't show, since one passed
+    "cwd": None,  # where the main agent's shell stands
     "background": {},  # checks still running, by task: {checks, output, edited}
     "last_failure": None,  # [tool, error] when the last call that matters failed
     "rounds": 0,  # times it was sent back
@@ -136,6 +141,15 @@ def start(job_dir: Path, workdir: Optional[Path], resumed: bool = False) -> None
         state["background"] = {}  # these ended with the process that started them
 
 
+def works_in(job_dir: Path, workdir: Path) -> None:
+    """The run's own setup made the directory it works in. One inside the
+    checkout the gate has changes nothing: all of that is the run's."""
+    with _changing(job_dir) as state:
+        known = state["checkout"] and Path(state["checkout"]).resolve()
+        if not known or not workdir.resolve().is_relative_to(known):
+            state["checkout"] = str(workdir)
+
+
 def _text(response: Any) -> str:
     """A tool's output as hooks get it: a string, a shell result or an MCP one."""
     if isinstance(response, dict) and ("stdout" in response or "stderr" in response):
@@ -150,13 +164,23 @@ def _command(tool_input: dict) -> str:
     return str(tool_input.get("command") or "")
 
 
-def _checks_of(tool: str, tool_input: dict) -> list:
+def _checks_of(tool: str, tool_input: dict, where: str) -> list:
     if tool == "Bash":
-        return checks_in(_command(tool_input))
+        return checks_in(_command(tool_input), where)
     if not CHECK_TOOL.search(tool):
         return []
     values = [v for value in tool_input.values() for v in (value if isinstance(value, list) else [value])]
     return [Check(tool, [v for v in values if isinstance(v, str)], [], tool)]
+
+
+def _began_in(state: dict, hook_input: dict, command: str) -> str:
+    """The directory a shell command began in. A hook is told where the shell
+    is now: a `cd` that worked has moved it, for the main agent alone."""
+    moved = (not hook_input.get("agent_id") and hook_input.get("hook_event_name") == "PostToolUse"
+             and moves(command))
+    now = None if moved else hook_input.get("cwd")
+    where = now if isinstance(now, str) and now else state["cwd"] or state["checkout"]
+    return os.path.realpath(where) if where else ""
 
 
 def _code_file(tool_input: dict, checkout: Optional[str]) -> Optional[str]:
@@ -181,6 +205,31 @@ def _failure_counts(tool: str, tool_input: dict) -> bool:
 
 def _drop_covered(state: dict, checks: list) -> None:
     state["failing"] = [old for old in state["failing"] if not any(covers(now, old) for now in checks)]
+
+
+def _passed(state: dict, checks: list) -> None:
+    _drop_covered(state, checks)
+    state["edited_since_check"], state["hidden"] = None, None
+    for run in state["background"].values():
+        if run["edited"]:  # it runs on older code than this passed on
+            run["checks"] = [old for old in run["checks"]
+                             if not any(covers(now, Check(*old)) for now in checks)]
+
+
+def _judge(state: dict, checks: list, succeeded: bool, text: str, stale: bool = False) -> bool:
+    """Count how the checks of one call went; True when one failed. `stale`:
+    code was edited while they ran, so a pass says nothing of it."""
+    went = verdicts(checks, succeeded, text)
+    passed = [check for check, verdict in went if verdict == "passed"]
+    failed = [check for check, verdict in went if verdict == "failed"]
+    if passed and not stale:
+        _passed(state, passed)
+    for check, verdict in went:
+        if verdict == "hidden":
+            state["hidden"] = check.command
+    _drop_covered(state, failed)
+    state["failing"] += failed
+    return bool(failed)
 
 
 def _ended_tasks(transcript: str, tasks: dict) -> Iterator[tuple]:
@@ -217,18 +266,14 @@ def _settle(state: dict, transcript: Any) -> None:
             printed = Path(run["output"] or "").read_text(errors="replace")
         except OSError:
             printed = ""
-        passed = TASK_PASSED.search(told)
-        if (passed and FAILED_OUTPUT.search(printed)) or (
-                TASK_FAILED.search(told) and not NOT_INSTALLED.search(told)):
-            _drop_covered(state, checks)
-            state["failing"] += checks
-        elif passed and not run["edited"]:
-            _drop_covered(state, checks)
-            state["edited_since_check"] = None
+        passed = bool(TASK_PASSED.search(told))
+        # One that was stopped says nothing either way.
+        if passed or TASK_FAILED.search(told):
+            _judge(state, checks, passed, f"{told}\n{printed}", stale=run["edited"])
 
 
-def _succeeded(state: dict, tool: str, tool_input: dict, response: Any, helper: bool) -> None:
-    checks = _checks_of(tool, tool_input)
+def _succeeded(state: dict, tool: str, tool_input: dict, response: Any, helper: bool, where: str) -> None:
+    checks = _checks_of(tool, tool_input, where)
     task = response.get("backgroundTaskId") if isinstance(response, dict) else None
     if tool in FILE_TOOLS:
         edited = _code_file(tool_input, state["checkout"])
@@ -240,26 +285,23 @@ def _succeeded(state: dict, tool: str, tool_input: dict, response: Any, helper: 
         state["background"][task] = {"checks": checks, "edited": False,
                                      "output": response.get("backgroundOutputPath")}
     elif checks:
-        _drop_covered(state, checks)
-        if FAILED_OUTPUT.search(_text(response)):
-            state["failing"] += checks
-        else:
-            state["edited_since_check"] = None
+        text = _text(response)
+        if tool == "Bash" and CD_FAILED.search(text):
+            checks = [check._replace(where=where) for check in checks]
+        code = None if tool == "Bash" else TOOL_EXIT.match(text)
+        _judge(state, checks, not code or code[1] == "0", text)
     # A subagent's calls don't say how the main run's last step went.
     if not helper:
         state["last_failure"] = None
 
 
-def _failed(state: dict, tool: str, tool_input: dict, error: str, helper: bool) -> None:
-    checks = _checks_of(tool, tool_input)
-    if checks and not NOT_INSTALLED.search(error):
-        _drop_covered(state, checks)
-        state["failing"] += checks
-        if state["edited"]:
-            # Said once, as the failing check.
-            if not helper:
-                state["last_failure"] = None
-            return
+def _failed(state: dict, tool: str, tool_input: dict, error: str, helper: bool, where: str) -> None:
+    checks = _checks_of(tool, tool_input, where)
+    if _judge(state, checks, False, error) and state["edited"]:
+        # Said once, as the failing check.
+        if not helper:
+            state["last_failure"] = None
+        return
     if helper:
         return
     if not _failure_counts(tool, tool_input):
@@ -278,10 +320,13 @@ def record(job_dir: Path, hook_input: dict) -> None:
         return
     with _changing(job_dir) as state:
         _settle(state, hook_input.get("transcript_path"))
+        where = _began_in(state, hook_input, _command(tool_input)) if tool == "Bash" else ""
         if event == "PostToolUse":
-            _succeeded(state, tool, tool_input, hook_input.get("tool_response"), helper)
+            _succeeded(state, tool, tool_input, hook_input.get("tool_response"), helper, where)
         elif event == "PostToolUseFailure":
-            _failed(state, tool, tool_input, str(hook_input.get("error") or ""), helper)
+            _failed(state, tool, tool_input, str(hook_input.get("error") or ""), helper, where)
+        if not helper and isinstance(hook_input.get("cwd"), str):
+            state["cwd"] = hook_input["cwd"]
 
 
 def _red(state: dict, answer: str) -> list:
@@ -291,9 +336,28 @@ def _red(state: dict, answer: str) -> list:
     return state["failing"] if state["edited"] or PASSES_REVIEW.search(answer) else []
 
 
+def _place(state: dict, check: Check) -> str:
+    """Where a failed check ran, when that isn't the checkout itself."""
+    checkout = os.path.realpath(state["checkout"]) if state["checkout"] else ""
+    if not checkout or not check.where or check.where == checkout:
+        return ""
+    inside = os.path.relpath(check.where, checkout)
+    return f" in {check.where if inside.startswith('..') else inside}"
+
+
+def _run_plainly(state: dict) -> str:
+    """What to say of a check whose result didn't show; "" when there is none."""
+    if not state["hidden"]:
+        return ""
+    return (f" `{_short(state['hidden'])}` did not count: the exit status is not its own (a pipe, `;`, `||` "
+            "or `&` hides it) and the output does not show a pass. Run the check plainly, on its own, so "
+            "that its exit status shows.")
+
+
 def _problems(state: dict, answer: str) -> str:
     """What is unchecked right now; "" when nothing is."""
-    found = [f"`{_short(check.command)}` failed and has not passed since" for check in _red(state, answer)]
+    found = [f"`{_short(check.command)}` failed{_place(state, check)} and has not passed since"
+             for check in _red(state, answer)]
     if state["edited_since_check"]:
         found.append(f"you edited {state['edited_since_check']} and no test, typecheck or lint "
                      "command has passed since your last code edit")
@@ -313,9 +377,9 @@ def _fix_note(state: dict, answer: str) -> str:
     if red:
         return (f"{problems}. Fix the cause and run the failed command again, the same way: another "
                 "check passing does not count for it. Do not weaken or skip a test to get there. If "
-                "you cannot fix it, your answer must say what still fails.")
-    return (f"{problems}. Run the tests or typecheck for what you changed and fix what fails, or retry "
-            "the failed step. If it can't be checked here, say so plainly in your answer "
+                f"you cannot fix it, your answer must say what still fails.{_run_plainly(state)}")
+    return (f"{problems}.{_run_plainly(state)} Run the tests or typecheck for what you changed and fix "
+            "what fails, or retry the failed step. If it can't be checked here, say so plainly in your answer "
             '("Not verified: <why>") and stop.')
 
 
