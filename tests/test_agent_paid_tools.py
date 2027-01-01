@@ -96,9 +96,9 @@ def run(ng, tmp_path, pool):
     """A run: its calls share one gate. call(spec, args) returns a future."""
     questions = agent_mcp.Questions(ng.url, "ws-1", "job-1", "pat", tmp_path,
                                     poll_seconds=0.02, notify_after=600)
-    gate = paid.PaidGate(questions)
+    shared = paid.PaidGate(questions)
 
-    def call(spec=None, args=None, heartbeat=None):
+    def call(spec=None, args=None, heartbeat=None, gate=shared):
         return pool.submit(pa.run_tool, spec or tool(), args or {}, {"job_dir": str(tmp_path)},
                            str(tmp_path), {"PATH": os.environ["PATH"]}, gate, heartbeat)
     return call
@@ -172,6 +172,20 @@ def test_each_paid_tool_is_asked_about_on_its_own(ng, run):
     assert ng.questions[1]["text"] == "Allow mcp__automation__other?"
     ng.answer(1, allowed=True)
     assert two.result(10)[1] is True
+
+
+def test_a_resumed_run_asks_again(ng, run, tmp_path):
+    first = run()
+    until(lambda: ng.questions)
+    ng.answer(0, allowed=True)
+    assert first.result(10)[1] is True
+    # Its tools are served by a new process, with the same job directory.
+    questions = agent_mcp.Questions(ng.url, "ws-1", "job-1", "pat", tmp_path,
+                                    poll_seconds=0.02, notify_after=600)
+    again = run(gate=paid.PaidGate(questions))
+    until(lambda: len(ng.questions) == 2)
+    ng.answer(1, allowed=False)
+    assert again.result(10)[1] is False
 
 
 def test_a_call_that_bills_nothing_runs_unasked_and_is_no_yes_for_the_next(ng, run, tmp_path):
