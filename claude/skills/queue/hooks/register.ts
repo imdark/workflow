@@ -35,17 +35,29 @@ async function take($: EngineInterface, index: number): Promise<string | undefin
   return taken
 }
 
+// Starts a task as if it had been typed. `prompt.submit` refuses any text that
+// begins with a slash: a command has a call of its own, and a task that begins
+// with a path gets a word in front. Resolves to why it did not start, if so.
+async function start($: EngineInterface, task: string): Promise<string | undefined> {
+  const command = /^\/([\w:-]+)(?:\s+([\s\S]*))?$/.exec(task)
+  if (command) {
+    await $.command.run({ command: command[1]!, args: command[2] ?? '' })
+    return undefined
+  }
+  const text = task.startsWith('/') ? `Task: ${task}` : task
+  return (await $.prompt.submit({ text, asUser: true })).drop
+}
+
 // Hands over a task already taken off the list; one that is refused goes back
 // to the front, and the queue pauses so it isn't tried again on every idle.
 async function submit($: EngineInterface, task: string) {
   await showStatus($)
-  const isEntered = await $.prompt
-    .submit({ text: task, asUser: true })
-    .then(result => result.drop === undefined, () => false)
-  if (!isEntered) {
+  const refusal = await start($, task).catch(error => String(error))
+  if (refusal !== undefined) {
     await update($, tasks, list => [task, ...list], { lasts: 'transcript' })
     await setPaused($, true)
     await showStatus($)
+    $.ui.toast(`Could not start "${task}": ${refusal}. /queue rm 1 takes it out.`)
   }
 }
 

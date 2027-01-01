@@ -31,6 +31,11 @@ Requests and replies are JSON objects. A request names an `op`:
                                 path: one in the session's folder or in a
                                 repository it works in, or one its transcript
                                 names
+  fetch       wf, remote, path  a file on another machine that the session made
+                                or changed over ssh: `remote` (`user@host`) and
+                                `path` as a result of its ssh tools named them;
+                                its bytes in base64, brought here by the ssh
+                                daemon (workflow.ssh_daemon)
   pasted      wf, n             the picture pasted into the session as
                                 [Image #n], from its latest conversation that
                                 has one: its media type and its bytes in base64
@@ -40,7 +45,8 @@ A reply has `ok`, and `error` when it is not ok.
 Which wf session a conversation belongs to is learned by the proxy: a
 harness wf starts names its session in a header of every request
 (ai_sessions.tag_requests), and the proxy writes each new pairing to LINKS.
-Nothing here writes anything else, runs anything but git, or reads a file
+Nothing here writes anything else, runs anything but git (and, for `fetch`,
+asks the ssh daemon, which is started if it is not running), or reads a file
 outside a session's folders unless its transcript names it.
 """
 from __future__ import annotations
@@ -455,6 +461,32 @@ class Watch:
             return False
         return path.encode() in text or real.encode() in text
 
+    def _fetch(self, conversations: list, remote, path) -> dict:
+        if not isinstance(remote, str) or "@" not in remote or not isinstance(path, str) or not path.startswith("/") or "\0" in path:
+            return {"ok": False, "error": "a file to fetch is named by its user@host and its absolute path"}
+        if not any(self._told_of(c, remote, path) for c in conversations):
+            return {"ok": False, "error": "not a file this session made or changed over ssh"}
+        from workflow import ssh_files, ssh_mcp
+        try:
+            return {"ok": True, **ssh_mcp.call("fetch", ssh_files.FETCH_SECONDS + 3, remote=remote, path=path)}
+        except ssh_mcp.DaemonError as e:
+            why = str(e)
+            if why == "unknown op":
+                why = "the ssh daemon running on this machine is an older one, which cannot fetch files: it has to be restarted"
+            return {"ok": False, "error": why}
+        except (OSError, ValueError) as e:
+            return {"ok": False, "error": f"the ssh daemon did not answer: {e or type(e).__name__}"}
+
+    def _told_of(self, conversation: str, remote: str, path: str) -> bool:
+        """Whether one line of the transcript (a tool's result is one) names both `remote` and `path`."""
+        # (A result is JSON inside the transcript's JSON; its quotes are escaped, so a name with none is as it is.)
+        names = [remote.encode(), path.encode()]
+        try:
+            with open(self._path(conversation), "rb") as f:
+                return any(all(n in line for n in names) for line in f)
+        except (OSError, TypeError):
+            return False
+
     def _pasted(self, conversations: list, n) -> dict:
         if not isinstance(n, int) or isinstance(n, bool) or n < 1:
             return {"ok": False, "error": "a pasted picture is asked for by its number"}
@@ -515,7 +547,7 @@ class Watch:
                 found.append({"id": conversation, "wf": wf_id, "cwd": transcript_cwd(path), "title": known[1],
                               "size": st.st_size, "mtime": st.st_mtime})
             return {"ok": True, "sessions": found}
-        if op in ("peek", "pasted"):
+        if op in ("peek", "pasted", "fetch"):
             wf = req.get("wf") if req.get("wf") is not None else self.scope
             if not isinstance(wf, str) or not wf or (self.scope is not None and wf != self.scope):
                 return {"ok": False, "error": "not a session that can be asked about here"}
@@ -525,6 +557,8 @@ class Watch:
                 return {"ok": False, "error": "nothing is known of that session's agent on this machine"}
             if op == "pasted":
                 return self._pasted(conversations, req.get("n"))
+            if op == "fetch":
+                return self._fetch(conversations, req.get("remote"), req.get("path"))
             return self._peek(conversations, req.get("path"))
         conversation = str(req.get("id") or "")
         if not self._allowed(conversation):
