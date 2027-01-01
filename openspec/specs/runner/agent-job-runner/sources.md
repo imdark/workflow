@@ -17,7 +17,7 @@
 ## Tests
 
 - `tests/test_agent_jobs.py`: claiming, slots, the reporter, the prompt, narration, command jobs, routing of the model choice, cost and changes in reports, keeping a Mac awake.
-- `tests/test_agent_job_claims.py`: the claim sent with each report, a run whose claim is lost, a job given to its own runner again.
+- `tests/test_agent_job_claims.py`: the claim sent with each report, a run whose claim is lost, a job given to its own runner again, two runners on one machine (with tmux and without).
 - `tests/test_agent_claude_code.py`: the Claude Code command line, `mcp.json`, allowed tools, profiles and their skills, research and OmniSeek, workflow jobs as tasks, the claude-code worktree, the time limit and waiting markers.
 - `tests/test_agent_logs.py`: `wf agent logs` and following a job.
 - `tests/test_agent_prereqs.py`: `wf agent serve` refuses to start without tmux.
@@ -66,6 +66,8 @@
 - A full runner notices a raised limit without claiming: the message when the read fails.
 - A job already running here is not started twice: the printed line.
 - A run whose claim is lost stops and reports nothing more: the printed line.
+- A runner that starts a job ends the attempt still running here: the SIGKILL.
+- A runner leaves a job folder that was taken over alone: the AI session mark.
 - Each job has its own folder: that a new attempt deletes the earlier attempt's files.
 - A job runs in a tmux session a person can attach to: the size, killing a leftover session, the failure message and the 10 minutes it stays open.
 - Any other job runs through the configured provider: `opencode`, `flow`, an unknown value, and the folder it runs in.

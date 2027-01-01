@@ -6,14 +6,24 @@ report whose `claim` is not the current one is answered 409. Only the HTTP
 layer is replaced, so what is checked is what goes over the wire.
 """
 
+import os
+import shutil
+import signal
+import subprocess
 import sys
+import tempfile
 import threading
+import time
 
 import pytest
 
 from workflow.deploy import jobs
 from workflow.deploy.jobs import JobClient, serve
 from workflow.deploy.registry.notesgraph import NotesGraphError
+
+
+# `job_root` hides tmux from the runner.
+REAL_WHICH = shutil.which
 
 
 def http_error(status):
@@ -308,16 +318,10 @@ def test_a_refusal_that_cannot_be_checked_is_a_failed_report(
 # --- a real process is stopped, and its work stays -------------------------------
 
 
-def test_the_agent_is_stopped_and_its_files_stay(
-        monkeypatch, tmp_path, events, discarded, job_root):
-    script = tmp_path / "agent.py"
-    script.write_text(
-        "import json, time\nfrom pathlib import Path\n"
-        "print(json.dumps({'type': 'system', 'subtype': 'init', 'model': 'm'}), flush=True)\n"
-        "Path('work.txt').write_text('half')\n"
-        "print(json.dumps({'type': 'assistant', 'message': {'content': "
-        "[{'type': 'text', 'text': 'working'}]}}), flush=True)\n"
-        "time.sleep(8)\nPath('finished.txt').write_text('ran to the end')\n")
+@pytest.fixture
+def real_run(monkeypatch, tmp_path):
+    """Jobs run for real, `script` standing in for the agent; returns the
+    function that sets it, and the folder it works in."""
     workdir = tmp_path / "work"
     workdir.mkdir()
     real = jobs.run_job
@@ -326,8 +330,27 @@ def test_the_agent_is_stopped_and_its_files_stay(
     monkeypatch.setattr(jobs, "load_agent_rules", lambda client, scope=None: "")
     monkeypatch.setattr(jobs, "job_home", lambda job, strict=False: None)
     monkeypatch.setattr(jobs, "job_workdir", lambda *a, **kw: workdir)
-    monkeypatch.setattr(jobs, "claude_code_argv",
-                        lambda *a, **kw: ([sys.executable, str(script)], {}))
+
+    def agent(script):
+        path = tmp_path / "agent.py"
+        path.write_text(script)
+
+        def argv(job, prompt, job_dir, *a, **kw):
+            (job_dir / "mcp.json").write_text("token")
+            return [sys.executable, str(path)], {}
+        monkeypatch.setattr(jobs, "claude_code_argv", argv)
+        return workdir
+    return agent
+
+
+def test_the_agent_is_stopped_and_its_files_stay(events, discarded, job_root, real_run):
+    workdir = real_run(
+        "import json, time\nfrom pathlib import Path\n"
+        "print(json.dumps({'type': 'system', 'subtype': 'init', 'model': 'm'}), flush=True)\n"
+        "Path('work.txt').write_text('half')\n"
+        "print(json.dumps({'type': 'assistant', 'message': {'content': "
+        "[{'type': 'text', 'text': 'working'}]}}), flush=True)\n"
+        "time.sleep(8)\nPath('finished.txt').write_text('ran to the end')\n")
     server = Registry(model="claude-code")
     report = server.report
 
@@ -343,3 +366,217 @@ def test_the_agent_is_stopped_and_its_files_stay(
     assert (workdir / "work.txt").read_text() == "half"
     assert not (workdir / "finished.txt").exists()
     assert {r["status"] for r in server.reports + server.refused} == {"running"}
+
+
+# --- two runners on one machine ---------------------------------------------------
+
+# The first attempt's agent is there to be stopped; the second's waits for `go`.
+TWO_ATTEMPTS = """
+import json, os, time
+from pathlib import Path
+print(json.dumps({'type': 'system', 'subtype': 'init', 'model': 'm'}), flush=True)
+me = 'second' if Path('first').exists() else 'first'
+Path(me).write_text(str(os.getpid()))
+for _ in range(1500):
+    if me == 'second' and Path('go').exists():
+        break
+    time.sleep(0.02)
+print(json.dumps({'type': 'result', 'subtype': 'success', 'result': 'GOOD',
+                  'is_error': False}), flush=True)
+"""
+
+
+def wait_for(what, seconds=15):
+    deadline = time.monotonic() + seconds
+    while not what():
+        assert time.monotonic() < deadline, "waited too long"
+        time.sleep(0.02)
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+class Runner:
+    """A `wf agent serve` of its own against the one `server`."""
+
+    def __init__(self, server, name):
+        self.seen, self.name = [], name
+        self.client = JobClient("http://ng", "ws-1", token="t")
+        self.client.take_automations = False
+        # Set to hold back this runner's reports, as a machine asleep does.
+        self.online = threading.Event()
+        self.online.set()
+
+        def request(method, path, *a, **kw):
+            if path.endswith("/report"):
+                assert self.online.wait(20)
+            return server._request(method, path, *a, **kw)
+        self.client._request = request
+        self.thread = threading.Thread(target=self._serve, daemon=True)
+        self.thread.start()
+
+    def _serve(self):
+        serve(self.client, "laptop", runner_id=self.name, once=True, config={},
+              on_event=lambda kind, job=None, detail="": self.seen.append(kind))
+
+    def ended(self):
+        self.thread.join(15)
+        assert not self.thread.is_alive(), f"{self.name} hangs: {self.seen}"
+        return self.seen
+
+
+def end_all(started):
+    """In tmux a finished run's process would stay for 10 minutes."""
+    for pid, job_dir in started:
+        if jobs._runs_job(pid, job_dir):
+            os.kill(pid, signal.SIGKILL)
+
+
+@pytest.fixture(params=["tmux", "no tmux"])
+def machine(request, monkeypatch, job_root):
+    """Both ways a job is launched; tmux on a socket of its own."""
+    monkeypatch.setattr(jobs, "HEARTBEAT_SECONDS", 0.2)
+    launch, started = jobs._launch, []
+
+    def noted(job_dir, session):
+        proc = launch(job_dir, session)
+        started.append((jobs._read_runner(job_dir)["pid"], job_dir))
+        return proc
+    monkeypatch.setattr(jobs, "_launch", noted)
+    if request.param == "no tmux":
+        yield request.param
+        end_all(started)
+        return
+    tmux = REAL_WHICH("tmux")
+    if not tmux:
+        pytest.skip("tmux not installed")
+    # Short: a socket's path has a limit that tmp_path can exceed.
+    with tempfile.TemporaryDirectory(prefix="wf", dir="/tmp") as sockets:
+        monkeypatch.setenv("TMUX_TMPDIR", sockets)
+        monkeypatch.delenv("TMUX", raising=False)
+        monkeypatch.setattr(jobs.shutil, "which", lambda name: tmux)
+        yield request.param
+        end_all(started)
+        subprocess.run([tmux, "kill-server"], capture_output=True)
+
+
+def taken_from_a(server, workdir):
+    """A runs the job, and it is there to be claimed again."""
+    a = Runner(server, "A")
+    wait_for(lambda: (workdir / "first").exists() and (workdir / "first").read_text())
+    server.queue.append("job1")
+    return a
+
+
+@pytest.mark.parametrize("a_notices", [
+    "before B starts", "before B launches", "once B runs"])
+def test_the_runner_that_took_the_job_finishes_it(
+        machine, job_root, real_run, monkeypatch, a_notices):
+    workdir = real_run(TWO_ATTEMPTS)
+    server = Registry(model="claude-code")
+    a = taken_from_a(server, workdir)
+    first = int((workdir / "first").read_text())
+    # B is held where it has claimed the job ("starts": and not touched its
+    # folder; "launches": and prepared everything there).
+    held, go_on = threading.Event(), threading.Event()
+    step = {"before B starts": "run_job", "before B launches": "_watch"}.get(a_notices)
+    if step:
+        real = getattr(jobs, step)
+
+        def hold(*args, **kw):
+            held.set()
+            assert go_on.wait(15)
+            return real(*args, **kw)
+        monkeypatch.setattr(jobs, step, hold)
+    if a_notices != "before B starts":
+        a.online.clear()
+    b = Runner(server, "B")
+    if step:
+        assert held.wait(15)
+        a.online.set()
+        assert a.ended() == ["claimed", "lost"]
+        go_on.set()
+    wait_for(lambda: (workdir / "second").exists())
+    assert not alive(first), "two agents in one worktree"
+    a.online.set()
+    assert a.ended() == ["claimed", "lost"]
+    assert (job_root / "job1" / "mcp.json").exists(), "the second run's token"
+    (workdir / "go").touch()
+    assert b.ended() == ["claimed", "done"]
+    assert server.reports[-1]["status"] == "done"
+    assert server.reports[-1]["result"] == "GOOD"
+    assert "error" not in [r["status"] for r in server.reports + server.refused]
+    assert not (job_root / "job1" / "mcp.json").exists()
+
+
+@pytest.mark.parametrize("reason", ["cancelled", "moved", "move"])
+def test_a_stop_that_comes_late_leaves_the_second_run_alone(
+        machine, job_root, real_run, discarded, reason):
+    """The first runner is told to stop by an answer sent before the job was
+    claimed again, and reads it once the second one runs."""
+    workdir = real_run(TWO_ATTEMPTS)
+    server = Registry(model="claude-code")
+    a = taken_from_a(server, workdir)
+    told, go_on = threading.Event(), threading.Event()
+
+    def late(job_id, **fields):
+        told.set()
+        assert go_on.wait(15)
+        return {"moveTo": "cloud"} if reason == "move" else {"status": reason}
+    a.client.report = late
+    assert told.wait(5)
+    b = Runner(server, "B")
+    wait_for(lambda: (workdir / "second").exists())
+    go_on.set()
+    a.ended()
+    assert discarded == []
+    assert (job_root / "job1" / "mcp.json").exists()
+    assert alive(int((workdir / "second").read_text() or 0))
+    (workdir / "go").touch()
+    assert b.ended() == ["claimed", "done"]
+
+
+def test_a_runner_still_setting_up_does_not_launch_over_the_second(
+        machine, real_run, monkeypatch):
+    """The first runner's setup outlasted its lease."""
+    workdir = real_run(TWO_ATTEMPTS)
+    (workdir / "first").write_text("0")  # so the one agent started can finish
+    ready, go_on, watch = threading.Event(), threading.Event(), jobs._watch
+
+    def slow(*args, **kw):
+        if not ready.is_set():
+            ready.set()
+            assert go_on.wait(15)
+        return watch(*args, **kw)
+    monkeypatch.setattr(jobs, "_watch", slow)
+    server = Registry(model="claude-code")
+    a = Runner(server, "A")
+    assert ready.wait(10)
+    server.queue.append("job1")
+    b = Runner(server, "B")
+    wait_for(lambda: (workdir / "second").exists())
+    second = (workdir / "second").read_text()
+    go_on.set()
+    assert a.ended() == ["claimed", "lost"]
+    (workdir / "go").touch()
+    assert b.ended() == ["claimed", "done"]
+    assert (workdir / "second").read_text() == second, "launched once"
+
+
+def test_a_process_with_a_reused_number_is_left_alone(tmp_path):
+    other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    try:
+        jobs._write_runner(tmp_path, {"token": "earlier", "pid": other.pid})
+        folder = jobs._JobFolder(tmp_path)
+        with folder.locked():
+            folder.take()
+        assert other.poll() is None
+        assert not folder.taken_over()
+    finally:
+        other.kill()
+        other.wait()

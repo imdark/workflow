@@ -17,11 +17,14 @@ worktree and tmux session, so they don't share a checkout.
 """
 
 import codecs
+import contextlib
+import fcntl
 import json
 import os
 import re
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -29,6 +32,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
@@ -1334,11 +1338,101 @@ def _save_session(issue, job_dir: Path, workdir: Path) -> None:
         pass
 
 
+class _JobFolder:
+    """A job's folder, as one attempt at the job sees it.
+
+    Two runners on one machine (two `wf agent serve` for the same device) use
+    the same folder and tmux session name for a job. When a lease lapses
+    while its run is alive, the second runner claims the job and takes the
+    folder over with `take`, which ends the first one's process; from then on
+    `taken_over` is true for the first, and it leaves the folder alone.
+    """
+
+    def __init__(self, path: Path):
+        self.path = path
+        # None until this attempt took the folder.
+        self.token: Optional[str] = None
+
+    @contextlib.contextmanager
+    def locked(self):
+        """Keep other runners out of the folder. Never entered while holding
+        _SETUP_LOCK, which is taken inside it."""
+        self.path.mkdir(parents=True, exist_ok=True)
+        fd = os.open(self.path / "runner.lock", os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(fd)
+
+    def take(self) -> None:
+        """Make the folder this attempt's, and end the process an earlier
+        attempt left in it. Called with the folder locked."""
+        pid = _read_runner(self.path).get("pid")
+        self.token = uuid.uuid4().hex
+        _write_runner(self.path, {"token": self.token})
+        if isinstance(pid, int):
+            _end_process(pid, self.path)
+
+    def taken_over(self) -> bool:
+        token = _read_runner(self.path).get("token")
+        return self.token is not None and token is not None and token != self.token
+
+
+def _read_runner(job_dir: Path) -> dict:
+    """Which attempt has the folder ("token") and its process ("pid")."""
+    try:
+        runner = json.loads((job_dir / "runner.json").read_text())
+    except (OSError, ValueError):
+        return {}
+    return runner if isinstance(runner, dict) else {}
+
+
+def _write_runner(job_dir: Path, runner: dict) -> None:
+    tmp = job_dir / "runner.json.tmp"
+    tmp.write_text(json.dumps(runner))
+    os.replace(tmp, job_dir / "runner.json")
+
+
+def _runs_job(pid: int, job_dir: Path) -> bool:
+    """Whether `pid` is (still) the job_exec of this folder, and not a
+    process that got its number since."""
+    try:
+        if Path("/proc/self").exists():
+            command = Path(f"/proc/{pid}/cmdline").read_bytes().decode(errors="replace")
+        else:
+            command = subprocess.run(["ps", "-ww", "-o", "command=", "-p", str(pid)],
+                                     capture_output=True, text=True).stdout
+    except OSError:
+        return False
+    return "workflow.deploy.job_exec" in command and job_dir.name in command
+
+
+def _end_process(pid: int, job_dir: Path) -> None:
+    """End an earlier attempt's job_exec and wait until it is gone: until then
+    it writes to the folder, and its agent and teardown work where the next
+    attempt will."""
+    deadline = time.monotonic() + STOP_WAIT_SECONDS
+    sig = signal.SIGTERM
+    while _runs_job(pid, job_dir):
+        # With exit_code written it only keeps its tmux session open.
+        if (job_dir / "exit_code").exists() or time.monotonic() > deadline:
+            sig = signal.SIGKILL
+        if sig is not None:
+            try:
+                os.kill(pid, sig)
+            except OSError:
+                return
+            sig = None
+        time.sleep(0.1)
+
+
 def _launch(job_dir: Path, session: Optional[str]) -> Optional[subprocess.Popen]:
     """Start job_exec, inside a detached tmux session when there is one.
 
     Returns the process when it runs without tmux; with tmux the session owns
-    it and the runner only watches files.
+    it and the runner only watches files. The process is noted in the folder,
+    for a runner that takes the job over.
     """
     argv = [sys.executable, "-m", "workflow.deploy.job_exec", str(job_dir)]
     with _SETUP_LOCK:
@@ -1349,14 +1443,20 @@ def _launch(job_dir: Path, session: Optional[str]) -> Optional[subprocess.Popen]
         # when the job is re-claimed; replace it rather than failing.
         subprocess.run(["tmux", "kill-session", "-t", session],
                        capture_output=True)
-        subprocess.run(
-            ["tmux", "new-session", "-d", "-s", session, "-x", "200", "-y", "50",
-             "-c", cwd, shlex.join(argv)],
-            check=True, capture_output=True,
-        )
+        # exec: the pane's process is job_exec itself, not a shell around it.
+        pane = subprocess.run(
+            ["tmux", "new-session", "-d", "-P", "-F", "#{pane_pid}",
+             "-s", session, "-x", "200", "-y", "50",
+             "-c", cwd, "exec " + shlex.join(argv)],
+            check=True, capture_output=True, text=True,
+        ).stdout.strip()
+        if pane.isdigit():
+            _write_runner(job_dir, {**_read_runner(job_dir), "pid": int(pane)})
         return None
-    return subprocess.Popen(argv, cwd=cwd, stdout=subprocess.DEVNULL,
+    proc = subprocess.Popen(argv, cwd=cwd, stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL)
+    _write_runner(job_dir, {**_read_runner(job_dir), "pid": proc.pid})
+    return proc
 
 
 # How long a stopped run gets to take down its agent and run its teardown.
@@ -1364,19 +1464,28 @@ STOP_WAIT_SECONDS = 60
 
 
 def _stop(session: Optional[str], proc: Optional[subprocess.Popen],
-          job_dir: Optional[Path] = None) -> None:
+          folder: _JobFolder) -> None:
     """Stop the run, and wait for it to wind down (its agent ended, its
     teardown run): it says so with a `stopped` file. Until then a job claimed
-    again could start in the same directory as a teardown still running."""
-    if session:
-        subprocess.run(["tmux", "kill-session", "-t", session], capture_output=True)
-    elif proc and proc.poll() is None:
-        proc.terminate()
+    again could start in the same directory as a teardown still running.
+
+    Once another runner has taken the folder over, the session and the files
+    are that runner's, and it has ended this run's process itself."""
+    job_dir = folder.path
+    with folder.locked():
+        if folder.taken_over():
+            return
+        if session:
+            subprocess.run(["tmux", "kill-session", "-t", session], capture_output=True)
+        elif proc and proc.poll() is None:
+            proc.terminate()
     deadline = time.monotonic() + STOP_WAIT_SECONDS
     while time.monotonic() < deadline:
         if proc is not None and proc.poll() is not None:
             return
-        if job_dir is None or (job_dir / "stopped").exists() or (job_dir / "exit_code").exists():
+        if (job_dir / "stopped").exists() or (job_dir / "exit_code").exists():
+            return
+        if folder.taken_over():
             return
         time.sleep(0.2)
 
@@ -1402,7 +1511,8 @@ def run_job(job: Job, config: Optional[dict] = None, timeout: Optional[int] = No
             use_tmux: Optional[bool] = None,
             tick_seconds: float = TICK_SECONDS,
             client: Optional["JobClient"] = None,
-            cwd: Optional[Path] = None) -> dict:
+            cwd: Optional[Path] = None,
+            folder: Optional[_JobFolder] = None) -> dict:
     """Execute one job through the configured AI provider.
 
     Runs non-interactively, in a tmux session named by `tmux_session_name`
@@ -1434,7 +1544,10 @@ def run_job(job: Job, config: Optional[dict] = None, timeout: Optional[int] = No
     A Claude job claimed again after an attempt that never finished (the
     runner stopped, or lost contact long enough for the lease to lapse)
     resumes that attempt's session in the same working directory, rather
-    than starting over; see checkpoint.
+    than starting over; see checkpoint. If that attempt's process is still
+    alive, under another runner on this machine, it is ended first; the other
+    runner's run_job then raises JobCancelled("lost") and leaves the job's
+    `folder` alone.
 
     Returns {"result", "steps", "session"}. When the capture proxy is
     reachable -- directly or down a reverse tunnel -- the conversation is
@@ -1447,13 +1560,16 @@ def run_job(job: Job, config: Optional[dict] = None, timeout: Optional[int] = No
     if use_tmux is None:
         use_tmux = shutil.which("tmux") is not None
 
-    job_dir = JOB_ROOT / job.id
-    job_dir.mkdir(parents=True, exist_ok=True)
-    # Before its files are cleared: an earlier attempt that never finished.
-    interrupted = checkpoint.interrupted_session(job_dir)
+    folder = folder or _JobFolder(JOB_ROOT / job.id)
+    job_dir = folder.path
+    with folder.locked():
+        folder.take()
+        # Before its files are cleared: an earlier attempt that never finished.
+        interrupted = checkpoint.interrupted_session(job_dir)
+        for stale in ("log.txt", "result.json", "exit_code", "stopped",
+                      *job_dir.glob("waiting-*")):
+            (job_dir / stale).unlink(missing_ok=True)
     resume: Optional[str] = None
-    for stale in ("log.txt", "result.json", "exit_code", "stopped", *job_dir.glob("waiting-*")):
-        (job_dir / stale).unlink(missing_ok=True)
 
     env: dict = {}
     workdir: Optional[Path] = None
@@ -1480,7 +1596,9 @@ def run_job(job: Job, config: Optional[dict] = None, timeout: Optional[int] = No
             return prior, _follow_up_prompt(job, prior)
         return None, default() if callable(default) else default
 
-    with _SETUP_LOCK:
+    with folder.locked(), _SETUP_LOCK:
+        if folder.taken_over():
+            raise JobCancelled("lost")
         claude_job = job.model in CLAUDE_MODELS or profiled
         found_home = job_home(job, strict=job.model == CLAUDE_CODE_MODEL) if claude_job else None
         if claude_job:
@@ -1584,35 +1702,43 @@ def run_job(job: Job, config: Optional[dict] = None, timeout: Optional[int] = No
             create_ai_pid_file(repo_path, issue.key, task_branch_name(issue))
     keep = False
     try:
-        return _watch(job, job_dir, timeout, on_tick, use_tmux, tick_seconds)
+        return _watch(job, job_dir, timeout, on_tick, use_tmux, tick_seconds, folder)
     except JobCancelled as stopped:
         keep = stopped.keeps_work
         raise
     finally:
-        # Holds the NotesGraph token; nothing needs it once the run is over.
-        (job_dir / "mcp.json").unlink(missing_ok=True)
-        with _SETUP_LOCK:
-            if job.model == CLAUDE_CODE_MODEL and not keep:
-                _drop_worktree_if_empty(tree_dir)
-            if issue is not None:
-                _save_session(issue, job_dir, workdir)
-            if repo_path:
-                from workflow.pid_manager import remove_ai_pid_file
-                remove_ai_pid_file(repo_path)
-            if (job.model == WORKFLOW_MODEL and workdir is not None and workdir != job_dir
-                    and not keep):
-                _drop_task_worktree(workdir)
+        with folder.locked():
+            # Another runner's now: the files, the worktree and the mark on
+            # the repo are in use by its run.
+            if not folder.taken_over():
+                # Holds the NotesGraph token; nothing needs it once the run is over.
+                (job_dir / "mcp.json").unlink(missing_ok=True)
+                with _SETUP_LOCK:
+                    if job.model == CLAUDE_CODE_MODEL and not keep:
+                        _drop_worktree_if_empty(tree_dir)
+                    if issue is not None:
+                        _save_session(issue, job_dir, workdir)
+                    if repo_path:
+                        from workflow.pid_manager import remove_ai_pid_file
+                        remove_ai_pid_file(repo_path)
+                    if (job.model == WORKFLOW_MODEL and workdir is not None
+                            and workdir != job_dir and not keep):
+                        _drop_task_worktree(workdir)
 
 
 def _watch(job: Job, job_dir: Path, timeout: Optional[int],
            on_tick: Optional[Callable[[str], bool]], use_tmux: bool,
-           tick_seconds: float) -> dict:
+           tick_seconds: float, folder: Optional[_JobFolder] = None) -> dict:
     """Launch the prepared job and follow it to the end (see run_job)."""
+    folder = folder or _JobFolder(job_dir)
     session = tmux_session_name(job.id) if use_tmux else None
     try:
-        proc = _launch(job_dir, session)
+        with folder.locked():
+            if folder.taken_over():
+                raise JobCancelled("lost")
+            proc = _launch(job_dir, session)
     except subprocess.CalledProcessError as e:
-        raise RuntimeError(f"could not start tmux: {(e.stderr or b'').decode()[:300]}") from e
+        raise RuntimeError(f"could not start tmux: {(e.stderr or '')[:300]}") from e
 
     log_path, exit_path = job_dir / "log.txt", job_dir / "exit_code"
     offset = 0
@@ -1635,8 +1761,11 @@ def _watch(job: Job, job_dir: Path, timeout: Optional[int],
     while True:
         done = exit_path.exists() or (proc is not None and proc.poll() is not None)
         text = drain()
+        if folder.taken_over():
+            # Asked after reading: what was read may be the other run's.
+            raise JobCancelled("lost")
         if on_tick and on_tick(text) and not done:
-            _stop(session, proc, job_dir)
+            _stop(session, proc, folder)
             raise JobCancelled(getattr(on_tick, "stop_reason", None) or "cancelled")
         if done:
             break
@@ -1646,7 +1775,7 @@ def _watch(job: Job, job_dir: Path, timeout: Optional[int],
             # Waiting on the user: their thinking time is not the run's.
             deadline += tick_seconds
         elif time.monotonic() > deadline:
-            _stop(session, proc, job_dir)
+            _stop(session, proc, folder)
             raise RuntimeError(f"the run exceeded {timeout}s")
         time.sleep(tick_seconds)
 
@@ -1655,6 +1784,8 @@ def _watch(job: Job, job_dir: Path, timeout: Optional[int],
     except (OSError, json.JSONDecodeError):
         outcome = {"result": None, "steps": 1,
                    "error": "the run ended without writing a result"}
+    if folder.taken_over():
+        raise JobCancelled("lost")
     usage = _usage(outcome)
     changes = outcome.get("changes") if isinstance(outcome.get("changes"), dict) else None
     if outcome.get("error") or outcome.get("result") is None:
@@ -1859,7 +1990,15 @@ def _report_failure(client: JobClient, job: Job, reporter: _Reporter, error: Exc
     emit("failed", job, str(error))
 
 
-def _hand_over(client: JobClient, job: Job, reporter: _Reporter, reason: str) -> None:
+def _discard(folder: _JobFolder) -> None:
+    """Drop a run's checkpoint, unless it is another runner's now."""
+    with folder.locked():
+        if not folder.taken_over():
+            checkpoint.discard(folder.path)
+
+
+def _hand_over(client: JobClient, job: Job, reporter: _Reporter, reason: str,
+               folder: _JobFolder) -> None:
     """A run stopped because it is going on on another device.
 
     Asked to move ("move"), with its agent now stopped: take a last
@@ -1872,7 +2011,11 @@ def _hand_over(client: JobClient, job: Job, reporter: _Reporter, reason: str) ->
     if reason != "move":
         return
     reporter.uploader.wait()
-    checkpoint.take_last(JOB_ROOT / job.id, "move")
+    with folder.locked():
+        if folder.taken_over():
+            reporter.stop_reason = "lost"
+            return
+        checkpoint.take_last(folder.path, "move")
     reporter.uploader.flush()
     try:
         client.report(job.id, status="moved",
@@ -1891,32 +2034,33 @@ def _run_claimed(client: JobClient, job: Job, config, emit) -> bool:
         return _run_automation(client, job, config, emit)
     session = tmux_session_name(job.id) if shutil.which("tmux") else None
     emit("claimed", job, session or "")
-    uploader = _CheckpointUploader(client, job.id, JOB_ROOT / job.id)
+    folder = _JobFolder(JOB_ROOT / job.id)
+    uploader = _CheckpointUploader(client, job.id, folder.path)
     reporter = _Reporter(client, job.id, session, uploader)
     try:
         outcome = run_job(job, config, on_tick=reporter,
-                          use_tmux=session is not None, client=client)
+                          use_tmux=session is not None, client=client, folder=folder)
         client.report(job.id, status="done", result=outcome["result"],
                       steps=outcome["steps"], **outcome.get("usage", {}),
                       **({"changes": outcome["changes"]} if outcome.get("changes") else {}),
                       **({"logAppend": reporter.pending} if reporter.pending else {}))
         # Done and reported: nothing will continue it. A failed run keeps its
         # checkpoint, to be continued from.
-        checkpoint.discard(JOB_ROOT / job.id)
+        _discard(folder)
         emit("done", job)
         return True
     except JobCancelled as stopped:
         if stopped.keeps_work:
             # It goes on elsewhere from its checkpoint; the worktree and the
             # checkpoint ref stay, for whatever this run got further than that.
-            _hand_over(client, job, reporter, stopped.reason)
-            if reporter.stop_reason == "lost":
+            _hand_over(client, job, reporter, stopped.reason, folder)
+            if "lost" in (stopped.reason, reporter.stop_reason):
                 emit("lost", job)
             else:
                 emit("moved", job, reporter.moved_to or reporter.move_to or "")
         else:
             # Stopped on purpose: nothing will continue it.
-            checkpoint.discard(JOB_ROOT / job.id)
+            _discard(folder)
             emit("cancelled", job)
     except ClaimLost:
         # The run ended, but another runner has the job: that one reports it.
