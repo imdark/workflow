@@ -404,7 +404,19 @@ def device(tmp_path, monkeypatch):
     def run(server, on_tick=None, **fields):
         return run_job(Job.from_payload(job_payload(**fields)), config={}, use_tmux=False,
                        client=server, cwd=checkout, on_tick=on_tick, tick_seconds=0.05)
-    return run, job_dir, argvs
+
+    started, launch = [], jobs._launch
+
+    def launch_noted(job_dir, session):
+        started.append(launch(job_dir, session))
+        return started[-1]
+    monkeypatch.setattr(jobs, "_launch", launch_noted)
+    yield run, job_dir, argvs
+    # A test that failed or was broken off can leave its run going for good.
+    for proc in started:
+        if proc.poll() is None:
+            suspend.kill_tree(proc)
+            proc.wait()
 
 
 def suspended_once(run, **fields):
