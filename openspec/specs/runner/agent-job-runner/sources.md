@@ -40,6 +40,7 @@
 - `runner/cloud-runner-contract`: `wf agent prepare-task`.
 - `runner/device-registry`: the registered targets `wf agent serve` picks its device from.
 - `terminals/remote-terminal`: the terminals `wf agent serve` also serves.
+- `safety/approval-gates`: a profile's `gates`, and the `PreToolUse` hook that holds those tools.
 - `safety/push-guard`: the `PreToolUse` hook on `Bash`.
 - `safety/run-hardening`: the `PreToolUse` hook on `WebFetch`.
 - `safety/repo-trust-limits`: the repository's CLAUDE.md, skills and settings, and the deny rules for secret files.
@@ -92,7 +93,7 @@
 - After a cancel the runner does not read the transcript again, so lines written while the run stops ("✗ stopped", teardown output) stay in `log.txt` and are not sent to the server. Is that wanted?
 - When the `done` report itself fails, `_run_claimed` falls into its error path and reports the finished job as `error`, with the report's failure as the error text. Should a finished run whose report failed be retried as `done` instead?
 - Mismatch with `notes-graph: runners/runner-protocol`: the server answers 413 to a report over 2 MB. `_Reporter` keeps the whole unsent transcript and sends it again with each report, so every later report, the last one included, is refused too, the lease runs out and the run is claimed again. Should a long transcript be sent in parts?
-- Mismatch with `notes-graph: runners/runner-protocol`: `gates` and `headroom` in a job's profile are not read. A gated tool (`mcp__automation__render` of the video editor) runs with no "Approve" given.
+- Mismatch with `notes-graph: runners/runner-protocol`: `headroom` in a job's profile is not read.
 - Mismatch with `notes-graph: runners/runner-protocol`: a library skill or a skill note comes in the profile as a server path (`/api/registry/...`), which needs the runner's token. `profile_skills_plugin` opens it as a full URL with no token, so it is left out and nothing says so. A skill's `files` are not fetched either.
 - Mismatch with `notes-graph: runners/runner-protocol`: a claim carries no `version`, so NotesGraph shows no version for a wf runner.
 - Mismatch with `notes-graph: agents/run-questions-and-approvals`: `wf agent logs` prints an open question of kind `handoff` as "? is asking you", though another role's run answers it.

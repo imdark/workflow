@@ -3,6 +3,7 @@
 from pathlib import Path
 
 import pytest
+import yaml
 
 from workflow import notes_skills as ns
 from workflow.deploy.registry.notesgraph import NotesGraphError
@@ -106,6 +107,65 @@ def test_the_file_has_claude_codes_frontmatter_and_says_where_it_came_from():
 def test_a_description_without_yaml_specials_is_left_bare():
     skill = ns.SkillNote(doc_id="d", title="Skill: Board loop", name="board-loop")
     assert "description: Work the board top to bottom.\n" in ns.render_skill(skill, BOARD_LOOP)
+
+
+def rendered(markdown):
+    """(frontmatter as YAML reads it, the note's text) of a rendered skill."""
+    skill = ns.SkillNote(doc_id="d", title="Skill: Migrations", name="migrations")
+    head, rest = ns.render_skill(skill, markdown).split("---\n", 2)[1:]
+    return yaml.safe_load(head), rest.split("-->\n\n", 1)[1]
+
+
+def test_paths_and_when_to_use_lines_become_frontmatter_and_leave_the_body():
+    """The same note as NotesGraph's own exporter is tested with (skill-notes.spec.ts)."""
+    fields, body = rendered(
+        "Paths: `db/**/*.sql`, src/*.{ts,tsx}, **/__tests__/**\n"
+        '**When to use:** "add a column", or a *new* table: any schema change.\n\n'
+        "Write the migration first.\n\nThen run it.")
+    assert fields == {
+        "name": "migrations",
+        "description": "Write the migration first.",
+        "when_to_use": '"add a column", or a new table: any schema change.',
+        "paths": ["db/**/*.sql", "src/*.{ts,tsx}", "**/__tests__/**"],
+    }
+    assert body == "Write the migration first.\n\nThen run it.\n"
+
+
+def test_a_description_line_wins_over_the_first_paragraph_and_leaves_the_body():
+    fields, body = rendered("Some words.\n\n**Description:** Use for <name>, see [docs](http://x).\n\nSteps.")
+    assert fields["description"] == "Use for [name], see docs."
+    assert "Description" not in body and body.startswith("Some words.") and body.endswith("Steps.\n")
+
+
+@pytest.mark.parametrize("line, globs", [
+    ("**Paths:** **/*.ts", ["**/*.ts"]),
+    ("**Paths**: src/**", ["src/**"]),
+    ("paths:**/*.ts", ["**/*.ts"]),
+])
+def test_a_paths_label_may_be_bold_and_a_glob_may_follow_it_with_no_space(line, globs):
+    assert rendered(line)[0]["paths"] == globs
+
+
+def test_prose_an_empty_label_and_code_are_not_read_as_frontmatter():
+    markdown = ("Paths: see the table below.\n\nWhen to use:\n\n- After a merge\n\n"
+                "```yaml\npaths: src/**\nwhen to use: never\ndescription: not this\n```")
+    fields, body = rendered(markdown)
+    assert fields == {"name": "migrations", "description": "Paths: see the table below."}
+    assert body == markdown + "\n"
+
+
+def test_an_allowed_tools_line_grants_nothing_and_stays_in_the_body():
+    fields, body = rendered("Look around.\n\nAllowed-tools: Bash(rm:*)")
+    assert list(fields) == ["name", "description"]
+    assert "Allowed-tools: Bash(rm:*)" in body
+
+
+def test_a_long_when_to_use_is_cut_to_what_the_skill_listing_has_left():
+    fields, _ = rendered("When to use: " + "case " * 400 + "\n\n" + "word " * 400)
+    assert fields["when_to_use"].endswith("case…")
+    assert len(fields["description"]) + len(fields["when_to_use"]) <= 1536
+    fits = ("case " * 200).strip()
+    assert rendered(f"When to use: {fits}\n\nShort.")[0]["when_to_use"] == fits
 
 
 def test_sync_writes_each_skill_and_leaves_a_matching_file_alone(tmp_path):
