@@ -36,11 +36,12 @@
 - `runner/agent-run-checkpoints`: `base.json`, `session.json`, checkpoints and their upload, resuming an interrupted attempt, follow-up jobs (`continues`), and a run that is moved (`moved`, `moveTo`).
 - `runner/agent-run-records`: the `changes` a run reports, the loop and context warnings, and `wf agent worktrees`.
 - `runner/agent-service`: `wf agent install`, `--exit-on-update`, the API key a run signs in with and the fall back to the subscription when it is out of credit.
-- `runner/device-automations`: jobs of kind `automation`, and a profile's setup steps, teardown steps and tools.
+- `runner/device-automations`: jobs of kind `automation`, and a profile's setup steps, teardown steps and tools, and the connection and timeout its `automation` server gets for a paid tool.
 - `runner/multi-agent-plans`: a plan step's `work`, its branch and its path guard.
 - `runner/cloud-runner-contract`: `wf agent prepare-task`.
 - `runner/device-registry`: the registered targets `wf agent serve` picks its device from.
 - `terminals/remote-terminal`: the terminals `wf agent serve` also serves.
+- `safety/approval-gates`: a profile's `gates`, and the `PreToolUse` hook that holds those tools.
 - `safety/push-guard`: the `PreToolUse` hook on `Bash`.
 - `safety/run-hardening`: the `PreToolUse` hook on `WebFetch`.
 - `safety/repo-trust-limits`: the repository's CLAUDE.md, skills and settings, and the deny rules for secret files.
@@ -95,7 +96,7 @@
 - A job's `tools` and `maxSteps` are read from the claim and never used. Are they meant to limit a device run, or only the in-tab loop?
 - After a cancel the runner does not read the transcript again, so lines written while the run stops ("✗ stopped", teardown output) stay in `log.txt` and are not sent to the server. Is that wanted?
 - Mismatch with `notes-graph: runners/runner-protocol`: the server answers 413 to a report over 2 MB. `_Reporter` keeps the whole unsent transcript and sends it again with each report, so every later report, the last one included, is refused too, the lease runs out and the run is claimed again. Should a long transcript be sent in parts?
-- Mismatch with `notes-graph: runners/runner-protocol`: `gates`, a tool's `paid` and `headroom` in a job's profile are not read. A gated tool (`mcp__automation__render` of the video editor) runs with no "Approve" given, and a paid tool always refuses to run, saying the runner has to be updated.
+- Mismatch with `notes-graph: runners/runner-protocol`: `headroom` in a job's profile is not read.
 - Mismatch with `notes-graph: runners/runner-protocol`: a library skill or a skill note comes in the profile as a server path (`/api/registry/...`), which needs the runner's token. `profile_skills_plugin` opens it as a full URL with no token, so it is left out and nothing says so. A skill's `files` are not fetched either.
 - Mismatch with `notes-graph: runners/runner-protocol`: a claim carries no `version`, so NotesGraph shows no version for a wf runner.
 - Mismatch with `notes-graph: agents/run-questions-and-approvals`: `wf agent logs` prints an open question of kind `handoff` as "? is asking you", though another role's run answers it.

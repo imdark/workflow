@@ -1,7 +1,7 @@
 # device-automations Specification
 
 ## Purpose
-A device that runs `wf agent serve` can run two kinds of automation. The first is an automation job from NotesGraph: code with no model behind it, written as JavaScript, as JavaScript that may run shell commands, or as YAML in wf's action language. The second belongs to an agent profile: shell steps run before and after the agent, and commands handed to the agent as tools. This spec covers how wf runs both, what they can see of the device, their limits, and what they report.
+A device that runs `wf agent serve` can run two kinds of automation. The first is an automation job from NotesGraph: code with no model behind it, written as JavaScript, as JavaScript that may run shell commands, or as YAML in wf's action language. The second belongs to an agent profile: shell steps run before and after the agent, and commands handed to the agent as tools. A tool tagged as costing money asks the person first. This spec covers how wf runs both, what they can see of the device, their limits, and what they report.
 
 ## Requirements
 
@@ -362,6 +362,103 @@ A call to a tool the server does not hold SHALL be answered with "unknown tool <
 
 - **WHEN** a tool whose parameters are written as a list is called
 - **THEN** the request is answered with error -32603
+
+### Requirement: A run with a paid tool can ask from the automation server
+
+A profile tool is paid when its `paid` is anything but null or false. When a profile has one, the `automation` server's entry SHALL also carry `NG_URL`, `NG_WORKSPACE`, `NG_JOB`, `NG_TOKEN` and `NG_JOB_DIR`, and a timeout of 2,147,483,647 ms, so a question can wait for the person. Without a paid tool it SHALL carry neither. The tools' own commands SHALL NOT get these variables.
+
+#### Scenario: with and without a paid tool
+
+- **WHEN** one profile has only free tools and another has a paid one
+- **THEN** the first one's `automation` entry has `NG_AUTOMATION_TOOLS` alone and no timeout, and the second's has the job's id, its token and the timeout
+
+#### Scenario: a paid tool that prints the token
+
+- **WHEN** an approved paid tool runs `echo "token=$NG_TOKEN."`
+- **THEN** its answer holds "token=."
+
+### Requirement: A paid tool asks before its first call
+
+Before a run's first call of a paid tool, wf SHALL run the tag's `minutes` command (at most 120 seconds, with the call's arguments) and ask a `permission` question, "Allow mcp__automation__<name>?", whose detail holds the arguments and a description with the estimate: "about $X.XX (N.N min at $Y.YY/hour)", or "under $0.01 (...)" for less than a cent. A yes SHALL cover that tool's later calls in the run, whatever they cost, and no other tool.
+
+#### Scenario: a yes
+
+- **WHEN** a tool at $0.20 an hour is called, its `minutes` command prints 30, the person allows it, and it is called again
+- **THEN** the detail holds "about $0.10 (30.0 min at $0.20/hour)", nothing ran before the yes, both calls run, and one question was asked
+
+#### Scenario: another paid tool
+
+- **WHEN** the person allowed `hosted` and the agent calls the paid tool `other`
+- **THEN** "Allow mcp__automation__other?" is asked
+
+### Requirement: Calls made together share one question
+
+A call of a paid tool made while another call of it waits for the person SHALL wait for the same answer, with its own progress notifications, and SHALL go ahead or be refused with it.
+
+#### Scenario: two calls at once
+
+- **WHEN** a paid tool is called twice and the person answers the one question
+- **THEN** both calls run after a yes, neither runs after a no, and one decision is logged
+
+### Requirement: A paid call that costs nothing runs unasked
+
+When the `minutes` command prints 0, the call SHALL run without a question, and SHALL NOT count as a yes for later calls.
+
+#### Scenario: a free call, then one that costs
+
+- **WHEN** a call is counted at 0 minutes and a second call, made meanwhile, at 30
+- **THEN** the first runs unasked and the second is asked about
+
+### Requirement: A paid call without a yes does not run
+
+A denied call SHALL NOT run and SHALL be answered "Not run: the user denied paying for <name> (<estimate>).", with " They said: <note>" when the person wrote one; a later call asks again. When the tag gives no price, the `minutes` command fails or its last line is not a number, or the question cannot be asked, the call SHALL NOT run and its answer starts "Not run:". When the run is no longer running it SHALL NOT run and the answer starts "Stop:".
+
+#### Scenario: denied with a note
+
+- **WHEN** the person denies the call and writes "use the local one"
+- **THEN** the tool does not run, the answer has "denied" and "They said: use the local one", and the next call asks again
+
+#### Scenario: no estimate
+
+- **WHEN** the `minutes` command exits 1, or prints "soon", "-5" or nothing
+- **THEN** the tool does not run, nobody is asked, and the answer says it could not work out what the tool would cost
+
+#### Scenario: the run is stopped while it waits
+
+- **WHEN** the run is cancelled before the person answers
+- **THEN** the tool does not run and the answer starts "Stop:"
+
+### Requirement: An approved paid command is told so
+
+The command of a paid tool that may run SHALL get `PAID_APPROVED=1` in its environment. The `minutes` command and tools that are not paid SHALL NOT get it from wf.
+
+#### Scenario: who sees the approval
+
+- **WHEN** a paid tool is estimated and then allowed, and a free tool is called
+- **THEN** `PAID_APPROVED` is 1 for the paid tool's command, and empty for the `minutes` command and the free tool
+
+### Requirement: The answer about a cost is logged as a decision
+
+Each yes or no SHALL be posted to the job's `decisions` route as `decision` ("Use the paid tool <name>: <estimate>" or "Do not use the paid tool <name>: <estimate>"), `why` (that the person approved or denied it, and their note) and `evidence` (the minutes and the price a minute). When the log cannot be written the answer SHALL still stand.
+
+#### Scenario: a logged no
+
+- **WHEN** the person denies `hosted` with "use the local one"
+- **THEN** a decision starting "Do not use the paid tool hosted" is logged, with the note in its `why`
+
+#### Scenario: a server with no decision log
+
+- **WHEN** the person allows the call and the `decisions` route answers 404
+- **THEN** the tool runs
+
+### Requirement: A paid yes does not survive a resume
+
+wf SHALL keep the yeses only in the memory of the run's `automation` server. A run resumed after an interruption SHALL ask again before its first call of each paid tool.
+
+#### Scenario: resumed after a yes
+
+- **WHEN** the person allowed a paid tool, and the run is resumed with a new `automation` server in the same job folder
+- **THEN** the next call of that tool is asked about again
 
 ### Requirement: A setup step can move where the agent starts
 

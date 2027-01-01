@@ -37,8 +37,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
 
-from workflow.deploy import automations, checkpoint
+from workflow.deploy import approval_gate, automations, checkpoint
 from workflow.deploy.notes import NotesReader
+from workflow.deploy.paid import is_paid
 from workflow.deploy.push_guard import TIMEOUT_SECONDS as PUSH_TIMEOUT_SECONDS
 from workflow.deploy.registry.notesgraph import NotesGraphError, load_token
 from workflow.deploy.repo_config import (repo_instructions, repo_plugin, secret_denies,
@@ -797,7 +798,8 @@ def _context_hook(job_dir: Path, event: str, context: str) -> list:
 
 
 def run_settings(mcp_path: Path, rules: str = "", session_context: str = "",
-                 work: Optional[dict] = None, repo_note: str = "") -> str:
+                 work: Optional[dict] = None, repo_note: str = "",
+                 gates: Optional[list] = None) -> str:
     """Claude Code settings (for --settings) for a run: its hooks, and the
     files it may not read (repo_config.secret_denies).
 
@@ -812,6 +814,8 @@ def run_settings(mcp_path: Path, rules: str = "", session_context: str = "",
     `session_context` (a task run's code map), a SessionStart hook adds it
     to the conversation. With `work` (a plan step's, see plan_work), a
     PreToolUse hook refuses an edit outside the paths the step may change.
+    With `gates` (the agent profile's, see approval_gate), one refuses each
+    gated tool until the person picked the option that opens it.
     """
     command = shlex.join([sys.executable, *module_args("workflow.deploy.steer_hook", str(mcp_path))])
     hook = [{"hooks": [{"type": "command", "command": command, "timeout": 30}]}]
@@ -831,6 +835,7 @@ def run_settings(mcp_path: Path, rules: str = "", session_context: str = "",
         work_file = job_dir / "work.json"
         work_file.write_text(json.dumps(work))
         hooks["PreToolUse"] += hook_settings(work_file)
+    hooks["PreToolUse"] += approval_gate.hook_settings(mcp_path, gates or [])
     hooks["SubagentStart"] = _context_hook(job_dir, "SubagentStart", subagent_prompt(rules, repo_note))
     if session_context.strip():
         hooks["SessionStart"] = _context_hook(job_dir, "SessionStart", session_context)
@@ -911,12 +916,23 @@ def claude_code_argv(job: Job, prompt: str, job_dir: Path,
     skills, commands and subagents come along (see repo_config).
     """
     mcp_path = job_dir / "mcp.json"
+    # What a server of ours needs to ask the person who started the run. A
+    # question waits as long as they take: Claude Code caps a timeout at
+    # this, and its idle timeout is kept off by the progress the server sends
+    # while a question waits.
+    ask_env = {"NG_URL": client.url, "NG_WORKSPACE": client.workspace,
+               "NG_JOB": job.id, "NG_TOKEN": client.token or "",
+               "NG_JOB_DIR": str(job_dir)}
+    # A tool that costs money asks from inside its own server (see paid.py).
+    asks = any(is_paid(t) for t in ((job.profile or {}).get("automation") or {}).get("tools") or []
+               if isinstance(t, dict))
     automation_mcp = {
         "automation": {
             "type": "stdio",
             "command": sys.executable,
             "args": module_args("workflow.deploy.automation_mcp"),
-            "env": {"NG_AUTOMATION_TOOLS": str(tools_spec)},
+            "env": {"NG_AUTOMATION_TOOLS": str(tools_spec), **(ask_env if asks else {})},
+            **({"timeout": NO_TIMEOUT_MS} if asks else {}),
         },
     } if tools_spec else {}
     from workflow import run_origin
@@ -934,17 +950,15 @@ def claude_code_argv(job: Job, prompt: str, job_dir: Path,
             "type": "stdio",
             "command": sys.executable,
             "args": module_args("workflow.deploy.agent_mcp"),
-            "env": {"NG_URL": client.url, "NG_WORKSPACE": client.workspace,
-                    "NG_JOB": job.id, "NG_TOKEN": client.token or "",
-                    "NG_JOB_DIR": str(job_dir)},
-            # ask_user and approve wait for a person, as long as they take.
-            # Claude Code caps a timeout at this; its idle timeout is kept
-            # off by the progress agent_mcp sends while a question waits.
+            "env": ask_env,
             "timeout": NO_TIMEOUT_MS,
         },
         **automation_mcp,
         **(extra_mcp or {}),
     }}
+    # Raises on a gate it can't read: before the token is on disk, as only a
+    # run that started removes it.
+    gates = approval_gate.gates_of(job.profile)
     fd = os.open(mcp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as f:
         json.dump(mcp_config, f)
@@ -952,6 +966,8 @@ def claude_code_argv(job: Job, prompt: str, job_dir: Path,
     # The server's profile for the job's model is the whole agent: its prompt
     # already has the research part, its tools the research ones.
     profile = job.profile or {}
+    if not resume:
+        approval_gate.forget_answers(job_dir)
     system_prompt = profile.get("systemPrompt") or (
         CLAUDE_CODE_SYSTEM_PROMPT + (f"\n{extra_prompt}" if extra_prompt else ""))
     repo_text = repo_instructions(workdir) if workdir else ""
@@ -967,7 +983,8 @@ def claude_code_argv(job: Job, prompt: str, job_dir: Path,
     scratch_dir(job_dir).mkdir(parents=True, exist_ok=True)
     session_context = "\n\n".join(part for part in (session_context, scratch_note(job_dir)) if part)
     # The automation's tools are the profile owner's own commands: allowed
-    # without asking, like NotesGraph's (the cloud runner does the same).
+    # without asking, like NotesGraph's (the cloud runner does the same). A
+    # paid one asks from inside.
     if tools_spec and "mcp__automation" not in allowed:
         allowed.append("mcp__automation")
     tool_timeout = int(profile.get("toolTimeoutMs") or ASK_TIMEOUT_MS)
@@ -988,7 +1005,7 @@ def claude_code_argv(job: Job, prompt: str, job_dir: Path,
         # Not the repo's own settings file (see repo_config).
         "--setting-sources", "user",
         "--settings", run_settings(mcp_path, rules, session_context, job.work,
-                                   subagent_repo_note(workdir) if workdir else ""),
+                                   subagent_repo_note(workdir) if workdir else "", gates),
         *(["--plugin-dir", str(plugin_dir)] if plugin_dir else []),
         *(["--plugin-dir", str(skills_dir)] if skills_dir else []),
         *(["--plugin-dir", str(repo_dir)] if repo_dir else []),
