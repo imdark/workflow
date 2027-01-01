@@ -559,6 +559,18 @@ listing cuts at 1,536). A placeholder like `<name>` is written `[name]`,
 because Claude Code shows angle brackets in a description as `&lt;`/`&gt;`.
 A name is at most 64 characters, cut at a word.
 
+Three lines in the note, outside code, set the frontmatter and leave the
+text; the label may be bold:
+
+- `Description: …` is the description, in place of the first paragraph.
+- `When to use: …` becomes `when_to_use`, cut so that it and the description
+  fit the listing's 1,536 characters together.
+- `Paths: src/**, *.{ts,tsx}` becomes `paths`: Claude Code then offers the
+  skill only for files that match. An entry with a space in it makes the
+  line prose, and it stays in the text.
+
+`allowed-tools` is never written; such a line stays in the text.
+
 `--check` renders every note and compares it with the file byte for byte.
 It reports a file that is missing, one that is stale (the note changed or
 someone edited the copy), and an orphan: a file written from a note that

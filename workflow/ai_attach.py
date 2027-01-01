@@ -319,17 +319,14 @@ def run(command: list, transcript_path: Optional[Path], path: Optional[Path]) ->
     shared = Shared(master, transcript, listener, own_tty)
     shared.fit()
 
-    # A change of this terminal's size is heard as a byte on a pipe.
+    # A change of this terminal's size is heard as a byte on a pipe. The signal
+    # itself writes it: a handler in Python does not run while `select` waits,
+    # so a change just before that would go unheard until something else came.
     wake_r, wake_w = os.pipe()
     os.set_blocking(wake_w, False)
-
-    def resized(*_):
-        try:
-            os.write(wake_w, b"w")
-        except OSError:
-            pass
-
-    old_winch = signal.signal(signal.SIGWINCH, resized)
+    old_wakeup = signal.set_wakeup_fd(wake_w, warn_on_full_buffer=False)
+    old_winch = signal.signal(signal.SIGWINCH, lambda *_: None)
+    shared.fit()  # (it may have changed before anything listened)
     saved = None
     if own_tty is not None:
         try:
@@ -361,10 +358,11 @@ def run(command: list, transcript_path: Optional[Path], path: Optional[Path]) ->
                 _write_all(stdout, data)
                 shared.output(data)
             if wake_r in ready:
-                # This terminal was resized: it is the one being looked at.
-                os.read(wake_r, 64)
-                shared.latest = OWN
-                shared.fit()
+                # (Each byte is a signal's number, whichever signal it was.)
+                if signal.SIGWINCH in os.read(wake_r, 64):
+                    # This terminal was resized: it is the one being looked at.
+                    shared.latest = OWN
+                    shared.fit()
             if stdin in ready and watch_stdin:
                 try:
                     typed = os.read(stdin, 65536)
@@ -387,6 +385,7 @@ def run(command: list, transcript_path: Optional[Path], path: Optional[Path]) ->
             except termios.error:
                 pass
         signal.signal(signal.SIGWINCH, old_winch)
+        signal.set_wakeup_fd(old_wakeup)
         shared.close()
         if listener is not None:
             listener.close()
