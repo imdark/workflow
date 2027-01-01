@@ -136,6 +136,53 @@ When a report that carried a claim is answered 409, the runner SHALL read the jo
 - **WHEN** a report with `claim` 1 is answered 409 and the job is read as claimed by this runner with `claimSeq` 2
 - **THEN** the report is sent again with `claim` 2 and the run goes on
 
+### Requirement: A runner that starts a job ends the attempt still running here
+
+Before it clears a job folder's files, a runner SHALL note itself in the folder's `runner.json`, which also gets the id of the job's process once launched. If the process noted there before is still that job's, the runner SHALL end it with SIGTERM and wait for it to exit, and with SIGKILL once it has written `exit_code` or 60 seconds have passed.
+
+#### Scenario: a second runner takes a job that is still running
+
+- **WHEN** runner A is running a job, its lease lapses, and runner B on the same machine claims the job
+- **THEN** A's agent is gone before B's starts, and B's run finishes and is reported `done`, with tmux and without it
+
+#### Scenario: the noted process id was given to another program
+
+- **WHEN** the process id in `runner.json` now belongs to another program
+- **THEN** that program is not ended
+
+### Requirement: A runner leaves a job folder that was taken over alone
+
+A runner whose job folder another runner has taken over SHALL end its run as one whose claim is lost, also when it was told to cancel or move it. It SHALL launch nothing, stop no session or process of the other run, and leave the folder's files, the worktree, the checkpoint and the repository's AI session mark as they are.
+
+#### Scenario: the first runner notices while the second prepares
+
+- **WHEN** B has written `mcp.json` and not yet launched the job when A learns that its claim is lost
+- **THEN** `mcp.json` is still there and B's run finishes
+
+#### Scenario: a late cancel
+
+- **WHEN** A reads an answer that says the job is cancelled, moved or to be moved after B has started it
+- **THEN** B's run goes on, and its token file and checkpoint stay
+
+#### Scenario: the first runner's setup outlasts its lease
+
+- **WHEN** B starts the job while A is still preparing it
+- **THEN** A launches nothing
+
+### Requirement: A finished run's report is tried again
+
+When the `done` report of a finished run, of kind `automation` too, gets no answer or a server error (5xx), the runner SHALL send it again after 2, 5, 15 and 30 seconds. So SHALL it when the report is refused for its claim and the job cannot be read. If the last try fails too, or the server refuses the report with another error, the runner SHALL report the job as `error` with the reason.
+
+#### Scenario: one failed read
+
+- **WHEN** the `done` report is answered 409, reading the job fails once, and the job is still this runner's
+- **THEN** the job is reported `done` at the second try, and never `error`
+
+#### Scenario: the server stays away
+
+- **WHEN** every try fails
+- **THEN** `done` was sent 5 times, and then one `error` report
+
 ### Requirement: Each job has its own folder
 
 A job SHALL keep its files in `~/.wf/agent-jobs/<job id>/`: `cmd.json` (what to run, readable by the owner only), `log.txt` (the transcript), `result.json`, and `exit_code`, written last and by rename, whose presence means the run is over. A new attempt at the same job SHALL first delete `log.txt`, `result.json`, `exit_code`, `stopped` and every `waiting-*` file. `mcp.json`, which holds the NotesGraph token, SHALL be mode 0600 and SHALL be deleted when the run ends.
