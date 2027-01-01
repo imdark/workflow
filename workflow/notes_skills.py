@@ -15,12 +15,17 @@ says so in a comment, so nobody edits the copy.
 `--check` compares each file with what its note would write, byte for byte,
 and writes nothing: a missing file, a stale one (the note changed, or the
 copy was edited) and an orphan (its note was renamed or deleted) fail it.
+
+NotesGraph renders the same notes for its own runs, in skill-notes.ts of the
+notes-graph repo; the "Description:", "When to use:" and "Paths:" lines are
+read by the same rules in both.
 """
 
+import json
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable, Optional
+from typing import Callable, Iterable, Optional
 
 from workflow.deploy.notes import NotesReader
 
@@ -31,6 +36,8 @@ DEFAULT_SKILLS_DIR = Path(".claude") / "skills"
 # characters in its listing; the Agent Skills spec allows 1,024. The smaller
 # keeps the file valid for any agent. Longer is cut at a word.
 MAX_DESCRIPTION_CHARS = 1024
+# What that listing shows of the description and when_to_use together.
+MAX_LISTING_CHARS = 1536
 # The Agent Skills spec's limit on a name, which is also the directory's.
 MAX_NAME_CHARS = 64
 # The comment render_skill writes under the frontmatter: the note's title and id.
@@ -81,19 +88,75 @@ def list_skill_notes(reader: NotesReader) -> list:
     return sorted(found, key=lambda s: s.name)
 
 
+def _field_line(label: str) -> re.Pattern:
+    """A "<label>: …" line, its label bold or not. Emphasis after the colon is
+    the label's only when it closes what opened before it: in "Paths:**/*.ts"
+    it is the glob's."""
+    return re.compile(rf"^\s*([*_]{{0,2}}){label}(?:\1\s*:|\s*:\1|\s*:)\s*(.*)$", re.IGNORECASE)
+
+
+_DESCRIPTION_LINE = _field_line("description")
+_WHEN_TO_USE_LINE = _field_line("when to use")
+_PATHS_LINE = _field_line("paths")
+
+
+def _take_field(lines: list, pattern: re.Pattern, read: Callable):
+    """Take the first line outside code that matches `pattern` out of `lines`
+    and return what `read` makes of its text. A line `read` makes nothing of
+    stays where it is."""
+    fence = False
+    for at, line in enumerate(lines):
+        if re.match(r"\s*(```|~~~)", line):
+            fence = not fence
+        match = None if fence else pattern.match(line)
+        value = read(match.group(2)) if match else None
+        if value:
+            del lines[at]
+            return value
+    return None
+
+
+def _read_paths(value: str) -> list:
+    """The globs of a "Paths:" line, split at the commas outside braces.
+
+    Empty for prose ("Paths: see below"), told by a space inside an entry:
+    Claude Code offers a skill with `paths` only for files that match, so
+    prose read as a glob would hide the skill for good."""
+    globs = [g.strip() for g in re.split(r",(?![^{}]*\})", value.replace("`", ""))]
+    globs = [g for g in globs if g]
+    return [] if any(re.search(r"\s", g) for g in globs) else globs
+
+
+def _plain(text: str) -> str:
+    """Inline markdown as plain text."""
+    text = re.sub(r"!?\[([^\]]*)\]\([^)]*\)", r"\1", text)
+    text = re.sub(r"\*\*|__|~~|`", "", text)
+    text = re.sub(r"(^|\W)[*_]([^*_]+)[*_](?=\W|$)", r"\1\2", text)
+    return _square_placeholders(" ".join(text.split()))
+
+
+def _square_placeholders(line: str) -> str:
+    """Claude Code shows < and > in its listing as &lt; and &gt;; "<name>"
+    reads as "[name]"."""
+    return re.sub(r"<(\w[^<>]{0,40})>", r"[\1]", line)
+
+
+def _cut_at_word(line: str, room: int) -> str:
+    """The first `room` characters, back to a whole word, and an ellipsis."""
+    return line[:room].rsplit(" ", 1)[0].rstrip(" ,;:") + "…"
+
+
+def _clip_description(line: str) -> str:
+    return line if len(line) <= MAX_DESCRIPTION_CHARS else _cut_at_word(line, MAX_DESCRIPTION_CHARS)
+
+
 def description_of(markdown: str) -> str:
     """The first paragraph of prose: what Claude Code shows for the skill."""
     for block in re.split(r"\n\s*\n", markdown.strip()):
         line = " ".join(block.split())
         if not line or line.startswith(("#", "```", "---", "|", "<!--")):
             continue
-        line = re.sub(r"^[-*>]\s+", "", line)
-        # Claude Code shows < and > here as &lt; and &gt;; "<name>" reads as "[name]".
-        line = re.sub(r"<(\w[^<>]{0,40})>", r"[\1]", line)
-        if len(line) <= MAX_DESCRIPTION_CHARS:
-            return line
-        cut = line[:MAX_DESCRIPTION_CHARS].rsplit(" ", 1)[0]
-        return cut.rstrip(" ,;:") + "…"
+        return _clip_description(_square_placeholders(re.sub(r"^[-*>]\s+", "", line)))
     return ""
 
 
@@ -106,14 +169,29 @@ def _yaml_text(value: str) -> str:
 
 
 def render_skill(skill: SkillNote, markdown: str) -> str:
-    """The SKILL.md for a note: frontmatter, a where-it-came-from note, the text."""
-    body = markdown.strip()
-    description = description_of(body) or skill.title
+    """The SKILL.md for a note: frontmatter, a where-it-came-from note, the text.
+
+    A "Description:" line wins over the first paragraph; "When to use:" becomes
+    `when_to_use` and "Paths:" `paths`. Those lines leave the text.
+    `allowed-tools` is never written: a skill describes work, it doesn't widen
+    what a run may do."""
+    lines = re.sub(r"\r\n?", "\n", markdown).split("\n")
+    paths = _take_field(lines, _PATHS_LINE, _read_paths)
+    when_to_use = _take_field(lines, _WHEN_TO_USE_LINE, _plain)
+    described = _take_field(lines, _DESCRIPTION_LINE, _plain)
+    body = "\n".join(lines).strip()
+    description = _clip_description(described) if described else description_of(body) or skill.title
+    header = [f"name: {skill.name}", f"description: {_yaml_text(description)}"]
+    # JSON strings and arrays are YAML too, so any text is safe here.
+    if when_to_use:
+        left = MAX_LISTING_CHARS - len(description)
+        if len(when_to_use) > left:
+            when_to_use = _cut_at_word(when_to_use, left - 1)
+        header.append(f"when_to_use: {json.dumps(when_to_use, ensure_ascii=False)}")
+    if paths:
+        header.append(f"paths: {json.dumps(paths, ensure_ascii=False)}")
     return (
-        "---\n"
-        f"name: {skill.name}\n"
-        f"description: {_yaml_text(description)}\n"
-        "---\n"
+        "---\n" + "\n".join(header) + "\n---\n"
         f"<!-- From the NotesGraph note \"{skill.title}\" ({skill.doc_id}). "
         "Edit the note, then run `wf skill from-notes`; edits here are overwritten. -->\n\n"
         f"{body}\n"

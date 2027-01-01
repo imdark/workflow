@@ -264,7 +264,10 @@ settings file out, so a committed hook or allow rule has no effect on it, and
 takes the repo's CLAUDE.md, skills, commands and subagents without the tools
 their headers grant (`workflow/deploy/repo_config.py`). It also asks you before
 it pushes a change to `.claude/`, `.mcp.json`, `.vscode/tasks.json`, a
-`hooks.json` or `.github/workflows/` (`workflow/deploy/push_guard.py`).
+`hooks.json` or `.github/workflows/` (`workflow/deploy/push_guard.py`). A tool
+the agent's profile gates, such as a video render, is refused until you answer
+one of the run's questions with the option the gate names
+(`workflow/deploy/approval_gate.py`).
 
 ## Verifying
 
@@ -555,6 +558,18 @@ goes in, up to the Agent Skills spec's 1,024 characters (Claude Code's own
 listing cuts at 1,536). A placeholder like `<name>` is written `[name]`,
 because Claude Code shows angle brackets in a description as `&lt;`/`&gt;`.
 A name is at most 64 characters, cut at a word.
+
+Three lines in the note, outside code, set the frontmatter and leave the
+text; the label may be bold:
+
+- `Description: …` is the description, in place of the first paragraph.
+- `When to use: …` becomes `when_to_use`, cut so that it and the description
+  fit the listing's 1,536 characters together.
+- `Paths: src/**, *.{ts,tsx}` becomes `paths`: Claude Code then offers the
+  skill only for files that match. An entry with a space in it makes the
+  line prose, and it stays in the text.
+
+`allowed-tools` is never written; such a line stays in the text.
 
 `--check` renders every note and compares it with the file byte for byte.
 It reports a file that is missing, one that is stale (the note changed or

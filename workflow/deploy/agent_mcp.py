@@ -51,6 +51,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from workflow.deploy import query_log
+from workflow.deploy.approval_gate import record_answer
 from workflow.net import NETWORK_ERRORS
 
 PROTOCOL_VERSION = "2025-06-18"
@@ -467,6 +468,11 @@ class Questions:
         self.title = self._request("POST", f"{self.job_url}/title", {"title": title})["job"]["title"]
         return self.title
 
+    def log_decision(self, decision: str, why: str, evidence: str) -> None:
+        """Add a row to the run's append-only decision log."""
+        self._request("POST", f"{self.job_url}/decisions",
+                      {"decision": decision, "why": why, "evidence": evidence})
+
     def upload_artifact(self, path: str, name: Optional[str] = None,
                         timeout: float = 600) -> dict:
         """Upload a file the run made to the job's artifacts; returns the
@@ -615,6 +621,12 @@ def call_tool(questions: Questions, name: str, args: dict,
                            if isinstance(attachments, list) else [])
             answer = questions.ask("question", asked, options=options, attachments=attachments,
                                    heartbeat=heartbeat)
+            # What the profile's gates wait for (approval_gate.py).
+            try:
+                record_answer(questions.job_dir, answer.get("answer"), args.get("to"))
+            except OSError as e:
+                # The agent still gets the answer; the gated tools stay refused.
+                print(f"Could not record the answer for the approval gate: {e}", file=sys.stderr)
             return with_steers(answer.get("answer") or "")
 
         if name == "upload_artifact":
