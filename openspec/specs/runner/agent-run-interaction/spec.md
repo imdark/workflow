@@ -25,12 +25,54 @@ A Claude Code agent run has no terminal, so it reaches the person who started it
 
 ### Requirement: The server reaches NotesGraph with the run's own connection
 
-The server SHALL take its connection from the environment the runner sets: `NG_URL`, `NG_WORKSPACE`, `NG_JOB`, `NG_TOKEN` and `NG_JOB_DIR`. Every request SHALL go to `<NG_URL>/api/registry/workspaces/<NG_WORKSPACE>/jobs/<NG_JOB>/...` with `Authorization: Bearer <NG_TOKEN>`.
+The server SHALL take its connection from the environment the runner sets: `NG_URL`, `NG_WORKSPACE`, `NG_JOB`, `NG_TOKEN`, `NG_JOB_DIR` and `NG_CLAIM_FILE`. Every request SHALL go to `<NG_URL>/api/registry/workspaces/<NG_WORKSPACE>/jobs/<NG_JOB>/...` with `Authorization: Bearer <NG_TOKEN>`.
 
 #### Scenario: a question is asked over stdio
 
 - **WHEN** the server is started with those variables and a client calls `ask_user` with "Go on?"
 - **THEN** the question is posted to that job's `questions` route with the token as Bearer
+
+### Requirement: What a run writes to its job carries the claim its runner holds
+
+The `run` server, the steering hook and the push guard SHALL read the claim from the file `NG_CLAIM_FILE` names before each write, and SHALL send it as `claim` in the JSON body of `questions`, `title` and `steer/take`, and as the query parameter `claim` of `artifacts`. Polling a question and sending an answer given on the Mac SHALL carry none. With no such file (an older server) the calls SHALL leave `claim` out.
+
+#### Scenario: each call of a claimed job
+
+- **WHEN** the runner holds `claimSeq` 1 and the run asks a question, sets a title, takes instructions or uploads an artifact
+- **THEN** the request carries `claim` 1
+
+#### Scenario: the runner is given the job again
+
+- **WHEN** the same runner claims the job again with `claimSeq` 2 while the run's server is running
+- **THEN** that server's next call carries `claim` 2
+
+### Requirement: A write refused for its claim is checked before the run is given up
+
+When a write that carried a claim is answered 409, the caller SHALL read the claim file again, and the job too when the file holds the same claim or another runner's. If the job is the same runner's under a new claim, it SHALL send the write again with that claim; if not, the claim is lost. If the job cannot be read, the write SHALL count as failed.
+
+#### Scenario: a call overtakes the answer to this runner's own claim
+
+- **WHEN** a write with `claim` 1 is answered 409 and the job is read as claimed by the same runner with `claimSeq` 2
+- **THEN** it is sent again with `claim` 2
+
+#### Scenario: a second runner on the same machine took the job folder
+
+- **WHEN** a write is answered 409 and the claim file now holds another runner's claim
+- **THEN** that claim is not used, and the agent is told to stop
+
+### Requirement: A run whose claim is lost tells its agent to stop
+
+Once the claim is lost, a tool SHALL return the error "Stop: another runner has claimed this run. Do not continue the task.", the push guard SHALL refuse the push, and the steering hook SHALL print `{"continue": false, "stopReason": ...}`, or nothing for `Stop`.
+
+#### Scenario: another runner claimed the job
+
+- **WHEN** another runner claims the job and the agent then calls `set_title`, `ask_user`, `approve` or `upload_artifact`
+- **THEN** the server changes nothing, and the result is the error that says to stop
+
+#### Scenario: the hook after another runner claimed the job
+
+- **WHEN** the event is `PostToolUse` and `steer/take` is answered 409
+- **THEN** the output's `continue` is false, and the instructions stay on the server for the run that has the job
 
 ### Requirement: A waiting call does not hold up the others
 
@@ -238,7 +280,7 @@ When the server answers an upload with status 404, the result SHALL be the error
 
 ### Requirement: Instructions sent meanwhile come back with a tool's result
 
-After `ask_user`, `upload_artifact` or `set_title` succeeds, the server SHALL post `{}` to `.../steer/take` and add the instructions it gets to the result: for one, "The user sent a new instruction while you were working: <text>" and "Take it into account from here on."; for several, a bulleted list under "The user sent new instructions while you were working:". A failed take SHALL add nothing, and `approve` SHALL NOT take any.
+After `ask_user`, `upload_artifact` or `set_title` succeeds, the server SHALL post `{}` to `.../steer/take` and add the instructions it gets to the result: for one, "The user sent a new instruction while you were working: <text>" and "Take it into account from here on."; for several, a bulleted list under "The user sent new instructions while you were working:". A failed take SHALL add nothing, unless the claim is lost, which is the error above. `approve` SHALL NOT take any.
 
 #### Scenario: one instruction during a question
 

@@ -239,6 +239,20 @@ While an agent job runs, the runner SHALL check on every report tick (2 seconds)
 - **WHEN** checkpoint 3 of job `j1` in workspace `ws` is sent
 - **THEN** the request is `POST /api/registry/workspaces/ws/jobs/j1/checkpoint?seq=3` with the packed bytes as its body
 
+### Requirement: An upload carries the claim the runner holds
+
+When the job has a `claimSeq`, the upload SHALL carry it as the query parameter `claim`. When such an upload is answered 409, the runner SHALL read the job, and send the upload again with the new `claimSeq` if the job is still its own. If another runner has the job, it SHALL send no more checkpoints, and on the next report tick SHALL stop the run as one whose claim is lost (`runner/agent-job-runner`) without reporting first. If the job cannot be read, the upload SHALL count as failed.
+
+#### Scenario: another runner claimed the job
+
+- **WHEN** an upload with `claim` 1 is answered 409 and another runner has the job
+- **THEN** the run stops at the next tick, and nothing more is uploaded or reported
+
+#### Scenario: this runner was given the job again
+
+- **WHEN** an upload with `claim` 1 is answered 409 and the job is this runner's with `claimSeq` 2
+- **THEN** the whole checkpoint is sent again with `claim` 2
+
 ### Requirement: An upload holds only four named files
 
 The upload SHALL be a gzipped tar of the checkpoint's top-level `manifest.json`, `work.bundle`, `session.jsonl` and `handoff.md`, each only when it is there and a regular file. No other file or folder SHALL be in it. It SHALL be packed as `checkpoint.upload.tar.gz` in the job's folder and removed after the attempt to send it. A checkpoint replaced while it was being packed SHALL NOT be sent.

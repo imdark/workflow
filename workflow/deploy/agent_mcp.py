@@ -452,9 +452,10 @@ class Questions:
         except (urllib.error.HTTPError, UploadRefused) as e:
             if claim is None or e.status != 409:
                 raise
-        now, _ = read_claim(self.claim_file)
-        if now == claim:
-            # The runner may not have heard of its new claim yet.
+        now, holder = read_claim(self.claim_file)
+        if now == claim or holder != runner:
+            # The runner may not have heard of its new claim yet, or the file
+            # is a second runner's: two on one machine share the job's folder.
             job = self._request("GET", f"{self.job_url}?logFrom={NO_LOG}", retry=retry).get("job") or {}
             now = job.get("claimSeq") if job.get("claimedBy") == runner else None
         if now is None or now == claim:

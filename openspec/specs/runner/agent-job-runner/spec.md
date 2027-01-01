@@ -117,6 +117,20 @@ When a claim's answer gives the job a `claimSeq`, the runner SHALL send it as `c
 - **WHEN** the lease lapses during the run and this runner's next claim returns the job with `claimSeq` 2
 - **THEN** the run goes on, and its later reports carry `claim` 2
 
+### Requirement: The claim is kept where the run's own processes read it
+
+For a job that runs Claude Code, the runner SHALL keep the claim and its runner id in `claim.json` in the job's folder, and SHALL rewrite it when the claim changes. The run's own calls take it from there (`runner/agent-run-interaction`). Without a `claimSeq` there SHALL be no such file.
+
+#### Scenario: a report learns of a new claim
+
+- **WHEN** a report with `claim` 1 is answered 409 and the job is this runner's with `claimSeq` 2
+- **THEN** `claim.json` holds 2, and the run's next call carries `claim` 2
+
+#### Scenario: an older server
+
+- **WHEN** a job is claimed without `claimSeq` and its folder holds an earlier `claim.json`
+- **THEN** the file is removed
+
 ### Requirement: A run whose claim is lost stops and reports nothing more
 
 When a report that carried a claim is answered 409, the runner SHALL read the job. If `claimedBy` is this runner, it SHALL send the report again with the job's current `claimSeq`. If it is another runner, it SHALL stop the run as a cancel does, send no further report, `error` included, keep the job's worktree and checkpoint, and print "<agent> was claimed by another runner; stopped here, its files stay". If the job cannot be read, the report SHALL count as failed.

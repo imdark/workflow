@@ -165,6 +165,23 @@ def test_a_call_that_beats_the_answer_to_the_new_claim_is_sent_again(server, run
     assert server.taken == [(call, 2)]
 
 
+def test_the_claim_of_a_second_runner_here_is_not_taken_for_ones_own(server, run, monkeypatch):
+    """Two runners on one machine use one job folder: the second can put its
+    claim there while a call of the first is under way."""
+    send = run.questions._request
+
+    def taken_over_meanwhile(method, url, *args, **kwargs):
+        if server.seq == 1:
+            second = JobClient(server.url, "ws-1", token="pat")
+            second.claim("laptop", "second")
+            second.share_claim("job-1", run.job_dir / jobs.CLAIM_FILE)
+        return send(method, url, *args, **kwargs)
+    monkeypatch.setattr(run.questions, "_request", taken_over_meanwhile)
+    with pytest.raises(agent_mcp.JobCancelled):
+        run.questions.set_title("Shows")
+    assert server.taken == [] and server.refused == [("title", 1)]
+
+
 @each_call
 def test_a_server_without_claims_is_sent_none(server, tmp_path, call):
     server.old = True

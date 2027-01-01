@@ -14,6 +14,7 @@
 
 - `tests/test_agent_checkpoint.py`: the snapshot, what moves a checkpoint, the 120 seconds, big files, a repo holding the job's folder, pruning, the base across attempts, resuming an interrupted attempt end to end, follow-ups.
 - `tests/test_agent_checkpoint_upload.py`: the manifest's `cwd`, `top` and `headBranch`, the bundle against origin, what an upload holds, upload failures, the report's answers, the last checkpoint of a moved run, a move and a failure end to end.
+- `tests/test_agent_call_claims.py`: the claim sent with an upload, and an upload refused for its claim.
 - `tests/test_agent_profile_automations.py`: setup skipped on resume, resume decided where setup moved the agent, and a stopped run leaving no `exit_code`.
 
 ## Related specs

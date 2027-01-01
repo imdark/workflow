@@ -18,6 +18,7 @@
 
 - `tests/test_agent_jobs.py`: claiming, slots, the reporter, the prompt, narration, command jobs, routing of the model choice, cost and changes in reports, keeping a Mac awake.
 - `tests/test_agent_job_claims.py`: the claim sent with each report, a run whose claim is lost, a job given to its own runner again, two runners on one machine (with tmux and without), the tries at a finished run's report.
+- `tests/test_agent_call_claims.py`: `claim.json`, and the claim sent with the run's calls other than reports.
 - `tests/test_agent_claude_code.py`: the Claude Code command line, `mcp.json`, allowed tools, profiles and their skills, research and OmniSeek, workflow jobs as tasks, the claude-code worktree, the time limit and waiting markers.
 - `tests/test_agent_logs.py`: `wf agent logs` and following a job.
 - `tests/test_agent_prereqs.py`: `wf agent serve` refuses to start without tmux.
