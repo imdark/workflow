@@ -55,6 +55,7 @@ A small change edits the spec directly. A large feature can start as a proposal 
 - `runner/agent-run-checkpoints`: Checkpoints: resuming a run and moving it to another device
 - `runner/agent-run-interaction`: A run's questions, approvals, steering, artifacts and titles: the `run` MCP server and the steering hooks
 - `runner/agent-run-records`: What a run leaves: its changes, loop and context warnings, leftover worktrees
+- `runner/agent-run-suspension`: Closing a run whose question waits too long, and going on once it is answered
 - `runner/agent-service`: The runner as a service: install, restart on update, the API key, prerequisites
 - `runner/cloud-runner-contract`: What NotesGraph's cloud runner uses from wf: `wf agent prepare-task`, workflow.deploy.terminal_serve.serve, the names it imports from push_guard and repo_config, and the ~/.wf/config.yaml layout the server writes
 - `runner/device-automations`: Automations that run on a device: JavaScript, shell or YAML; profile setup steps

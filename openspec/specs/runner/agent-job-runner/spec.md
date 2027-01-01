@@ -179,7 +179,7 @@ Inside a git repository a `claude-code` job SHALL run in a worktree at `<job fol
 
 ### Requirement: A claude-code job's worktree is removed only when nothing is lost
 
-When a `claude-code` run ends and is not being moved to another device, the runner SHALL remove its worktree unless it has uncommitted changes or commits on a detached `HEAD` that no branch holds. When it removes a worktree that was on a branch, it SHALL save that branch in `worktree.json` in the job folder, and a later worktree for the same folder SHALL be made on that branch when it is free.
+When a `claude-code` run ends and is not moved or suspended, the runner SHALL remove its worktree unless another run that has not ended uses it, or it has uncommitted changes or commits on a detached `HEAD` that no branch holds. When it removes a worktree that was on a branch, it SHALL save that branch in `worktree.json` in the job folder, and a later worktree for the same folder SHALL be made on that branch when it is free.
 
 #### Scenario: everything is on a branch
 
@@ -190,6 +190,11 @@ When a `claude-code` run ends and is not being moved to another device, the runn
 
 - **WHEN** the run left `half-done.txt` uncommitted
 - **THEN** the worktree and the file stay, and the file is not in the runner's checkout
+
+#### Scenario: a follow-up works in it
+
+- **WHEN** a run is dropped while its follow-up works in its worktree, or a follow-up ends while the run it follows is suspended there
+- **THEN** the worktree stays, and is removed when the last of them ends
 
 ### Requirement: A workflow job is started as a wf task
 
@@ -231,7 +236,7 @@ A `workflow` job SHALL be given the prompt `wf ai` builds for the task (the job'
 
 ### Requirement: A workflow job's task worktree is pruned when the run ends
 
-When a `workflow` run that worked in a task worktree ends and is not being moved to another device, the runner SHALL try to remove that worktree under the rules of `branches/worktree-prune`. The branch SHALL stay, and a failure to prune SHALL NOT fail the job.
+When a `workflow` run that worked in a task worktree ends and is not moved to another device or suspended, the runner SHALL try to remove that worktree under the rules of `branches/worktree-prune`. The branch SHALL stay, and a failure to prune SHALL NOT fail the job.
 
 #### Scenario: a run whose pull request is up
 
@@ -338,7 +343,7 @@ A `command` job SHALL run its instructions with `sh -c` and report the output as
 
 ### Requirement: Claude Code is started without a terminal and with no turn limit
 
-A Claude Code job SHALL run `claude --print --verbose --output-format stream-json` with `--mcp-config <job folder>/mcp.json --strict-mcp-config`, `--permission-prompt-tool mcp__run__approve`, `--setting-sources user`, `--settings` holding the run's hooks, and the prompt last. It SHALL NOT pass `--max-turns`: the job's step limit is not applied. When the job has `maxCostUsd` it SHALL pass `--max-budget-usd` with that value.
+A Claude Code job SHALL run `claude --print --verbose --output-format stream-json` with `--mcp-config <job folder>/mcp.json --strict-mcp-config`, `--permission-prompt-tool mcp__run__approve`, `--setting-sources user`, `--settings` holding the run's hooks, and the prompt last (over stdin for a job with `suspendAfterMs`). It SHALL NOT pass `--max-turns`. When the job has `maxCostUsd` it SHALL pass `--max-budget-usd` with what is left of it.
 
 #### Scenario: the command line
 

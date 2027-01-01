@@ -256,10 +256,16 @@ call, subagent or background task), the run is closed until the answer:
    same worktree, with the answer as its first message, and adds up steps and
    spend. If the session is gone it starts over in that worktree, told the
    answer. A call the person allowed goes through once without asking.
+4. From there until the run ends, `resuming.json` keeps the answer and the
+   earlier steps and spend. If the runner dies meanwhile, the next claim goes
+   on with them, and tells the answer again only if the session never got it.
 
 A suspended run that is stopped or moved is never claimed here again, so
 `serve` looks for those every 10 minutes and does the cleanup put off. Without
 `suspendAfterMs`, a run waits with its process open, as before.
+
+A worktree that a suspended run and its follow-ups share stays until the last
+of them ends: each leaves `in-use-by-<job id>` beside it.
 
 The Mac is only kept awake while a run is going. If it sleeps while the run
 is suspended, the run goes on once it wakes.
