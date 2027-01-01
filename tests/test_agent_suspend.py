@@ -288,7 +288,8 @@ while message["type"] == "control_request":
 emit({"type": "system", "subtype": "init", "model": "m", "cwd": os.getcwd(), "session_id": "s-1"})
 transcript = Path(os.environ["CLAUDE_CONFIG_DIR"]) / "projects" / "slug" / "s-1.jsonl"
 transcript.parent.mkdir(parents=True, exist_ok=True)
-transcript.write_text("{}\n")
+with open(transcript, "a") as f:
+    f.write(json.dumps({"type": "user", "message": message["message"]}) + "\n")
 def answer():
     emit({"type": "assistant", "message": {"id": "m9", "content": [{"type": "text", "text": "done"}]}})
     granted = job_dir / "granted.json"
@@ -453,6 +454,101 @@ def test_a_lost_session_starts_over_with_the_answer(device, tmp_path):
     assert argvs[1]["resume"] is None
     assert "Do it" in told and "My son, 7" in told
     assert out["usage"]["costUsd"] == 0.75, "the first go still counts"
+
+
+def cut_off(run, job_dir, server, heard, **fields):
+    """A go that the runner dies in, as its daemon threads do: nothing after
+    the launch runs. Returns its cmd.json. `heard`: Claude had read its prompt."""
+    seen, launched = [], threading.Event()
+
+    def watch(job, job_dir, *args):
+        seen.append(json.loads((job_dir / "cmd.json").read_text()))
+        launched.set()
+        threading.Event().wait()
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(jobs, "_watch", watch)
+        threading.Thread(target=run, args=(server,), kwargs=fields, daemon=True).start()
+        assert launched.wait(10)
+    (cmd,) = seen
+    if heard:
+        info = json.loads((job_dir / "session.json").read_text())
+        with open(info["file"], "a") as f:
+            f.write(json.dumps({"type": "user", "message": {
+                "role": "user", "content": [{"type": "text", "text": cmd["argv"][-1]}]}}) + "\n")
+    return cmd
+
+
+ANSWERED = {"answeredAt": "now", "answer": "My son, 7"}
+
+
+def unasked():
+    """A server that can no longer say what the answer was."""
+    server = Server()
+    server.question_error = refusal(500)
+    return server
+
+
+@pytest.mark.parametrize("heard", [False, True])
+def test_a_go_cut_off_after_the_answer_keeps_it_and_the_spend(device, heard):
+    run, job_dir, argvs = device
+    suspended_once(run, maxCostUsd=2)
+    first = cut_off(run, job_dir, Server(ANSWERED), heard, maxCostUsd=2)
+    assert "My son, 7" in first["argv"][-1]
+    out = run(unasked(), maxCostUsd=2)
+    said = json.loads(out["result"])
+    assert said["resumed"]
+    assert ("My son, 7" in said["told"]) == (not heard), "told once"
+    assert ("interrupted" in said["told"]) == heard
+    assert [a["cap"] for a in argvs] == [2, 1.5, 1.5]
+    assert (out["steps"], out["usage"]) == (2, {"costUsd": 0.75, "tokens": 75})
+    assert "resuming the interrupted attempt" in (job_dir / "log.txt").read_text()
+    assert not (job_dir / suspend.RESUMING_FILE).exists()
+
+
+def test_the_answer_is_not_told_again_however_often_a_run_is_cut_off(device):
+    run, job_dir, _ = device
+    suspended_once(run)
+    cut_off(run, job_dir, Server(ANSWERED), heard=True)
+    second = cut_off(run, job_dir, unasked(), heard=True)
+    assert "My son, 7" not in second["argv"][-1]
+    assert "My son, 7" not in json.loads(run(unasked())["result"])["told"]
+
+
+def test_a_call_allowed_meanwhile_outlives_a_cut_until_it_is_made(device):
+    run, job_dir, _ = device
+    (job_dir / "question").write_text(json.dumps(PERMISSION))
+    suspended_once(run)
+    cut_off(run, job_dir, Server({"answeredAt": "now", "allowed": True}), heard=True)
+    cut_off(run, job_dir, unasked(), heard=True)
+    assert suspend.take_granted(job_dir, "Bash", PERMISSION["tool"]["input"])
+    # Made: no later go may make it a second time unasked.
+    assert json.loads(run(unasked())["result"])["granted"] is None
+
+
+def test_a_cut_before_the_go_is_recorded_leaves_the_run_suspended(device):
+    run, job_dir, _ = device
+    suspended_once(run)
+
+    def die(*args):
+        raise KeyboardInterrupt()
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(suspend, "go_on", die)
+        with pytest.raises(KeyboardInterrupt):
+            run(Server(ANSWERED))
+    assert suspend.read_suspended(job_dir)
+    assert "My son, 7" in json.loads(run(Server(ANSWERED))["result"])["told"]
+
+
+def test_a_cut_off_go_with_its_session_lost_starts_over_with_the_answer(device, tmp_path):
+    run, job_dir, argvs = device
+    suspended_once(run, maxCostUsd=2)
+    cut_off(run, job_dir, Server(ANSWERED), heard=True, maxCostUsd=2)
+    for copy in (tmp_path / "claude" / "projects" / "slug" / "s-1.jsonl",
+                 job_dir / "checkpoint" / "session.jsonl"):
+        copy.unlink()
+    told = json.loads(run(unasked(), maxCostUsd=2)["result"])["told"]
+    assert "Do it" in told and "My son, 7" in told
+    assert argvs[-1] == {"cap": 1.5, "resume": None}
 
 
 def test_a_run_without_a_limit_is_started_as_before(device, monkeypatch):
@@ -690,3 +786,15 @@ def test_a_suspended_runs_checkpoint_outlives_the_others(tmp_path):
     assert checkpoint.prune(tmp_path, days=1, now=time.time() + 10 * 86400) == 1
     assert (old[0] / "checkpoint" / "manifest.json").exists()
     assert not Path(old[1] / "checkpoint" / "manifest.json").exists()
+
+
+def test_a_cut_off_go_keeps_its_checkpoint_for_as_long_as_a_failed_run(tmp_path):
+    job_dir = leave_suspended(tmp_path, "job1")
+    marker = job_dir / "checkpoint" / "manifest.json"
+    marker.parent.mkdir()
+    marker.write_text("{}")
+    long_ago = time.time() - 30 * 86400
+    os.utime(marker, (long_ago, long_ago))  # it waited a month
+    suspend.go_on(job_dir, suspend.read_suspended(job_dir), {}, [])
+    assert checkpoint.prune(tmp_path) == 0
+    assert checkpoint.prune(tmp_path, now=time.time() + 15 * 86400) == 1

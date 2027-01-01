@@ -15,6 +15,9 @@ as its first message. NotesGraph's cloud runner does the same
     suspended.json            what the next go needs; its presence says the
                               run is suspended
     jobs.run_job              reads it on the next claim, with the answer
+    resuming.json             the same with the answer, from there until the
+                              run ends: an attempt that is cut off is claimed
+                              again with no suspended.json
 
 Claude is killed with SIGKILL: told to stop, the CLI reports the open call as
 failed and calls the model once more. The kill also loses what the session
@@ -31,6 +34,9 @@ from pathlib import Path
 from typing import Callable, Optional
 
 SUSPENDED_FILE = "suspended.json"
+# What a run that goes on was suspended with, its answer, and the prompts that
+# told it; until it ends.
+RESUMING_FILE = "resuming.json"
 # The one call the person allowed while the run was suspended.
 GRANTED_FILE = "granted.json"
 VERSION = 1
@@ -71,8 +77,26 @@ def read_suspended(job_dir: Path) -> Optional[dict]:
     return saved if (saved.get("question") or {}).get("id") else None
 
 
-def forget(job_dir: Path) -> None:
+def read_resuming(job_dir: Path) -> Optional[dict]:
+    """{"saved", "answer", "told"} of a run that went on after it was suspended
+    and was cut off before its end; None for any other."""
+    going = _read(job_dir / RESUMING_FILE)
+    if not going or going.get("version") != VERSION or not isinstance(going.get("saved"), dict):
+        return None
+    return going
+
+
+def go_on(job_dir: Path, saved: dict, answer: Optional[dict], told: list) -> None:
+    """The run is not suspended from here. What it needs should it be cut off
+    is written first, so at every moment one of the two files has it."""
+    write_owner_only(job_dir / RESUMING_FILE,
+                     {"version": VERSION, "saved": saved, "answer": answer, "told": told})
     (job_dir / SUSPENDED_FILE).unlink(missing_ok=True)
+
+
+def forget(job_dir: Path) -> None:
+    for name in (SUSPENDED_FILE, RESUMING_FILE):
+        (job_dir / name).unlink(missing_ok=True)
 
 
 def waiting(job_dir: Path) -> list:

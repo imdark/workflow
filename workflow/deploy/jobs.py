@@ -1541,7 +1541,9 @@ def run_job(job: Job, config: Optional[dict] = None, timeout: Optional[int] = No
 
     A run whose question has waited past the job's limit is suspended: its
     process ends, its files stay, and RunSuspended is raised. Claimed again
-    with the answer, it resumes there; see suspend.
+    with the answer, it resumes there; see suspend. Cut off after that, it goes
+    on with the same answer and what it had spent, told the answer again only
+    when its session never got it.
 
     Returns {"result", "steps", "session"}. When the capture proxy is
     reachable -- directly or down a reverse tunnel -- the conversation is
@@ -1561,6 +1563,11 @@ def run_job(job: Job, config: Optional[dict] = None, timeout: Optional[int] = No
     saved = suspend.read_suspended(job_dir)
     # Raises, with everything left as it is, when it isn't answered yet.
     answer = _answer_to(client, job, saved) if saved else None
+    # It went on after a suspension and was cut off: it has its answer.
+    going = None if saved else suspend.read_resuming(job_dir)
+    told: list = []
+    if going:
+        saved, answer, told = going["saved"], going.get("answer"), list(going.get("told") or [])
     before = (saved.get("before") or {}) if saved else None
     # The run's cap is for all of it, so this go gets what is left.
     capped = job
@@ -1568,7 +1575,9 @@ def run_job(job: Job, config: Optional[dict] = None, timeout: Optional[int] = No
         capped = replace(job, max_cost_usd=max(
             job.max_cost_usd - (before.get("costUsd") or 0), MIN_COST_LEFT_USD))
     resume: Optional[str] = None
-    for stale in ("log.txt", "result.json", "exit_code", "stopped", suspend.GRANTED_FILE,
+    for stale in ("log.txt", "result.json", "exit_code", "stopped",
+                  # Still there after a cut: the allowed call wasn't made yet.
+                  *(() if going else (suspend.GRANTED_FILE,)),
                   *job_dir.glob("waiting-*")):
         (job_dir / stale).unlink(missing_ok=True)
 
@@ -1589,17 +1598,25 @@ def run_job(job: Job, config: Optional[dict] = None, timeout: Optional[int] = No
         """(session to resume, prompt): this job's own interrupted attempt
         first, then the run it follows up, else a fresh start on `default`
         (the prompt, or what makes it). A run that was suspended is told
-        the answer it waited for, whichever it is."""
+        the answer it waited for, whichever it is, once."""
+        def telling(prompt: str) -> str:
+            told.append(prompt)
+            return prompt
+
         own = checkpoint.resumable(interrupted, job_dir, workdir, claude_env)
         if own:
-            return own, suspend.resume_prompt(saved, answer) if saved else checkpoint.RESUME_PROMPT
+            if not saved or checkpoint.session_heard(interrupted, told, claude_env):
+                return own, checkpoint.RESUME_PROMPT
+            return own, telling(suspend.resume_prompt(saved, answer))
         prior = None
         if followed:
             prior = checkpoint.resumable(followed[1], followed[0], workdir, claude_env)
             prompt = _follow_up_prompt(job, prior)
         else:
             prompt = default() if callable(default) else default
-        return prior, f"{prompt}\n\n{suspend.start_over_note(saved, answer)}" if saved else prompt
+        if saved:
+            prompt = telling(f"{prompt}\n\n{suspend.start_over_note(saved, answer)}")
+        return prior, prompt
 
     with _SETUP_LOCK:
         claude_job = job.model in CLAUDE_MODELS or profiled
@@ -1698,6 +1715,7 @@ def run_job(job: Job, config: Optional[dict] = None, timeout: Optional[int] = No
                              "workspace": client.workspace}}
                 if claude_job and job.suspend_after_ms is not None else {}),
              **({"before": before} if before else {}),
+             **({"restarted": True} if going else {}),
              # What its checkpoints name it by.
              "job": {"id": job.id, "agentId": job.agent_id, "agentName": job.agent_name,
                      "title": job.title, "model": job.model,
@@ -1710,9 +1728,9 @@ def run_job(job: Job, config: Optional[dict] = None, timeout: Optional[int] = No
         if job.model == CLAUDE_CODE_MODEL:
             _use_worktree(tree_dir, job_dir)
     if saved:
-        _let_through(job_dir, saved, answer)
-        # cmd.json has it from here, and its presence says "suspended".
-        suspend.forget(job_dir)
+        if not going:
+            _let_through(job_dir, saved, answer)
+        suspend.go_on(job_dir, saved, answer, told)
     # Going on later, here or elsewhere: the worktree stays.
     kept = False
     try:
@@ -1731,6 +1749,8 @@ def run_job(job: Job, config: Optional[dict] = None, timeout: Optional[int] = No
         # Holds the NotesGraph token; nothing needs it once the run is over.
         (job_dir / "mcp.json").unlink(missing_ok=True)
         (job_dir / suspend.GRANTED_FILE).unlink(missing_ok=True)
+        if not kept:
+            suspend.forget(job_dir)
         with _SETUP_LOCK:
             if job.model == CLAUDE_CODE_MODEL and not kept:
                 _drop_worktree_if_empty(tree_dir, job_dir)

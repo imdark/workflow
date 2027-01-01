@@ -40,7 +40,7 @@ from types import SimpleNamespace
 from typing import Callable, Optional
 
 from workflow.deploy.run_changes import git_base
-from workflow.deploy.suspend import read_suspended
+from workflow.deploy.suspend import RESUMING_FILE, read_suspended
 
 # A checkpoint is taken at most this often while a run goes, and only when
 # something moved since the last one.
@@ -200,6 +200,32 @@ def resumable(info: Optional[dict], job_dir: Path, workdir: Optional[Path],
     except OSError:
         return None
     return session_id
+
+
+def session_heard(info: dict, prompts: list, env: Optional[dict] = None) -> bool:
+    """Whether the session's transcript holds one of `prompts` as a message it
+    was sent: a run can be cut off before Claude has read its prompt."""
+    file = Path(info["file"]) if info.get("file") else find_session_file(info["id"], env)
+    wanted = {prompt.strip() for prompt in prompts}
+    if not file or not wanted:
+        return False
+    try:
+        with open(file, encoding="utf-8", errors="replace") as lines:
+            for line in lines:
+                if '"user"' not in line:
+                    continue
+                try:
+                    content = json.loads(line)["message"]["content"]
+                except (ValueError, KeyError, TypeError):
+                    continue
+                if isinstance(content, list):
+                    content = "".join(part.get("text") or "" for part in content
+                                      if isinstance(part, dict))
+                if isinstance(content, str) and content.strip() in wanted:
+                    return True
+    except OSError:
+        pass
+    return False
 
 
 # --- the work ---------------------------------------------------------------
@@ -634,7 +660,8 @@ If they only ask a question, answer it and change nothing.
 
 def prune(job_root: Path, days: float = KEEP_DAYS, now: Optional[float] = None) -> int:
     """Discard checkpoints not touched for `days`; returns how many. A
-    suspended run's is kept: it goes on whenever its question is answered."""
+    suspended run's is kept: it goes on whenever its question is answered. One
+    that went on and was cut off counts from then, not from its suspension."""
     cutoff = (time.time() if now is None else now) - days * 86400
     dropped = 0
     try:
@@ -644,7 +671,11 @@ def prune(job_root: Path, days: float = KEEP_DAYS, now: Optional[float] = None) 
     for job_dir in job_dirs:
         marker = job_dir / "checkpoint" / "manifest.json"
         try:
-            if marker.stat().st_mtime >= cutoff or read_suspended(job_dir):
+            touched = marker.stat().st_mtime
+            going_on = job_dir / RESUMING_FILE
+            if going_on.exists():
+                touched = max(touched, going_on.stat().st_mtime)
+            if touched >= cutoff or read_suspended(job_dir):
                 continue
         except OSError:
             continue

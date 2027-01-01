@@ -22,7 +22,9 @@ Files in <job-dir>:
                  "suspend"?: {"afterMs", "url", "workspace"}: suspend it once
                      a question has waited that long (see suspend),
                  "before"?: {"steps", "costUsd", "tokens", "changes"} from
-                     before it was suspended, added to what this go does}
+                     before it was suspended, added to what this go does,
+                 "restarted"?: true when the go after the suspension was
+                     itself cut off, and this is another}
     log.txt      the transcript, appended as the run goes
     result.json  {"result": str, "steps": int, "error": str|null,
                   "costUsd": float|null, "tokens": int|null,
@@ -347,10 +349,12 @@ def run(job_dir: Path, out: TextIO = sys.stdout) -> int:
 
     with open(job_dir / "log.txt", "a", encoding="utf-8") as log:
         before = spec.get("before") or None
+        # Going on after a suspension is silent; after an interruption it isn't.
+        silent = before and not spec.get("restarted")
         limit = spec.get("suspend") or {}
         talk = None
         narrator = Narrator(out, log, cwd or os.getcwd(), before)
-        if not before:
+        if not silent:
             # Said already by a run that goes on after it was suspended.
             narrator.say(f"$ {argv[0]} … ({spec.get('provider', argv[0])}, job {job_dir.name})")
             if spec.get("claude") or spec.get("provider") in ("claude-code", "workflow", "research"):
@@ -361,10 +365,11 @@ def run(job_dir: Path, out: TextIO = sys.stdout) -> int:
                              "PDFs and media.")
             if spec.get("route"):
                 narrator.say(spec["route"])
-        if before:
-            if not spec.get("resumed"):
-                narrator.say("↻ the session from before the question could not be restored; "
-                             "starting again with the answer")
+        if before and not spec.get("resumed"):
+            narrator.say("↻ the session from before the question could not be restored; "
+                         "starting again with the answer")
+        elif silent:
+            pass
         elif spec.get("resumed") and spec.get("followsUp"):
             narrator.say(f"↻ following up run {spec['followsUp'][:8]}: its session "
                          "resumed, in the worktree it left")
@@ -380,7 +385,7 @@ def run(job_dir: Path, out: TextIO = sys.stdout) -> int:
         if automation.get("setup") and spec.get("resumed"):
             # The interrupted attempt's setup made what it works in; running
             # it again could rebuild it under the session being resumed.
-            if not before:
+            if not silent:
                 narrator.say("⚙ setup skipped: resuming where the last attempt left it")
         elif automation.get("setup"):
             try:
