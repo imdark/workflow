@@ -40,44 +40,73 @@ The 3 rounds SHALL be counted once for a run, over its checks and its searches t
 
 ### Requirement: Only edits to code in the run's checkout need a check
 
-A successful `Edit`, `MultiEdit`, `Write` or `NotebookEdit` SHALL count as an edit to code when its path is in the run's checkout and has an extension that is not one of `.md`, `.mdx`, `.markdown`, `.txt`, `.rst`, `.csv`, `.tsv`, `.log`, `.png`, `.jpg`, `.jpeg`, `.gif`, `.svg` or `.webp`. A run that works in its own job folder has no checkout, so none of its edits count. Code changed by a shell command does not count.
+A successful `Edit`, `MultiEdit`, `Write` or `NotebookEdit` SHALL count as an edit to code when its path is in the run's checkout and has an extension that is not one of `.md`, `.mdx`, `.markdown`, `.txt`, `.rst`, `.csv`, `.tsv`, `.log`, `.png`, `.jpg`, `.jpeg`, `.gif`, `.svg` or `.webp`. A run that works in its own job folder has no checkout, so none of its edits count, unless its setup handed it another directory: then that is its checkout. Code changed by a shell command does not count.
 
 #### Scenario: a note and a file elsewhere
 
 - **WHEN** the run edits `notes.md` in the checkout and writes `scratch.py` outside it
 - **THEN** it may stop
 
+#### Scenario: setup made the directory
+
+- **WHEN** the run's setup writes another `cwd` to `automation.json` and the run edits `a.py` there
+- **THEN** it is sent back over `a.py`
+
 ### Requirement: A check is a command that runs a test, a typecheck or a linter
 
-A check SHALL be a simple command within a `Bash` call that runs a known test runner, typechecker, linter or build check, or a call to an MCP tool whose name ends in `run_tests`, `typecheck`, `lint` or `test`. A command that only names one in its arguments, such as a search or a commit message, and the body of a heredoc SHALL NOT be a check.
+A check SHALL be a simple command within a `Bash` call that starts a known test runner, typechecker, linter or build check, itself or through a launcher such as `uv run`, `npx` or `bash -c`, or a call to an MCP tool whose name ends in `run_tests`, `typecheck`, `lint` or `test`. A command that only names one, a comment, the body of a heredoc, and a call that only lists tests or asks for a version or help SHALL NOT be a check.
 
 #### Scenario: two checks on one line
 
 - **WHEN** the run executes `python -m pytest -q tests && ruff check .`
 - **THEN** it ran two checks
 
-#### Scenario: a commit message
+#### Scenario: a check is only named
 
-- **WHEN** the run executes `git commit -m "fix vitest; yarn test"`
+- **WHEN** the run executes `git commit -m "fix vitest; yarn test"`, `pip install pytest`, `ruff --version` or `pytest --collect-only`
 - **THEN** it ran none
 
-### Requirement: A check failed when its call failed or its output says so
+### Requirement: A check passes or fails by its exit code when the call shows it
 
-A check SHALL count as failed when its tool call failed, or when the output of a call that succeeded holds `FAIL` or `FAILED`, a TypeScript error code (`error TS…`), or a count of failures above zero. A check that is not installed ("command not found", exit code 127) SHALL NOT count as failing, nor as passed.
-
-#### Scenario: a pipe hides the exit code
-
-- **WHEN** `pytest 2>&1 | tail -5` exits 0 and prints "2 failed, 3 passed"
-- **THEN** the check failed
+When the exit code of a call is the check's own, as in `cd x && pytest`, or the line prints it with `echo $?`, it SHALL decide, except that a test run which exits 0 with a count of failures above zero in its summary SHALL count as failed. A check that could not start (not installed, a failed `cd` before it) or found no tests SHALL count as neither passed nor failed.
 
 #### Scenario: no failures
 
-- **WHEN** `yarn test` prints "12 passed, 0 failed"
+- **WHEN** `yarn test` exits 0 and prints "12 passed, 0 failed"
 - **THEN** it passed
+
+#### Scenario: a test named after a failure
+
+- **WHEN** `yarn test` exits 0 and prints "✓ shows 2 failed uploads" and "3 passed"
+- **THEN** it passed
+
+#### Scenario: a failing test that prints "command not found"
+
+- **WHEN** `yarn test` exits 1 and prints "sh: foo: command not found" and "1 failed"
+- **THEN** it failed
+
+### Requirement: A check whose exit code is hidden passes only on a summary that says so
+
+When a pipe without `pipefail`, `||`, `;`, a newline or a loop hides a check's exit code, the check SHALL pass only when its output holds a known summary of a pass and none of a failure, and fail only when its output shows a failure. Otherwise it SHALL count as not run, and a run sent back while that is so SHALL be told to run it on its own. `go test` and `cargo test` report each package by itself, so their output SHALL NOT pass them.
+
+#### Scenario: the summary is shown
+
+- **WHEN** `pytest -q 2>&1 | tail -3` exits 0 and prints "12 passed in 0.10s"
+- **THEN** it passed
+
+#### Scenario: a failure is shown
+
+- **WHEN** `pytest 2>&1 | tail -5` exits 0 and prints "2 failed, 3 passed"
+- **THEN** it failed
+
+#### Scenario: nothing is shown
+
+- **WHEN** the run edits code, `npx tsc --noEmit | tail -5` prints nothing and the run stops
+- **THEN** it is sent back over the edit, and told that the check did not count and to run it on its own
 
 ### Requirement: A check in the background counts when it ends
 
-A check Claude Code runs in the background SHALL count as neither passed nor failed until the session's transcript says it ended. Exit code 0 with no failures in its output SHALL then pass it, and a "failed" status SHALL fail it; one that was killed counts as neither. A pass SHALL NOT count when code was edited while it ran. A check the shell detached with a single `&` SHALL NOT count at all.
+A check Claude Code runs in the background SHALL count as neither passed nor failed until the session's transcript says it ended. Its exit code and output SHALL then count as those of any check; one that was killed counts as neither. A pass SHALL NOT count when code was edited while it ran, nor a failure when a check that covers it has passed since that edit. A check the shell detached with a single `&` SHALL NOT count at all.
 
 #### Scenario: still running, then green
 
@@ -96,7 +125,7 @@ A check Claude Code runs in the background SHALL count as neither passed nor fai
 
 ### Requirement: A failed check is made good only by the same check
 
-A failed check SHALL stop counting only when a check of the same kind passes that covers all it covered: with no targets or with targets that hold every one of the failed check's, and with no filter the failed one did not have.
+A failed check SHALL stop counting only when a check of the same kind and settings passes that covers all it covered: in the same directory with no targets, or with targets that hold every one of the failed check's, and with no filter (such as `-k` or `--ignore`) the failed one did not have. How the program is started, and options that change neither what is checked nor how strictly, SHALL make no difference.
 
 #### Scenario: another check passes
 
@@ -107,6 +136,16 @@ A failed check SHALL stop counting only when a check of the same kind passes tha
 
 - **WHEN** `npx vitest run` then passes
 - **THEN** the run may stop
+
+#### Scenario: started another way
+
+- **WHEN** `python -m pytest -n 4 tests` failed and `uv run pytest tests` passes
+- **THEN** the run may stop
+
+#### Scenario: another directory, or less of it
+
+- **WHEN** `cd a && yarn test` failed and `cd b && yarn test` passes, or `pytest tests` failed and `pytest tests --ignore=tests/test_bad.py` passes
+- **THEN** the run is still sent back
 
 ### Requirement: "Not verified" ends a run early only when no check is failing
 
