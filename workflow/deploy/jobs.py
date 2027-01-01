@@ -17,11 +17,14 @@ worktree and tmux session, so they don't share a checkout.
 """
 
 import codecs
+import contextlib
+import fcntl
 import json
 import os
 import re
 import shlex
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -34,8 +37,11 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable, Optional
 
-from workflow.deploy import automations, checkpoint, suspend
+from workflow.deploy import (approval_gate, automations, checkpoint, loop_gate, query_log,
+                             suspend)
+from workflow.deploy.agent_mcp import Questions
 from workflow.deploy.notes import NotesReader
+from workflow.deploy.paid import is_paid
 from workflow.deploy.push_guard import TIMEOUT_SECONDS as PUSH_TIMEOUT_SECONDS
 from workflow.deploy.registry.notesgraph import NotesGraphError, load_token
 from workflow.deploy.repo_config import (repo_instructions, repo_plugin, secret_denies,
@@ -51,6 +57,9 @@ HEARTBEAT_SECONDS = 60
 DEFAULT_POLL_SECONDS = 5
 # How often a running job's new transcript text is sent up.
 TICK_SECONDS = 2
+# The waits between tries at reporting a finished run. With each try's own
+# timeout they stay within the lease, so nobody claims the job meanwhile.
+DONE_RETRY_SECONDS = (2, 5, 15, 30)
 # Per-job working directories: prompt, transcript, result.
 JOB_ROOT = Path.home() / ".wf" / "agent-jobs"
 # Jobs one runner works on at once.
@@ -97,6 +106,8 @@ class Job:
     # Suspend the run once a question of its has waited this long for its
     # answer (see suspend); None, or a server from before it: never.
     suspend_after_ms: Optional[int] = None
+    # The id of the run on another device this one goes on from.
+    moved_from: Optional[str] = None
 
     @classmethod
     def from_payload(cls, payload: dict) -> "Job":
@@ -119,7 +130,17 @@ class Job:
             work=payload.get("work") if isinstance(payload.get("work"), dict) else None,
             suspend_after_ms=(int(payload["suspendAfterMs"])
                               if payload.get("suspendAfterMs") is not None else None),
+            moved_from=payload.get("movedFrom") or None,
         )
+
+
+class ClaimLost(NotesGraphError):
+    """A report was refused: the job's lease lapsed and another runner claimed
+    it, so the run is that runner's now and this one is to stop."""
+
+
+# Past the end of any transcript: reads a job without its text.
+NO_LOG = 2 ** 53 - 1
 
 
 class JobClient:
@@ -131,6 +152,10 @@ class JobClient:
         self.workspace = workspace
         self.token = token or load_token()
         self.timeout = timeout
+        # The claim held on each job (its `claimSeq`), sent with its reports,
+        # and the runner that claimed them. An older server gives no claimSeq.
+        self._claims: dict = {}
+        self._runner_id: Optional[str] = None
 
     def _request(self, method: str, path: str, payload: Optional[dict] = None,
                  raw=None, raw_size: Optional[int] = None) -> dict:
@@ -218,7 +243,17 @@ class JobClient:
         # Absent from an older server: the runner's own setting holds.
         self._note_max_jobs(payload.get("maxJobs"))
         job = payload.get("job")
-        return Job.from_payload(job) if job else None
+        if not job:
+            return None
+        self._runner_id = runner_id
+        # A job still running here can come back under a new claim (see
+        # serve): the running copy reports with that one from now on.
+        self._note_claim(job)
+        return Job.from_payload(job)
+
+    def _note_claim(self, job: dict) -> None:
+        if isinstance(job.get("claimSeq"), int):
+            self._claims[job["id"]] = job["claimSeq"]
 
     def refresh_max_jobs(self, device_key: str) -> Optional[int]:
         """Read the device's jobs at once without claiming (see serve)."""
@@ -227,9 +262,33 @@ class JobClient:
         return self.max_jobs_set
 
     def report(self, job_id: str, **fields) -> Optional[dict]:
-        """Report on a job; returns the job as the server now has it."""
+        """Report on a job with the claim held on it; returns the job as the
+        server now has it. Raises ClaimLost once another runner has the job."""
+        claim = self._claims.get(job_id)
+        try:
+            return self._send_report(job_id, claim, fields)
+        except NotesGraphError as e:
+            if claim is None or getattr(e, "status", None) != 409:
+                raise
+            if not self._claimed_again_here(job_id, claim):
+                raise ClaimLost(str(e)) from e
+        return self._send_report(job_id, self._claims[job_id], fields)
+
+    def _send_report(self, job_id: str, claim: Optional[int], fields: dict) -> Optional[dict]:
         return self._request("POST", f"{self._base()}/jobs/{job_id}/report",
-                             {"leaseSeconds": LEASE_SECONDS, **fields}).get("job")
+                             {"leaseSeconds": LEASE_SECONDS, **fields,
+                              **({} if claim is None else {"claim": claim})}).get("job")
+
+    def _claimed_again_here(self, job_id: str, refused: int) -> bool:
+        """Whether the claim that replaced `refused` is this runner's own: the
+        server hands a job back to the runner still running it, and a report
+        can overtake the answer that says so."""
+        if self._claims.get(job_id) == refused:
+            job = self.get_job(job_id, NO_LOG)
+            if job.get("claimedBy") != self._runner_id:
+                return False
+            self._note_claim(job)
+        return self._claims.get(job_id) != refused
 
     def upload_checkpoint(self, job_id: str, seq: int, path: Path) -> dict:
         """Send a running job's checkpoint (a gzipped tar, see checkpoint.pack);
@@ -600,7 +659,15 @@ Work in three passes:
    follow citations, authors and related work.
 3. Structure: answer with what you found, grouped by finding. Back every
    claim with its source URL; say plainly where sources disagree or where you
-   could not find support.
+   could not find support. Close with the gaps: before you write them, call
+   mcp__run__query_log, which lists every search and fetch this run made, and
+   name from it, not from memory, what found nothing or failed.
+
+The log also decides when the research is over, not your sense of being done.
+A run that stops with open gaps is sent back to search again, a few rounds at
+most. So before you write the findings, try each gap again with other words or
+another source, and close the ones a later lookup answered by passing their
+numbers to mcp__run__query_log as closed.
 
 Write the findings into the note you were started from, or a new note linked
 from it, with mcp__notesgraph, so they outlast the run.
@@ -608,7 +675,7 @@ from it, with mcp__notesgraph, so they outlast the run.
 
 # What a research job may use without asking, on top of a claude-code job's.
 # OmniSeek's tools read and search; none of them act on the user's behalf.
-RESEARCH_ALLOWED_TOOLS = ["mcp__omniseek"]
+RESEARCH_ALLOWED_TOOLS = ["mcp__omniseek", "mcp__run__query_log"]
 
 # Where OmniSeek listens by default (`python -m omniseek.serve_http`, or its
 # docker compose), and the token file it writes on first start.
@@ -761,13 +828,16 @@ def _context_hook(job_dir: Path, event: str, context: str) -> list:
 
 
 def run_settings(mcp_path: Path, rules: str = "", session_context: str = "",
-                 work: Optional[dict] = None, repo_note: str = "") -> str:
+                 work: Optional[dict] = None, repo_note: str = "",
+                 gates: Optional[list] = None, log_queries: bool = False) -> str:
     """Claude Code settings (for --settings) for a run: its hooks, and the
     files it may not read (repo_config.secret_denies).
 
     Steering, always: hooks that hand the agent what the person sends the run
     from NotesGraph while it works, after each tool call and when it is about
-    to stop (see steer_hook.py). Also always: a PreToolUse hook that refuses
+    to stop (see steer_hook.py). The same hooks, and one after a failed tool
+    call, send it back to work when it stops with a failing check or an
+    unanswered search (loop_gate.py). Also always: a PreToolUse hook that refuses
     WebFetch to a site that already failed twice in the run (fetch_guard.py),
     and one that asks the person before a push of files that run by
     themselves, such as CI workflows and Claude hooks (push_guard.py).
@@ -776,12 +846,19 @@ def run_settings(mcp_path: Path, rules: str = "", session_context: str = "",
     `session_context` (a task run's code map), a SessionStart hook adds it
     to the conversation. With `work` (a plan step's, see plan_work), a
     PreToolUse hook refuses an edit outside the paths the step may change.
+    With `gates` (the agent profile's, see approval_gate), one refuses each
+    gated tool until the person picked the option that opens it.
+    With `log_queries` (a research run), hooks after each search and fetch,
+    failed ones too, write it to the run's query log (query_log.py).
     """
     command = shlex.join([sys.executable, *module_args("workflow.deploy.steer_hook", str(mcp_path))])
     hook = [{"hooks": [{"type": "command", "command": command, "timeout": 30}]}]
+    # Longer: asking NotesGraph can take 30 seconds by itself, and a hook that
+    # runs out of time lets a run with a failing check end.
+    stop = [{"hooks": [{"type": "command", "command": command, "timeout": 60}]}]
     guard = shlex.join([sys.executable, *module_args("workflow.deploy.fetch_guard")])
     push = shlex.join([sys.executable, *module_args("workflow.deploy.push_guard", str(mcp_path))])
-    hooks = {"PostToolUse": hook, "Stop": hook,
+    hooks = {"PostToolUse": hook, "PostToolUseFailure": hook, "Stop": stop,
              "PreToolUse": [{"matcher": "WebFetch",
                              "hooks": [{"type": "command", "command": guard, "timeout": 10}]},
                             # Waits for the person's answer. One that fails or runs
@@ -795,6 +872,13 @@ def run_settings(mcp_path: Path, rules: str = "", session_context: str = "",
         work_file = job_dir / "work.json"
         work_file.write_text(json.dumps(work))
         hooks["PreToolUse"] += hook_settings(work_file)
+    if log_queries:
+        record = shlex.join([sys.executable, *module_args("workflow.deploy.query_log", str(job_dir))])
+        logged = [{"matcher": query_log.MATCHER,
+                   "hooks": [{"type": "command", "command": record, "timeout": 30}]}]
+        hooks["PostToolUse"] = hook + logged
+        hooks["PostToolUseFailure"] = hook + logged
+    hooks["PreToolUse"] += approval_gate.hook_settings(mcp_path, gates or [])
     hooks["SubagentStart"] = _context_hook(job_dir, "SubagentStart", subagent_prompt(rules, repo_note))
     if session_context.strip():
         hooks["SessionStart"] = _context_hook(job_dir, "SessionStart", session_context)
@@ -875,14 +959,27 @@ def claude_code_argv(job: Job, prompt: str, job_dir: Path,
     skills, commands and subagents come along (see repo_config).
     """
     mcp_path = job_dir / "mcp.json"
+    # What a server of ours needs to ask the person who started the run. A
+    # question waits as long as they take: Claude Code caps a timeout at
+    # this, and its idle timeout is kept off by the progress the server sends
+    # while a question waits.
+    ask_env = {"NG_URL": client.url, "NG_WORKSPACE": client.workspace,
+               "NG_JOB": job.id, "NG_TOKEN": client.token or "",
+               "NG_JOB_DIR": str(job_dir)}
+    # A tool that costs money asks from inside its own server (see paid.py).
+    asks = any(is_paid(t) for t in ((job.profile or {}).get("automation") or {}).get("tools") or []
+               if isinstance(t, dict))
     automation_mcp = {
         "automation": {
             "type": "stdio",
             "command": sys.executable,
             "args": module_args("workflow.deploy.automation_mcp"),
-            "env": {"NG_AUTOMATION_TOOLS": str(tools_spec)},
+            "env": {"NG_AUTOMATION_TOOLS": str(tools_spec), **(ask_env if asks else {})},
+            **({"timeout": NO_TIMEOUT_MS} if asks else {}),
         },
     } if tools_spec else {}
+    # As the cloud runner decides it: a run that has OmniSeek is research.
+    log_queries = "omniseek" in (extra_mcp or {})
     from workflow import run_origin
 
     mcp_config = {"mcpServers": {
@@ -898,17 +995,16 @@ def claude_code_argv(job: Job, prompt: str, job_dir: Path,
             "type": "stdio",
             "command": sys.executable,
             "args": module_args("workflow.deploy.agent_mcp"),
-            "env": {"NG_URL": client.url, "NG_WORKSPACE": client.workspace,
-                    "NG_JOB": job.id, "NG_TOKEN": client.token or "",
-                    "NG_JOB_DIR": str(job_dir)},
-            # ask_user and approve wait for a person, as long as they take.
-            # Claude Code caps a timeout at this; its idle timeout is kept
-            # off by the progress agent_mcp sends while a question waits.
+            "env": {**ask_env,
+                    **({"NG_QUERY_LOG": "moved" if job.moved_from else "1"} if log_queries else {})},
             "timeout": NO_TIMEOUT_MS,
         },
         **automation_mcp,
         **(extra_mcp or {}),
     }}
+    # Raises on a gate it can't read: before the token is on disk, as only a
+    # run that started removes it.
+    gates = approval_gate.gates_of(job.profile)
     fd = os.open(mcp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as f:
         json.dump(mcp_config, f)
@@ -916,6 +1012,8 @@ def claude_code_argv(job: Job, prompt: str, job_dir: Path,
     # The server's profile for the job's model is the whole agent: its prompt
     # already has the research part, its tools the research ones.
     profile = job.profile or {}
+    if not resume:
+        approval_gate.forget_answers(job_dir)
     system_prompt = profile.get("systemPrompt") or (
         CLAUDE_CODE_SYSTEM_PROMPT + (f"\n{extra_prompt}" if extra_prompt else ""))
     repo_text = repo_instructions(workdir) if workdir else ""
@@ -931,7 +1029,8 @@ def claude_code_argv(job: Job, prompt: str, job_dir: Path,
     scratch_dir(job_dir).mkdir(parents=True, exist_ok=True)
     session_context = "\n\n".join(part for part in (session_context, scratch_note(job_dir)) if part)
     # The automation's tools are the profile owner's own commands: allowed
-    # without asking, like NotesGraph's (the cloud runner does the same).
+    # without asking, like NotesGraph's (the cloud runner does the same). A
+    # paid one asks from inside.
     if tools_spec and "mcp__automation" not in allowed:
         allowed.append("mcp__automation")
     tool_timeout = int(profile.get("toolTimeoutMs") or ASK_TIMEOUT_MS)
@@ -952,7 +1051,7 @@ def claude_code_argv(job: Job, prompt: str, job_dir: Path,
         # Not the repo's own settings file (see repo_config).
         "--setting-sources", "user",
         "--settings", run_settings(mcp_path, rules, session_context, job.work,
-                                   subagent_repo_note(workdir) if workdir else ""),
+                                   subagent_repo_note(workdir) if workdir else "", gates, log_queries),
         *(["--plugin-dir", str(plugin_dir)] if plugin_dir else []),
         *(["--plugin-dir", str(skills_dir)] if skills_dir else []),
         *(["--plugin-dir", str(repo_dir)] if repo_dir else []),
@@ -1323,11 +1422,101 @@ def _save_session(issue, job_dir: Path, workdir: Path) -> None:
         pass
 
 
+class _JobFolder:
+    """A job's folder, as one attempt at the job sees it.
+
+    Two runners on one machine (two `wf agent serve` for the same device) use
+    the same folder and tmux session name for a job. When a lease lapses
+    while its run is alive, the second runner claims the job and takes the
+    folder over with `take`, which ends the first one's process; from then on
+    `taken_over` is true for the first, and it leaves the folder alone.
+    """
+
+    def __init__(self, path: Path):
+        self.path = path
+        # None until this attempt took the folder.
+        self.token: Optional[str] = None
+
+    @contextlib.contextmanager
+    def locked(self):
+        """Keep other runners out of the folder. Never entered while holding
+        _SETUP_LOCK, which is taken inside it."""
+        self.path.mkdir(parents=True, exist_ok=True)
+        fd = os.open(self.path / "runner.lock", os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(fd)
+
+    def take(self) -> None:
+        """Make the folder this attempt's, and end the process an earlier
+        attempt left in it. Called with the folder locked."""
+        pid = _read_runner(self.path).get("pid")
+        self.token = uuid.uuid4().hex
+        _write_runner(self.path, {"token": self.token})
+        if isinstance(pid, int):
+            _end_process(pid, self.path)
+
+    def taken_over(self) -> bool:
+        token = _read_runner(self.path).get("token")
+        return self.token is not None and token is not None and token != self.token
+
+
+def _read_runner(job_dir: Path) -> dict:
+    """Which attempt has the folder ("token") and its process ("pid")."""
+    try:
+        runner = json.loads((job_dir / "runner.json").read_text())
+    except (OSError, ValueError):
+        return {}
+    return runner if isinstance(runner, dict) else {}
+
+
+def _write_runner(job_dir: Path, runner: dict) -> None:
+    tmp = job_dir / "runner.json.tmp"
+    tmp.write_text(json.dumps(runner))
+    os.replace(tmp, job_dir / "runner.json")
+
+
+def _runs_job(pid: int, job_dir: Path) -> bool:
+    """Whether `pid` is (still) the job_exec of this folder, and not a
+    process that got its number since."""
+    try:
+        if Path("/proc/self").exists():
+            command = Path(f"/proc/{pid}/cmdline").read_bytes().decode(errors="replace")
+        else:
+            command = subprocess.run(["ps", "-ww", "-o", "command=", "-p", str(pid)],
+                                     capture_output=True, text=True).stdout
+    except OSError:
+        return False
+    return "workflow.deploy.job_exec" in command and job_dir.name in command
+
+
+def _end_process(pid: int, job_dir: Path) -> None:
+    """End an earlier attempt's job_exec and wait until it is gone: until then
+    it writes to the folder, and its agent and teardown work where the next
+    attempt will."""
+    deadline = time.monotonic() + STOP_WAIT_SECONDS
+    sig = signal.SIGTERM
+    while _runs_job(pid, job_dir):
+        # With exit_code written it only keeps its tmux session open.
+        if (job_dir / "exit_code").exists() or time.monotonic() > deadline:
+            sig = signal.SIGKILL
+        if sig is not None:
+            try:
+                os.kill(pid, sig)
+            except OSError:
+                return
+            sig = None
+        time.sleep(0.1)
+
+
 def _launch(job_dir: Path, session: Optional[str]) -> Optional[subprocess.Popen]:
     """Start job_exec, inside a detached tmux session when there is one.
 
     Returns the process when it runs without tmux; with tmux the session owns
-    it and the runner only watches files.
+    it and the runner only watches files. The process is noted in the folder,
+    for a runner that takes the job over.
     """
     argv = [sys.executable, "-m", "workflow.deploy.job_exec", str(job_dir)]
     with _SETUP_LOCK:
@@ -1338,14 +1527,20 @@ def _launch(job_dir: Path, session: Optional[str]) -> Optional[subprocess.Popen]
         # when the job is re-claimed; replace it rather than failing.
         subprocess.run(["tmux", "kill-session", "-t", session],
                        capture_output=True)
-        subprocess.run(
-            ["tmux", "new-session", "-d", "-s", session, "-x", "200", "-y", "50",
-             "-c", cwd, shlex.join(argv)],
-            check=True, capture_output=True,
-        )
+        # exec: the pane's process is job_exec itself, not a shell around it.
+        pane = subprocess.run(
+            ["tmux", "new-session", "-d", "-P", "-F", "#{pane_pid}",
+             "-s", session, "-x", "200", "-y", "50",
+             "-c", cwd, "exec " + shlex.join(argv)],
+            check=True, capture_output=True, text=True,
+        ).stdout.strip()
+        if pane.isdigit():
+            _write_runner(job_dir, {**_read_runner(job_dir), "pid": int(pane)})
         return None
-    return subprocess.Popen(argv, cwd=cwd, stdout=subprocess.DEVNULL,
+    proc = subprocess.Popen(argv, cwd=cwd, stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL)
+    _write_runner(job_dir, {**_read_runner(job_dir), "pid": proc.pid})
+    return proc
 
 
 # How long a stopped run gets to take down its agent and run its teardown.
@@ -1353,35 +1548,47 @@ STOP_WAIT_SECONDS = 60
 
 
 def _stop(session: Optional[str], proc: Optional[subprocess.Popen],
-          job_dir: Optional[Path] = None) -> None:
+          folder: _JobFolder) -> None:
     """Stop the run, and wait for it to wind down (its agent ended, its
     teardown run): it says so with a `stopped` file. Until then a job claimed
-    again could start in the same directory as a teardown still running."""
-    if session:
-        subprocess.run(["tmux", "kill-session", "-t", session], capture_output=True)
-    elif proc and proc.poll() is None:
-        proc.terminate()
+    again could start in the same directory as a teardown still running.
+
+    Once another runner has taken the folder over, the session and the files
+    are that runner's, and it has ended this run's process itself."""
+    job_dir = folder.path
+    with folder.locked():
+        if folder.taken_over():
+            return
+        if session:
+            subprocess.run(["tmux", "kill-session", "-t", session], capture_output=True)
+        elif proc and proc.poll() is None:
+            proc.terminate()
     deadline = time.monotonic() + STOP_WAIT_SECONDS
     while time.monotonic() < deadline:
         if proc is not None and proc.poll() is not None:
             return
-        if job_dir is None or any((job_dir / name).exists() for name in
-                                  ("stopped", "exit_code", suspend.SUSPENDED_FILE)):
+        if any((job_dir / name).exists() for name in
+               ("stopped", "exit_code", suspend.SUSPENDED_FILE)):
+            return
+        if folder.taken_over():
             return
         time.sleep(0.2)
 
 
 class JobCancelled(Exception):
     """The job was stopped from NotesGraph while it ran: `reason` is
-    "cancelled", or "move"/"moved" for a run going on elsewhere (see _Reporter)."""
+    "cancelled", or "move"/"moved"/"lost" for a run going on elsewhere (see
+    _Reporter)."""
 
     def __init__(self, reason: str = "cancelled"):
         super().__init__(reason)
         self.reason = reason
 
     @property
-    def moving(self) -> bool:
-        return self.reason in ("move", "moved")
+    def keeps_work(self) -> bool:
+        """Its worktree and checkpoint stay: they may hold more than the run
+        that goes on elsewhere started from."""
+        return self.reason in ("move", "moved", "lost")
 
 
 class RunSuspended(Exception):
@@ -1417,11 +1624,17 @@ def _answer_to(client: Optional["JobClient"], job: Job, saved: dict) -> Optional
     return answer
 
 
-def _let_through(job_dir: Path, saved: dict, answer: Optional[dict]) -> None:
+def _let_through(job_dir: Path, saved: dict, answer: Optional[dict], again: bool = False) -> None:
     """Approved while the run was suspended: the agent makes the call again,
-    and is not asked about it a second time."""
+    and is not asked about it a second time. An answer to ask_user counts for
+    the profile's gates, as it does when ask_user gets it itself. `again`: the
+    run was cut off since, and what it was let through is there, or used up."""
     question = saved["question"]
-    if answer is None or not suspend.approved(question, answer):
+    if answer is None:
+        return
+    if question.get("kind") == "question" and not question.get("approvals"):
+        approval_gate.record_answer(job_dir, answer.get("answer"), question.get("to"))
+    if again or not suspend.approved(question, answer):
         return
     if question.get("approvals"):
         from workflow.deploy.push_guard import approve
@@ -1455,11 +1668,21 @@ def _end_suspended(job_dir: Path) -> None:
     suspend.forget(job_dir)
 
 
-def discard_suspended(job_dir: Path, status: str) -> None:
+def discard_suspended(job_dir: Path, status: str) -> bool:
     """Clean up after a suspended run that ended without going on: stopped,
     or moved to another device ("moved": its worktree and checkpoint stay, as
     for any moved run). A failed one keeps its checkpoint too, to be
-    continued from."""
+    continued from. False when it is suspended no more: another runner on
+    this machine went on with it, or cleaned it up."""
+    with _JobFolder(job_dir).locked():
+        if suspend.read_suspended(job_dir) is None:
+            return False
+        _clean_up_suspended(job_dir, status)
+        return True
+
+
+def _clean_up_suspended(job_dir: Path, status: str) -> None:
+    """discard_suspended's work, with the folder locked."""
     try:
         spec = json.loads((job_dir / "cmd.json").read_text())
     except (OSError, ValueError):
@@ -1496,8 +1719,7 @@ def sweep_suspended(client: "JobClient", busy: Callable[[str], bool]) -> int:
                 continue
             status = "gone"
         if status in ("done", "error", "cancelled", "moved", "gone") and not busy(job_dir.name):
-            discard_suspended(job_dir, status)
-            swept += 1
+            swept += bool(discard_suspended(job_dir, status))
     return swept
 
 
@@ -1506,7 +1728,8 @@ def run_job(job: Job, config: Optional[dict] = None, timeout: Optional[int] = No
             use_tmux: Optional[bool] = None,
             tick_seconds: float = TICK_SECONDS,
             client: Optional["JobClient"] = None,
-            cwd: Optional[Path] = None) -> dict:
+            cwd: Optional[Path] = None,
+            folder: Optional[_JobFolder] = None) -> dict:
     """Execute one job through the configured AI provider.
 
     Runs non-interactively, in a tmux session named by `tmux_session_name`
@@ -1538,7 +1761,10 @@ def run_job(job: Job, config: Optional[dict] = None, timeout: Optional[int] = No
     A Claude job claimed again after an attempt that never finished (the
     runner stopped, or lost contact long enough for the lease to lapse)
     resumes that attempt's session in the same working directory, rather
-    than starting over; see checkpoint.
+    than starting over; see checkpoint. If that attempt's process is still
+    alive, under another runner on this machine, it is ended first; the other
+    runner's run_job then raises JobCancelled("lost") and leaves the job's
+    `folder` alone.
 
     A run whose question has waited past the job's limit is suspended: its
     process ends, its files stay, and RunSuspended is raised. Claimed again
@@ -1557,18 +1783,29 @@ def run_job(job: Job, config: Optional[dict] = None, timeout: Optional[int] = No
     if use_tmux is None:
         use_tmux = shutil.which("tmux") is not None
 
-    job_dir = JOB_ROOT / job.id
-    job_dir.mkdir(parents=True, exist_ok=True)
-    # Before its files are cleared: an earlier attempt that never finished.
-    interrupted = checkpoint.interrupted_session(job_dir)
-    saved = suspend.read_suspended(job_dir)
-    # Raises, with everything left as it is, when it isn't answered yet.
+    folder = folder or _JobFolder(JOB_ROOT / job.id)
+    job_dir = folder.path
+    with folder.locked():
+        folder.take()
+        # Before its files are cleared: an earlier attempt that never finished.
+        interrupted = checkpoint.interrupted_session(job_dir)
+        saved = suspend.read_suspended(job_dir)
+    # Raises, with the run's files left as they are, when it isn't answered
+    # yet. Asked with the folder open: the server can take its time.
     answer = _answer_to(client, job, saved) if saved else None
-    # It went on after a suspension and was cut off: it has its answer.
-    going = None if saved else suspend.read_resuming(job_dir)
     told: list = []
-    if going:
-        saved, answer, told = going["saved"], going.get("answer"), list(going.get("told") or [])
+    with folder.locked():
+        if folder.taken_over():
+            raise JobCancelled("lost")
+        # It went on after a suspension and was cut off: it has its answer.
+        going = None if saved else suspend.read_resuming(job_dir)
+        if going:
+            saved, answer, told = going["saved"], going.get("answer"), list(going.get("told") or [])
+        for stale in ("log.txt", "result.json", "exit_code", "stopped",
+                      # Still there after a cut: the allowed call wasn't made yet.
+                      *(() if going else (suspend.GRANTED_FILE,)),
+                      *job_dir.glob("waiting-*")):
+            (job_dir / stale).unlink(missing_ok=True)
     before = (saved.get("before") or {}) if saved else None
     # The run's cap is for all of it, so this go gets what is left.
     capped = job
@@ -1576,11 +1813,6 @@ def run_job(job: Job, config: Optional[dict] = None, timeout: Optional[int] = No
         capped = replace(job, max_cost_usd=max(
             job.max_cost_usd - (before.get("costUsd") or 0), MIN_COST_LEFT_USD))
     resume: Optional[str] = None
-    for stale in ("log.txt", "result.json", "exit_code", "stopped",
-                  # Still there after a cut: the allowed call wasn't made yet.
-                  *(() if going else (suspend.GRANTED_FILE,)),
-                  *job_dir.glob("waiting-*")):
-        (job_dir / stale).unlink(missing_ok=True)
 
     env: dict = {}
     workdir: Optional[Path] = None
@@ -1619,7 +1851,9 @@ def run_job(job: Job, config: Optional[dict] = None, timeout: Optional[int] = No
             prompt = telling(f"{prompt}\n\n{suspend.start_over_note(saved, answer)}")
         return prior, prompt
 
-    with _SETUP_LOCK:
+    with folder.locked(), _SETUP_LOCK:
+        if folder.taken_over():
+            raise JobCancelled("lost")
         claude_job = job.model in CLAUDE_MODELS or profiled
         found_home = job_home(job, strict=job.model == CLAUDE_CODE_MODEL) if claude_job else None
         if claude_job:
@@ -1647,6 +1881,9 @@ def run_job(job: Job, config: Optional[dict] = None, timeout: Optional[int] = No
             argv, env = research_argv(
                 capped, prompt, job_dir, client,
                 config, rules=rules, resume=resume, tools_spec=tools_spec)
+            if not resume:
+                # An agent starting over hasn't seen what those lookups found.
+                query_log.clear(job_dir)
         elif profiled:
             # The server's profile is the whole agent (prompt, tools, skills,
             # automation); it works in the job directory, or where its
@@ -1723,6 +1960,8 @@ def run_job(job: Job, config: Optional[dict] = None, timeout: Optional[int] = No
              "job": {"id": job.id, "agentId": job.agent_id, "agentName": job.agent_name,
                      "title": job.title, "model": job.model,
                      "maxCostUsd": job.max_cost_usd}}))
+        if claude_job:
+            loop_gate.start(job_dir, workdir, resumed=bool(resume))
         if repo_path:
             from workflow.pid_manager import create_ai_pid_file
             from workflow.session import task_branch_name
@@ -1730,41 +1969,50 @@ def run_job(job: Job, config: Optional[dict] = None, timeout: Optional[int] = No
             create_ai_pid_file(repo_path, issue.key, task_branch_name(issue))
         if job.model == CLAUDE_CODE_MODEL:
             _use_worktree(tree_dir, job_dir)
-    if saved:
-        if not going:
-            _let_through(job_dir, saved, answer)
-        suspend.go_on(job_dir, saved, answer, told)
+        if saved:
+            _let_through(job_dir, saved, answer, again=bool(going))
+            suspend.go_on(job_dir, saved, answer, told)
     # Going on later, here or elsewhere: the worktree stays.
-    kept = False
+    kept = lost = False
     try:
-        return _watch(job, job_dir, timeout, on_tick, use_tmux, tick_seconds)
+        return _watch(job, job_dir, timeout, on_tick, use_tmux, tick_seconds, folder)
     except JobCancelled as stopped:
-        kept = stopped.moving
-        if kept:
-            _leave_worktree(tree_dir, job_dir)
-        if suspend.read_suspended(job_dir):
-            _end_suspended(job_dir)
+        kept, lost = stopped.keeps_work, stopped.reason == "lost"
+        # Lost: another runner goes on with it, or this one should it be
+        # claimed here again, so what was saved and the mark on the worktree stay.
+        if not lost:
+            with folder.locked():
+                if not folder.taken_over():
+                    if kept:
+                        _leave_worktree(tree_dir, job_dir)
+                    if suspend.read_suspended(job_dir):
+                        _end_suspended(job_dir)
         raise
     except RunSuspended:
         kept = True
         raise
     finally:
-        # Holds the NotesGraph token; nothing needs it once the run is over.
-        (job_dir / "mcp.json").unlink(missing_ok=True)
-        (job_dir / suspend.GRANTED_FILE).unlink(missing_ok=True)
-        if not kept:
-            suspend.forget(job_dir)
-        with _SETUP_LOCK:
-            if job.model == CLAUDE_CODE_MODEL and not kept:
-                _drop_worktree_if_empty(tree_dir, job_dir)
-            if issue is not None:
-                _save_session(issue, job_dir, workdir)
-            if repo_path:
-                from workflow.pid_manager import remove_ai_pid_file
-                remove_ai_pid_file(repo_path)
-            if (job.model == WORKFLOW_MODEL and workdir is not None and workdir != job_dir
-                    and not kept):
-                _drop_task_worktree(workdir)
+        with folder.locked():
+            # Another runner's now: the files, the worktree and the mark on
+            # the repo are in use by its run.
+            if not folder.taken_over():
+                # Holds the NotesGraph token; nothing needs it once the run is over.
+                (job_dir / "mcp.json").unlink(missing_ok=True)
+                if not lost:
+                    (job_dir / suspend.GRANTED_FILE).unlink(missing_ok=True)
+                if not kept:
+                    suspend.forget(job_dir)
+                with _SETUP_LOCK:
+                    if job.model == CLAUDE_CODE_MODEL and not kept:
+                        _drop_worktree_if_empty(tree_dir, job_dir)
+                    if issue is not None:
+                        _save_session(issue, job_dir, workdir)
+                    if repo_path:
+                        from workflow.pid_manager import remove_ai_pid_file
+                        remove_ai_pid_file(repo_path)
+                    if (job.model == WORKFLOW_MODEL and workdir is not None
+                            and workdir != job_dir and not kept):
+                        _drop_task_worktree(workdir)
 
 
 def _attempt(job_dir: Path) -> Optional[str]:
@@ -1776,13 +2024,17 @@ def _attempt(job_dir: Path) -> Optional[str]:
 
 def _watch(job: Job, job_dir: Path, timeout: Optional[int],
            on_tick: Optional[Callable[[str], bool]], use_tmux: bool,
-           tick_seconds: float) -> dict:
+           tick_seconds: float, folder: Optional[_JobFolder] = None) -> dict:
     """Launch the prepared job and follow it to the end (see run_job)."""
+    folder = folder or _JobFolder(job_dir)
     session = tmux_session_name(job.id) if use_tmux else None
     try:
-        proc = _launch(job_dir, session)
+        with folder.locked():
+            if folder.taken_over():
+                raise JobCancelled("lost")
+            proc = _launch(job_dir, session)
     except subprocess.CalledProcessError as e:
-        raise RuntimeError(f"could not start tmux: {(e.stderr or b'').decode()[:300]}") from e
+        raise RuntimeError(f"could not start tmux: {(e.stderr or '')[:300]}") from e
 
     attempt = _attempt(job_dir)
 
@@ -1791,7 +2043,10 @@ def _watch(job: Job, job_dir: Path, timeout: Optional[int],
         may still have left its suspended.json as it went."""
         left = suspend.read_suspended(job_dir)
         if left and left.get("attempt") != attempt:
-            (job_dir / suspend.SUSPENDED_FILE).unlink(missing_ok=True)
+            with folder.locked():
+                # Taken over: it is the other runner's, and so is its file.
+                if not folder.taken_over():
+                    (job_dir / suspend.SUSPENDED_FILE).unlink(missing_ok=True)
             return None
         return left
 
@@ -1818,9 +2073,12 @@ def _watch(job: Job, job_dir: Path, timeout: Optional[int],
         suspended = suspension()
         done = exit_path.exists() or ended or suspended is not None
         text = drain()
+        if folder.taken_over():
+            # Asked after reading: what was read may be the other run's.
+            raise JobCancelled("lost")
         if on_tick and on_tick(text) and (suspended or not done):
             if not suspended:
-                _stop(session, proc, job_dir)
+                _stop(session, proc, folder)
             raise JobCancelled(getattr(on_tick, "stop_reason", None) or "cancelled")
         if suspended:
             raise RunSuspended(suspended["question"]["id"])
@@ -1832,7 +2090,7 @@ def _watch(job: Job, job_dir: Path, timeout: Optional[int],
             # Waiting on the user: their thinking time is not the run's.
             deadline += tick_seconds
         elif time.monotonic() > deadline:
-            _stop(session, proc, job_dir)
+            _stop(session, proc, folder)
             raise RuntimeError(f"the run exceeded {timeout}s")
         time.sleep(tick_seconds)
 
@@ -1841,6 +2099,8 @@ def _watch(job: Job, job_dir: Path, timeout: Optional[int],
     except (OSError, json.JSONDecodeError):
         outcome = {"result": None, "steps": 1,
                    "error": "the run ended without writing a result"}
+    if folder.taken_over():
+        raise JobCancelled("lost")
     usage = _usage(outcome)
     changes = outcome.get("changes") if isinstance(outcome.get("changes"), dict) else None
     if outcome.get("error") or outcome.get("result") is None:
@@ -1960,8 +2220,9 @@ class _Reporter:
 
     Returns True to stop the run, and says why in `stop_reason`: the job was
     "cancelled", it already "moved" to another device (the server moved it
-    without waiting), or the person asked to "move" it (`move_to`, the
-    device), which this runner hands over (see _hand_over).
+    without waiting), the person asked to "move" it (`move_to`, the
+    device), which this runner hands over (see _hand_over), or its claim was
+    "lost" to another runner, after which no report of this run is taken.
     """
 
     def __init__(self, client: JobClient, job_id: str, session: Optional[str],
@@ -1987,6 +2248,9 @@ class _Reporter:
             fields["tmuxSession"] = self.session
         try:
             job = self.client.report(self.job_id, **fields)
+        except ClaimLost:
+            self.stop_reason = "lost"
+            return True
         except NotesGraphError:
             # Keep the text for the next tick. A lost heartbeat is survivable:
             # the lease lapses and the job becomes claimable again, which is
@@ -2003,6 +2267,22 @@ class _Reporter:
         return self.stop_reason is not None
 
 
+def _report_done(client: JobClient, job_id: str, **fields) -> None:
+    """Report a run that finished, trying again while the server can't be
+    reached or fails: its work is done, and one lost report must not turn it
+    into an error. An answer that refuses the report is final."""
+    for wait in (*DONE_RETRY_SECONDS, None):
+        try:
+            client.report(job_id, status="done", **fields)
+            return
+        except ClaimLost:
+            raise
+        except NotesGraphError as e:
+            if wait is None or getattr(e, "status", 500) < 500:
+                raise
+        time.sleep(wait)
+
+
 def _run_automation(client: JobClient, job: Job, config, emit) -> bool:
     """Run an automation job's code and report how it ended."""
     emit("claimed", job, "")
@@ -2011,23 +2291,45 @@ def _run_automation(client: JobClient, job: Job, config, emit) -> bool:
         result = automations.run_automation(job.payload or {}, job.secrets,
                                              on_tick=reporter,
                                              caffeinate=keep_awake(config or {}))
-        client.report(job.id, status="done", result=result,
-                      **({"logAppend": reporter.pending} if reporter.pending else {}))
+        _report_done(client, job.id, result=result,
+                     **({"logAppend": reporter.pending} if reporter.pending else {}))
         emit("done", job)
         return True
     except automations.AutomationCancelled:
-        emit("cancelled", job)
+        emit("lost" if reporter.stop_reason == "lost" else "cancelled", job)
+    except ClaimLost:
+        emit("lost", job)
     except Exception as e:
-        try:
-            client.report(job.id, status="error", error=str(e)[:2000],
-                          **({"logAppend": reporter.pending} if reporter.pending else {}))
-        except NotesGraphError:
-            pass
-        emit("failed", job, str(e))
+        _report_failure(client, job, reporter, e, emit)
     return False
 
 
-def _hand_over(client: JobClient, job: Job, reporter: _Reporter, reason: str) -> None:
+def _report_failure(client: JobClient, job: Job, reporter: _Reporter, error: Exception,
+                    emit, **fields) -> None:
+    """Report a run that ended in `error`, unless it is another runner's now."""
+    if reporter.stop_reason == "lost":
+        emit("lost", job)
+        return
+    try:
+        client.report(job.id, status="error", error=str(error)[:2000], **fields,
+                      **({"logAppend": reporter.pending} if reporter.pending else {}))
+    except ClaimLost:
+        emit("lost", job)
+        return
+    except NotesGraphError:
+        pass
+    emit("failed", job, str(error))
+
+
+def _discard(folder: _JobFolder) -> None:
+    """Drop a run's checkpoint, unless it is another runner's now."""
+    with folder.locked():
+        if not folder.taken_over():
+            checkpoint.discard(folder.path)
+
+
+def _hand_over(client: JobClient, job: Job, reporter: _Reporter, reason: str,
+               folder: _JobFolder) -> None:
     """A run stopped because it is going on on another device.
 
     Asked to move ("move"), with its agent now stopped: take a last
@@ -2040,15 +2342,44 @@ def _hand_over(client: JobClient, job: Job, reporter: _Reporter, reason: str) ->
     if reason != "move":
         return
     reporter.uploader.wait()
-    checkpoint.take_last(JOB_ROOT / job.id, "move")
+    with folder.locked():
+        if folder.taken_over():
+            reporter.stop_reason = "lost"
+            return
+        checkpoint.take_last(folder.path, "move")
     reporter.uploader.flush()
     try:
         client.report(job.id, status="moved",
                       **({"logAppend": reporter.pending} if reporter.pending else {}))
         reporter.pending = ""
+    except ClaimLost:
+        reporter.stop_reason = "lost"
     except NotesGraphError:
         # The server moves it anyway once it has waited long enough.
         pass
+
+
+def _send_query_log(client: JobClient, job: Job, reporter: _Reporter) -> None:
+    """Put a research run's query log with its files, however the run ended.
+
+    Before the final report: the server takes no files once the run has
+    ended. One that can't be sent gets a line in the transcript."""
+    def upload(path: str) -> None:
+        Questions(client.url, client.workspace, job.id, client.token or "").upload_artifact(
+            path, timeout=query_log.UPLOAD_TIMEOUT_SECONDS)
+
+    refused = query_log.save(JOB_ROOT / job.id, upload, moved=bool(job.moved_from))
+    if refused:
+        reporter.pending += f"\n  Query log: not sent to the run ({refused}).\n"
+
+
+def _with_left_over(job: Job, reporter: _Reporter, result: str) -> str:
+    """The run's result, with what its loops left open (loop_gate.py) added to
+    it and to the transcript."""
+    for label, what in loop_gate.left_over(JOB_ROOT / job.id, result):
+        reporter.pending += f"\n! {label}: {what}\n"
+        result += f"\n\n{label}: {what}."
+    return result
 
 
 def _run_claimed(client: JobClient, job: Job, config, emit) -> bool:
@@ -2058,48 +2389,67 @@ def _run_claimed(client: JobClient, job: Job, config, emit) -> bool:
         return _run_automation(client, job, config, emit)
     session = tmux_session_name(job.id) if shutil.which("tmux") else None
     emit("claimed", job, session or "")
-    uploader = _CheckpointUploader(client, job.id, JOB_ROOT / job.id)
+    folder = _JobFolder(JOB_ROOT / job.id)
+    uploader = _CheckpointUploader(client, job.id, folder.path)
     reporter = _Reporter(client, job.id, session, uploader)
+    suspended = False
     try:
-        outcome = run_job(job, config, on_tick=reporter,
-                          use_tmux=session is not None, client=client)
-        client.report(job.id, status="done", result=outcome["result"],
-                      steps=outcome["steps"], **outcome.get("usage", {}),
-                      **({"changes": outcome["changes"]} if outcome.get("changes") else {}),
-                      **({"logAppend": reporter.pending} if reporter.pending else {}))
+        try:
+            outcome = run_job(job, config, on_tick=reporter,
+                              use_tmux=session is not None, client=client, folder=folder)
+        except RunSuspended:
+            suspended = True
+            raise
+        finally:
+            # Suspended: it goes on, and sends the whole log when it ends.
+            # Lost: the folder and the run's files are another runner's by now.
+            if not suspended and reporter.stop_reason != "lost" and not folder.taken_over():
+                _send_query_log(client, job, reporter)
+        # The plan would take the verdict and go on: it has to fail here.
+        unbacked = loop_gate.unbacked_pass(JOB_ROOT / job.id, outcome["result"])
+        if unbacked:
+            raise RunFailed(f"the review passed code it did not check: {unbacked}",
+                            outcome.get("usage", {}), outcome.get("changes"))
+        result = _with_left_over(job, reporter, outcome["result"])
+        _report_done(client, job.id, result=result,
+                     steps=outcome["steps"], **outcome.get("usage", {}),
+                     **({"changes": outcome["changes"]} if outcome.get("changes") else {}),
+                     **({"logAppend": reporter.pending} if reporter.pending else {}))
         # Done and reported: nothing will continue it. A failed run keeps its
         # checkpoint, to be continued from.
-        checkpoint.discard(JOB_ROOT / job.id)
+        _discard(folder)
         emit("done", job)
         return True
     except JobCancelled as stopped:
-        if stopped.moving:
+        if stopped.keeps_work:
             # It goes on elsewhere from its checkpoint; the worktree and the
             # checkpoint ref stay, for whatever this run got further than that.
-            _hand_over(client, job, reporter, stopped.reason)
-            emit("moved", job, reporter.moved_to or reporter.move_to or "")
+            _hand_over(client, job, reporter, stopped.reason, folder)
+            if "lost" in (stopped.reason, reporter.stop_reason):
+                emit("lost", job)
+            else:
+                emit("moved", job, reporter.moved_to or reporter.move_to or "")
         else:
             # Stopped on purpose: nothing will continue it.
-            checkpoint.discard(JOB_ROOT / job.id)
+            _discard(folder)
             emit("cancelled", job)
+    except ClaimLost:
+        # The run ended, but another runner has the job: that one reports it.
+        emit("lost", job)
     except RunSuspended as waiting:
         # So it can go on elsewhere, should this device be gone by then.
         uploader.flush()
         waiting.pending = reporter.pending
         raise
     except Exception as e:
-        # The checkpoint job_exec took as it failed, so Continue elsewhere
-        # starts from the latest; the server takes none once the job ended.
-        uploader.flush()
-        try:
-            client.report(job.id, status="error", error=str(e)[:2000],
-                          **(e.usage if isinstance(e, RunFailed) else {}),
-                          **({"changes": e.changes}
-                             if isinstance(e, RunFailed) and e.changes else {}),
-                          **({"logAppend": reporter.pending} if reporter.pending else {}))
-        except NotesGraphError:
-            pass
-        emit("failed", job, str(e))
+        if reporter.stop_reason != "lost":
+            # The checkpoint job_exec took as it failed, so Continue elsewhere
+            # starts from the latest; the server takes none once the job ended.
+            uploader.flush()
+        _report_failure(client, job, reporter, e, emit,
+                        **(e.usage if isinstance(e, RunFailed) else {}),
+                        **({"changes": e.changes}
+                           if isinstance(e, RunFailed) and e.changes else {}))
     return False
 
 
@@ -2114,16 +2464,23 @@ SWEEP_SECONDS = 600
 def _give_back(client: JobClient, job: Job, waiting: RunSuspended,
                pause: float = DEFAULT_POLL_SECONDS) -> str:
     """Tell the server the run is suspended; returns where that leaves the
-    job: "suspended", or its status if it was answered or ended meanwhile.
+    job: "suspended", "lost" when another runner has it by now, or its status
+    if it was answered or ended meanwhile. A report goes first, also with no
+    transcript left to send: it carries the claim, which /suspend does not,
+    and renews the lease for as long as the tries take.
     With the server out of reach it counts as suspended: the lease lapses, the
     job is claimed again, and the run goes on or is given back then."""
+    reported = False
     for attempt in range(1, GIVE_BACK_TRIES + 1):
         try:
-            if waiting.pending:
-                client.report(job.id, status="running", logAppend=waiting.pending)
-                waiting.pending = ""
+            if not reported:
+                client.report(job.id, status="running",
+                              **({"logAppend": waiting.pending} if waiting.pending else {}))
+                waiting.pending, reported = "", True
             reply = client.suspend(job.id, waiting.question_id)
             return "suspended" if reply.get("suspended") else str(reply.get("jobStatus") or "suspended")
+        except ClaimLost:
+            return "lost"
         except NotesGraphError:
             if attempt < GIVE_BACK_TRIES:
                 time.sleep(pause * attempt)
@@ -2198,6 +2555,9 @@ def serve(client: JobClient, device_key: str, runner_id: Optional[str] = None,
                     status = _give_back(client, job, waiting, poll_seconds)
                 if status in ("suspended", "queued"):
                     emit("suspended", job)
+                    return
+                if status == "lost":
+                    emit("lost", job)
                     return
                 if status != "running":
                     # Stopped, or moved, just as it was suspended.
@@ -2278,7 +2638,8 @@ def serve(client: JobClient, device_key: str, runner_id: Optional[str] = None,
             if not duplicate:
                 live.add(job.id)
         if duplicate:
-            # The copy already running keeps reporting, which renews the lease.
+            # The copy already running keeps reporting, now with the new claim
+            # (see JobClient.claim), which renews the lease.
             release()
             emit("error", f"{job.id[:8]} was claimed again while running here; left running")
             continue

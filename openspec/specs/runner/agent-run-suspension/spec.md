@@ -76,7 +76,7 @@ A suspended run SHALL leave `suspended.json` in the job's folder, readable by th
 
 ### Requirement: A suspended run gives its slot up and the job back
 
-The runner SHALL free the run's slot, send the transcript not yet sent, and call `POST /api/registry/workspaces/<workspace>/jobs/<job id>/suspend` with `{questionId}`, trying 5 times with a longer pause each time. When all fail it SHALL count the run as suspended, and the job is claimed again once its lease lapses. `wf agent serve` SHALL print that the agent waits for an answer and its slot is free.
+The runner SHALL free the run's slot, send the transcript not yet sent, and call `POST /api/registry/workspaces/<workspace>/jobs/<job id>/suspend` with `{questionId}`, trying 5 times with a longer pause each time. When all tries fail it SHALL count the run as suspended, and the job is claimed again once its lease lapses. `wf agent serve` SHALL print that the agent waits for an answer and its slot is free.
 
 #### Scenario: another job takes the slot
 
@@ -87,6 +87,38 @@ The runner SHALL free the run's slot, send the transcript not yet sent, and call
 
 - **WHEN** the first two calls fail and the third succeeds
 - **THEN** the transcript's rest was sent once and the run is suspended
+
+### Requirement: A report goes before the job is given back
+
+Before its first `suspend` call the runner SHALL send a report, also with no transcript left to send: the report carries the job's claim, and the call does not.
+
+#### Scenario: nothing left to send
+
+- **WHEN** a run whose whole transcript was sent is suspended
+- **THEN** a report with status `running` is sent, and then `suspend` is called
+
+### Requirement: A suspended research run's query log waits for its end
+
+A `research` run's query log SHALL NOT be sent when the run is suspended, and SHALL be sent when it ends.
+
+#### Scenario: suspended once
+
+- **WHEN** a research run is suspended, goes on and finishes
+- **THEN** its query log is sent once, at the end
+
+### Requirement: A run whose claim is lost is not suspended or cleaned up
+
+When the report before the call is refused because another runner has the job, the runner SHALL NOT make the call, and SHALL end the run as any run whose claim is lost (see `runner/agent-job-runner`). A run that loses its claim after it went on SHALL keep `resuming.json`, a call allowed and not yet made, and its hold on the worktree. A runner SHALL NOT delete the `suspended.json` of the runner that took its job folder over, nor clean up a run that another runner on the machine has gone on with.
+
+#### Scenario: the claim is lost as the run is suspended
+
+- **WHEN** another runner claims the job just as this one suspends its run
+- **THEN** `suspend` is not called, nothing is cleaned up, and the run is printed as claimed by another runner
+
+#### Scenario: the claim is lost after the answer
+
+- **WHEN** a run that went on with an allowed call loses its claim
+- **THEN** `resuming.json` holds the answer, the call is still allowed once, and the worktree is there
 
 ### Requirement: A run answered or stopped as it is given back is not left suspended
 
@@ -143,6 +175,15 @@ When the person allowed the permission the run waited on, the first message SHAL
 
 - **WHEN** the person denied it
 - **THEN** nothing is let through
+
+### Requirement: An approval given while suspended opens the profile's gates
+
+The person's answer to an `ask_user` question the run was suspended on SHALL count for the profile's `gates` as one given while the run waits does (see `safety/approval-gates`). An answer to a question put to another agent, a permission or a push approval SHALL NOT.
+
+#### Scenario: approved while suspended
+
+- **WHEN** a tool waits for "Approve" and the person answers "Approve" while the run is suspended
+- **THEN** the resumed run may call the tool without asking again
 
 ### Requirement: Steps, spend and changes count from before the suspension
 

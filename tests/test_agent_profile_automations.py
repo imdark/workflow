@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from workflow.deploy import agent_mcp, automation_mcp, job_exec, profile_automation as pa
+from workflow.deploy import agent_mcp, automation_mcp, job_exec, loop_gate, profile_automation as pa
 from workflow.deploy.jobs import (Job, JobClient, claude_code_argv, is_profiled_claude_job,
                                   prepare_automation)
 
@@ -642,6 +642,25 @@ def test_handed_over_cwd_reaches_the_tools(tmp_path):
     (tmp_path / "cmd.json").write_text(json.dumps(spec))
     assert job_exec.run(tmp_path, out=open(os.devnull, "w")) == 0
     assert json.loads((tmp_path / "result.json").read_text())["result"] == str(handed)
+
+
+@pytest.mark.parametrize("handed, checkout", [("../elsewhere", "elsewhere"), ("job/work/sub", "job/work")])
+def test_edits_count_in_the_directory_setup_handed_over(tmp_path, handed, checkout):
+    job_dir, handed = tmp_path / "job", (tmp_path / "x" / handed if handed[0] == "." else tmp_path / handed)
+    (job_dir / "work").mkdir(parents=True)
+    (tmp_path / "x").mkdir()
+    handed = handed.resolve()
+    _cmd(job_dir, {
+        "setup": [{"name": "prepare",
+                   "run": f"mkdir -p {handed} && echo '{{\"cwd\": \"{handed}\"}}' > {{job_dir}}/automation.json"}],
+        "teardown": [], "values": {"job_dir": str(job_dir)}, "env": pa.shell_env("job-1", job_dir),
+    })
+    loop_gate.start(job_dir, job_dir / "work")
+    assert job_exec.run(job_dir, out=open(os.devnull, "w")) == 0
+    edited = tmp_path / checkout / "a.py"
+    loop_gate.record(job_dir, {"hook_event_name": "PostToolUse", "tool_name": "Edit",
+                               "tool_input": {"file_path": str(edited)}})
+    assert "you edited a.py" in loop_gate.sent_back(job_dir, {"last_assistant_message": "Done."})
 
 
 def test_a_resumed_run_skips_setup(tmp_path):

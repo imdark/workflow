@@ -15,6 +15,9 @@ and one returns at once:
     set_title  name the run in NotesGraph's run lists, which otherwise show
                the text of the block it started from
 
+A research run also has query_log, which lists what it searched and fetched
+so far and closes the gaps in it (see query_log.py).
+
 While a tool is blocked it keeps a `waiting-<question id>` file in the job
 directory, so the runner can stop counting that time against the job's
 time limit, and can suspend a run that has waited too long (see suspend).
@@ -26,7 +29,8 @@ notification pane (ask_notifier.swift, built on first use); without swiftc
 it falls back to a plain notification.
 
 Configured by environment, set by the runner: NG_URL, NG_WORKSPACE, NG_JOB,
-NG_TOKEN and NG_JOB_DIR. Speaks newline-delimited JSON-RPC on stdio; stdout
+NG_TOKEN and NG_JOB_DIR, and NG_QUERY_LOG for a research run ("moved" when
+it began on another device). Speaks newline-delimited JSON-RPC on stdio; stdout
 is the protocol, so nothing else may be printed there.
 """
 
@@ -47,6 +51,8 @@ import urllib.request
 from pathlib import Path
 from typing import Callable, Optional
 
+from workflow.deploy import query_log
+from workflow.deploy.approval_gate import record_answer
 from workflow.deploy.suspend import take_granted, write_owner_only
 from workflow.net import NETWORK_ERRORS
 
@@ -228,6 +234,36 @@ TOOLS = [
         },
     },
 ]
+# Only for a research run: the others have no log.
+QUERY_LOG_TOOL = {
+    "name": "query_log",
+    "description": (
+        "Every search and fetch this run has made so far, helper agents' "
+        "included: the source, the query or URL, and how many hits came back "
+        "or why it failed. The ones that found nothing or failed come first. "
+        "Recorded as they happen, so read it before you write the gap ledger "
+        "and build the ledger from it. A lookup that got nothing stays an open "
+        "gap until a later one of the same query or URL works, or you name the "
+        "later lookup that answered it in `closed`."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "closed": {
+                "type": "array",
+                "description": (
+                    "Gaps answered since: the number of the lookup that got "
+                    "nothing, and of the later one that answered it."
+                ),
+                "items": {
+                    "type": "object",
+                    "properties": {"gap": {"type": "integer"}, "by": {"type": "integer"}},
+                    "required": ["gap", "by"],
+                },
+            },
+        },
+    },
+}
 
 
 class JobCancelled(Exception):
@@ -385,11 +421,12 @@ class Questions:
     def __init__(self, url: str, workspace: str, job: str, token: str,
                  job_dir: Optional[Path] = None, poll_seconds: float = POLL_SECONDS,
                  notify_after: float = NOTIFY_AFTER_SECONDS,
-                 retry_for: float = RETRY_FOR_SECONDS):
+                 retry_for: float = RETRY_FOR_SECONDS, query_log: str = ""):
         self.job_url = f"{url.rstrip('/')}/api/registry/workspaces/{workspace}/jobs/{job}"
         self.base = f"{self.job_url}/questions"
         self.token, self.job_dir, self.poll_seconds = token, job_dir, poll_seconds
         self.notify_after, self.retry_for = notify_after, retry_for
+        self.query_log = query_log  # NG_QUERY_LOG; "" for a run without one
         self.title = ""  # the run's name once set_title has given it one
 
     def _request(self, method: str, url: str, payload: Optional[dict] = None,
@@ -433,7 +470,13 @@ class Questions:
         self.title = self._request("POST", f"{self.job_url}/title", {"title": title})["job"]["title"]
         return self.title
 
-    def upload_artifact(self, path: str, name: Optional[str] = None) -> dict:
+    def log_decision(self, decision: str, why: str, evidence: str) -> None:
+        """Add a row to the run's append-only decision log."""
+        self._request("POST", f"{self.job_url}/decisions",
+                      {"decision": decision, "why": why, "evidence": evidence})
+
+    def upload_artifact(self, path: str, name: Optional[str] = None,
+                        timeout: float = 600) -> dict:
         """Upload a file the run made to the job's artifacts; returns the
         artifact the server recorded ({id, key, name, mime, size, url, ...}).
 
@@ -463,7 +506,7 @@ class Questions:
             f"{self.job_url}/artifacts?name={urllib.parse.quote(shown)}",
             file.read_bytes(),
             {"Authorization": f"Bearer {self.token}", "Content-Type": "application/octet-stream"},
-            timeout=600)
+            timeout=timeout)
         if status >= 400:
             raise UploadRefused(status, error_message(body))
         return json.loads(body.decode("utf-8") or "{}")["artifact"]
@@ -478,7 +521,8 @@ class Questions:
         aborts a tool call that sends nothing for a few minutes, and a
         person can take hours to answer. `waiting` is what else the run needs
         to act on the answer should it be suspended meanwhile (see suspend):
-        the call waiting for permission, or the approvals a push asks for."""
+        the call waiting for permission, the approvals a push asks for, or
+        whom ask_user put it to."""
         question = self._request("POST", self.base,
                                  {"kind": kind, "text": text, "detail": detail,
                                   "options": options or [],
@@ -583,7 +627,14 @@ def call_tool(questions: Questions, name: str, args: dict,
             attachments = ([str(a).strip() for a in attachments if str(a).strip()][:MAX_ATTACHMENTS]
                            if isinstance(attachments, list) else [])
             answer = questions.ask("question", asked, options=options, attachments=attachments,
-                                   heartbeat=heartbeat)
+                                   heartbeat=heartbeat,
+                                   waiting={"to": args["to"]} if args.get("to") else None)
+            # What the profile's gates wait for (approval_gate.py).
+            try:
+                record_answer(questions.job_dir, answer.get("answer"), args.get("to"))
+            except OSError as e:
+                # The agent still gets the answer; the gated tools stay refused.
+                print(f"Could not record the answer for the approval gate: {e}", file=sys.stderr)
             return with_steers(answer.get("answer") or "")
 
         if name == "upload_artifact":
@@ -620,6 +671,15 @@ def call_tool(questions: Questions, name: str, args: dict,
                 # text, which is no reason to stop the task.
                 return text(f"Could not rename the run ({e.code}); carry on.", error=True)
             return with_steers(f"Run renamed to: {kept}")
+
+        if name == "query_log" and questions.query_log and questions.job_dir:
+            refused = query_log.close(questions.job_dir, args.get("closed"))
+            listed = "\n".join(f"- {why}" for why in refused)
+            return with_steers(
+                (f"Not closed:\n{listed}\n\n" if refused else "")
+                + query_log.render(query_log.read(questions.job_dir),
+                                   moved=questions.query_log == "moved",
+                                   closed_gaps=query_log.closed(questions.job_dir)))
 
         if name == "approve":
             tool = str(args.get("tool_name") or "a tool")
@@ -694,7 +754,7 @@ def handle(questions: Questions, message: dict,
             "serverInfo": {"name": "notesgraph-run", "version": "1"},
         }
     elif method == "tools/list":
-        result = {"tools": TOOLS}
+        result = {"tools": [*TOOLS, *([QUERY_LOG_TOOL] if questions.query_log else [])]}
     elif method == "tools/call":
         params = message.get("params") or {}
         result = call_tool(questions, params.get("name", ""), params.get("arguments") or {},
@@ -710,7 +770,8 @@ def handle(questions: Questions, message: dict,
 def main() -> None:
     env = os.environ
     questions = Questions(env["NG_URL"], env["NG_WORKSPACE"], env["NG_JOB"],
-                          env["NG_TOKEN"], Path(env["NG_JOB_DIR"]) if env.get("NG_JOB_DIR") else None)
+                          env["NG_TOKEN"], Path(env["NG_JOB_DIR"]) if env.get("NG_JOB_DIR") else None,
+                          query_log=env.get("NG_QUERY_LOG", ""))
     lock = threading.Lock()
 
     def send(message: dict) -> None:

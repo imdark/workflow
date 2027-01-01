@@ -103,6 +103,86 @@ When a claim returns a job that this runner is still running (its lease lapsed a
 - **WHEN** the queue returns `j1`, then `j1` again while it runs, then `j2`
 - **THEN** `j1` is started once and `j2` once
 
+### Requirement: Every report carries the claim the runner holds
+
+When a claim's answer gives the job a `claimSeq`, the runner SHALL send it as `claim` with every report on that job, of kind `automation` too, whatever its status. When the same runner is given the job again while it runs, the running copy SHALL report with the new `claimSeq`. An answer without `claimSeq`, from an older server, SHALL leave `claim` out.
+
+#### Scenario: a claimed job
+
+- **WHEN** a claim is answered with `claimSeq` 7 and the run writes text twice and finishes
+- **THEN** the two `running` reports and the `done` report each carry `claim` 7
+
+#### Scenario: the job is given to its own runner again
+
+- **WHEN** the lease lapses during the run and this runner's next claim returns the job with `claimSeq` 2
+- **THEN** the run goes on, and its later reports carry `claim` 2
+
+### Requirement: A run whose claim is lost stops and reports nothing more
+
+When a report that carried a claim is answered 409, the runner SHALL read the job. If `claimedBy` is this runner, it SHALL send the report again with the job's current `claimSeq`. If it is another runner, it SHALL stop the run as a cancel does, send no further report, `error` included, keep the job's worktree and checkpoint, and print "<agent> was claimed by another runner; stopped here, its files stay". If the job cannot be read, the report SHALL count as failed.
+
+#### Scenario: another runner claimed the job
+
+- **WHEN** another runner claims the job during the run and the next report is answered 409
+- **THEN** the agent is stopped, no further report is sent, and the job's worktree and checkpoint are still there
+
+#### Scenario: the last report is refused
+
+- **WHEN** the run finished and its `done` report is answered 409 because another runner has the job
+- **THEN** no `error` report follows and the job does not count as run
+
+#### Scenario: a report overtakes the answer to this runner's own claim
+
+- **WHEN** a report with `claim` 1 is answered 409 and the job is read as claimed by this runner with `claimSeq` 2
+- **THEN** the report is sent again with `claim` 2 and the run goes on
+
+### Requirement: A runner that starts a job ends the attempt still running here
+
+Before it clears a job folder's files, a runner SHALL note itself in the folder's `runner.json`, which also gets the id of the job's process once launched. If the process noted there before is still that job's, the runner SHALL end it with SIGTERM and wait for it to exit, and with SIGKILL once it has written `exit_code` or 60 seconds have passed.
+
+#### Scenario: a second runner takes a job that is still running
+
+- **WHEN** runner A is running a job, its lease lapses, and runner B on the same machine claims the job
+- **THEN** A's agent is gone before B's starts, and B's run finishes and is reported `done`, with tmux and without it
+
+#### Scenario: the noted process id was given to another program
+
+- **WHEN** the process id in `runner.json` now belongs to another program
+- **THEN** that program is not ended
+
+### Requirement: A runner leaves a job folder that was taken over alone
+
+A runner whose job folder another runner has taken over SHALL end its run as one whose claim is lost, also when it was told to cancel or move it. It SHALL launch nothing, stop no session or process of the other run, and leave the folder's files, the worktree, the checkpoint and the repository's AI session mark as they are.
+
+#### Scenario: the first runner notices while the second prepares
+
+- **WHEN** B has written `mcp.json` and not yet launched the job when A learns that its claim is lost
+- **THEN** `mcp.json` is still there and B's run finishes
+
+#### Scenario: a late cancel
+
+- **WHEN** A reads an answer that says the job is cancelled, moved or to be moved after B has started it
+- **THEN** B's run goes on, and its token file and checkpoint stay
+
+#### Scenario: the first runner's setup outlasts its lease
+
+- **WHEN** B starts the job while A is still preparing it
+- **THEN** A launches nothing
+
+### Requirement: A finished run's report is tried again
+
+When the `done` report of a finished run, of kind `automation` too, gets no answer or a server error (5xx), the runner SHALL send it again after 2, 5, 15 and 30 seconds. So SHALL it when the report is refused for its claim and the job cannot be read. If the last try fails too, or the server refuses the report with another error, the runner SHALL report the job as `error` with the reason.
+
+#### Scenario: one failed read
+
+- **WHEN** the `done` report is answered 409, reading the job fails once, and the job is still this runner's
+- **THEN** the job is reported `done` at the second try, and never `error`
+
+#### Scenario: the server stays away
+
+- **WHEN** every try fails
+- **THEN** `done` was sent 5 times, and then one `error` report
+
 ### Requirement: Each job has its own folder
 
 A job SHALL keep its files in `~/.wf/agent-jobs/<job id>/`: `cmd.json` (what to run, readable by the owner only), `log.txt` (the transcript), `result.json`, and `exit_code`, written last and by rename, whose presence means the run is over. A new attempt at the same job SHALL first delete `log.txt`, `result.json`, `exit_code`, `stopped` and every `waiting-*` file. `mcp.json`, which holds the NotesGraph token, SHALL be mode 0600 and SHALL be deleted when the run ends.
@@ -436,12 +516,12 @@ The run's settings SHALL hold a `SubagentStart` hook that hands each subagent, f
 
 ### Requirement: The run's settings carry its hooks
 
-The `--settings` value SHALL hold hooks for `PostToolUse` and `Stop` (steering, 30 seconds), `PreToolUse` (a fetch guard on `WebFetch`, the push guard on `Bash` and, for a plan step, a path guard), `SubagentStart` and `SessionStart`, and deny rules for files that hold secrets. It SHALL NOT hold the NotesGraph token: hooks read the connection from `mcp.json`.
+The `--settings` value SHALL hold hooks for `PostToolUse` and `PostToolUseFailure` (30 seconds) and `Stop` (60 seconds) for steering and the run's loops, `PreToolUse` (a fetch guard on `WebFetch`, the push guard on `Bash`, a path guard for a plan step, and the approval gate of `safety/approval-gates` for a profile with `gates`), `SubagentStart` and `SessionStart`, and deny rules for files that hold secrets. It SHALL NOT hold the NotesGraph token: hooks read the connection from `mcp.json`.
 
 #### Scenario: the hooks of a run
 
 - **WHEN** the command is built for a claude-code job
-- **THEN** the settings' hooks are exactly `PostToolUse`, `Stop`, `PreToolUse`, `SubagentStart` and `SessionStart`, the `PostToolUse` command names `workflow.deploy.steer_hook` and `mcp.json`, and the settings do not contain "Bearer"
+- **THEN** the settings' hooks are exactly `PostToolUse`, `PostToolUseFailure`, `Stop`, `PreToolUse`, `SubagentStart` and `SessionStart`, the `PostToolUse` command names `workflow.deploy.steer_hook` and `mcp.json`, and the settings do not contain "Bearer"
 
 ### Requirement: The runner says which job it took and where to watch it
 

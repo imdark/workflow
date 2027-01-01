@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 
-from workflow.deploy import agent_mcp, checkpoint, job_exec, jobs, push_guard, suspend
+from workflow.deploy import agent_mcp, approval_gate, checkpoint, job_exec, jobs, push_guard, suspend
 from workflow.deploy.jobs import Job, JobCancelled, JobClient, RunSuspended, run_job, serve
 from workflow.deploy.registry.notesgraph import NotesGraphError
 
@@ -264,7 +264,29 @@ def test_an_approved_push_is_added_to_what_was_approved_before(tmp_path):
     (QUESTION, {"answer": "yes", "allowed": True})])
 def test_nothing_is_let_through_that_was_not_allowed(tmp_path, question, answer):
     jobs._let_through(tmp_path, {"question": question}, answer)
-    assert list(tmp_path.iterdir()) == []
+    assert not (tmp_path / suspend.GRANTED_FILE).exists()
+    assert not (tmp_path / push_guard.APPROVED_FILE).exists()
+
+
+GATES = [{"tool": "mcp__automation__render", "answer": "Approve"}]
+
+
+@pytest.mark.parametrize("question, opens", [
+    (QUESTION, True), ({**QUESTION, "to": "user"}, True),
+    # Another agent's answer is not the person's approval.
+    ({**QUESTION, "to": "critic"}, False),
+    (PERMISSION, False), (PUSH, False)])
+def test_an_approval_given_meanwhile_opens_the_profiles_gate(tmp_path, question, opens):
+    jobs._let_through(tmp_path, {"question": question}, {"answer": "Approve"})
+    assert (approval_gate.refusal(GATES[0]["tool"], GATES, tmp_path) is None) == opens
+
+
+def test_ask_user_leaves_whom_it_asked_for_the_gate(tmp_path, monkeypatch):
+    questions, seen = agent_mcp.Questions("http://ng", "ws", "job1", "t", job_dir=tmp_path), []
+    monkeypatch.setattr(questions, "ask", lambda *a, **kw: seen.append(kw["waiting"]) or {"answer": "x"})
+    for to in ({}, {"to": "critic"}):
+        agent_mcp.call_tool(questions, "ask_user", {"question": "Go?", **to})
+    assert seen == [None, {"to": "critic"}]
 
 
 # --- what it spent ------------------------------------------------------------------
@@ -717,6 +739,61 @@ def test_giving_back_sends_the_rest_of_the_transcript_and_keeps_trying():
     assert server.calls == [("report", {"status": "running", "logAppend": "last words"})]
 
 
+def test_giving_back_reports_first_even_with_nothing_left_to_send():
+    # The report is what carries the claim.
+    server = Server()
+    jobs._give_back(server, Job.from_payload(job_payload()), RunSuspended("q1"), pause=0)
+    assert server.calls == [("report", {"status": "running"}), ("suspend", "q1")]
+
+
+def test_a_run_lost_to_another_runner_keeps_what_it_goes_on_with(device, tmp_path):
+    run, job_dir, _ = device
+    (job_dir / "question").write_text(json.dumps(PERMISSION))
+    suspended_once(run)
+
+    def lost(text):
+        return True
+    lost.stop_reason = "lost"
+    with pytest.raises(JobCancelled):
+        run(Server({"answeredAt": "now", "allowed": True}), on_tick=lost)
+    assert suspend.read_resuming(job_dir)["answer"]["allowed"]
+    assert (job_dir / suspend.GRANTED_FILE).exists()
+    assert list(job_dir.glob(f"{jobs.IN_USE}*")) and (job_dir / "repo").exists()
+    assert not (job_dir / "mcp.json").exists()
+
+
+def test_a_runner_leaves_the_suspension_of_the_one_that_took_over(device, monkeypatch):
+    run, job_dir, _ = device
+    theirs = {"version": suspend.VERSION, "attempt": "theirs", "question": QUESTION}
+
+    def launch(job_dir, session):
+        jobs._write_runner(job_dir, {"token": "another runner's"})
+        suspend.write_owner_only(job_dir / suspend.SUSPENDED_FILE, theirs)
+    monkeypatch.setattr(jobs, "_launch", launch)
+    with pytest.raises(JobCancelled) as stopped:
+        run(Server())
+    assert stopped.value.reason == "lost"
+    assert suspend.read_suspended(job_dir) == theirs
+
+
+def test_the_query_log_waits_for_the_end_of_a_suspended_run(tmp_path, monkeypatch):
+    monkeypatch.setattr(jobs, "JOB_ROOT", tmp_path)
+    sent, goes = [], []
+    monkeypatch.setattr(jobs, "_send_query_log", lambda client, job, reporter: sent.append(len(goes)))
+
+    def run(job, cfg=None, **kw):
+        goes.append(job.id)
+        if len(goes) == 1:
+            raise RunSuspended("q1")
+        return {"result": "ok", "steps": 1, "session": None}
+    monkeypatch.setattr(jobs, "run_job", run)
+    job = Job.from_payload(job_payload())
+    with pytest.raises(RunSuspended):
+        jobs._run_claimed(Server(), job, {}, lambda *a: None)
+    assert jobs._run_claimed(Server(), job, {}, lambda *a: None)
+    assert sent == [2]
+
+
 # --- runs that never go on ---------------------------------------------------------------
 
 def leave_suspended(root, job_id, workspace="ws"):
@@ -738,6 +815,19 @@ def test_stopped_runs_are_swept_and_the_rest_left(tmp_path, monkeypatch):
     assert jobs.sweep_suspended(server, lambda job_id: job_id == "here") == 1
     assert {n for n, d in left.items() if suspend.read_suspended(d)} == {
         "waits", "answered", "here", "other"}
+
+
+def test_a_run_another_runner_went_on_with_is_not_swept(tmp_path, monkeypatch):
+    monkeypatch.setattr(jobs, "JOB_ROOT", tmp_path)
+    job_dir, server = leave_suspended(tmp_path, "job1"), Server()
+    saved = suspend.read_suspended(job_dir)
+
+    def get_job(job_id):
+        suspend.go_on(job_dir, saved, {}, [])  # by the other runner, just now
+        return {"status": "cancelled"}
+    server.get_job = get_job
+    assert jobs.sweep_suspended(server, lambda job_id: False) == 0
+    assert suspend.read_resuming(job_dir)
 
 
 # --- a worktree several runs use -----------------------------------------------------------

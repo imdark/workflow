@@ -257,7 +257,7 @@ After `ask_user`, `upload_artifact` or `set_title` succeeds, the server SHALL po
 
 ### Requirement: Instructions reach the model after each tool call and at the stop
 
-The hook `python -m workflow.deploy.steer_hook <job folder>/mcp.json` SHALL read the run's connection from the `run` server's environment in that file, take the waiting instructions, and print hook JSON on stdout. For `PostToolUse` (also when the event is not named) it SHALL print them as `hookSpecificOutput.additionalContext`. For `Stop` it SHALL print `{"decision": "block", "reason": <them>}`, which sends the agent back to work. With nothing to say it SHALL print nothing.
+The hook `python -m workflow.deploy.steer_hook <job folder>/mcp.json` SHALL read the run's connection from the `run` server's environment in that file, take the waiting instructions, and print hook JSON on stdout. For `PostToolUse` (also when the event is not named) it SHALL print them as `hookSpecificOutput.additionalContext`. For `Stop` it SHALL print `{"decision": "block", "reason": <them>}`, which sends the agent back to work. Otherwise it SHALL print nothing.
 
 #### Scenario: two instructions after a tool call
 
@@ -271,7 +271,7 @@ The hook `python -m workflow.deploy.steer_hook <job folder>/mcp.json` SHALL read
 
 #### Scenario: nothing was sent
 
-- **WHEN** either event fires and no instruction waits
+- **WHEN** either event fires, no instruction waits and the run has nothing open
 - **THEN** nothing is printed
 
 ### Requirement: The steering hook never fails the run

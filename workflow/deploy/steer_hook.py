@@ -9,6 +9,9 @@ context alongside the tool's result, and one sent as the agent wraps up
 (Stop) sends it back to work. The server hands each instruction out once and
 writes it into the run's transcript as it does. After a tool call the run is
 also told when it repeats itself or its context is nearly full (run_watch).
+A run that stops with a failing check or an unanswered search is sent back
+too, up to three times (loop_gate); for that, every tool call is noted,
+failed ones (PostToolUseFailure) as well.
 
 Connection details come from the run's own MCP config, the `run` server's
 environment, so the token is in one owner-only file rather than on a
@@ -20,9 +23,9 @@ a hook that errors would put noise in front of the model for no gain.
 import json
 import sys
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
-from workflow.deploy import run_watch
+from workflow.deploy import loop_gate, run_watch
 from workflow.deploy.agent_mcp import Questions, steer_note
 
 
@@ -44,6 +47,15 @@ def hook_output(event: str, note: str) -> Optional[dict]:
     return {"hookSpecificOutput": {"hookEventName": event, "additionalContext": note}}
 
 
+def _gate(step: Callable, job_dir: Path, hook_input: dict) -> str:
+    """One step of the loop gate; "" when it can't be taken."""
+    try:
+        return step(job_dir, hook_input) or ""
+    except Exception as e:
+        print(f"loop gate: {type(e).__name__}: {e}", file=sys.stderr)
+        return ""
+
+
 def main(argv: Optional[list] = None, stdin=None, stdout=None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     stdin, stdout = stdin or sys.stdin, stdout or sys.stdout
@@ -57,11 +69,20 @@ def main(argv: Optional[list] = None, stdin=None, stdout=None) -> int:
     if not isinstance(hook_input, dict):
         hook_input = {}
     event = str(hook_input.get("hook_event_name") or "PostToolUse")
+    job_dir = mcp_config.parent
+    if event != "Stop":
+        # Before NotesGraph is asked: a hook killed while waiting has it noted.
+        _gate(loop_gate.record, job_dir, hook_input)
+    if event == "PostToolUseFailure":
+        return 0
     questions = questions_for(mcp_config)
     told = [steer_note(questions.take_steers()) if questions else ""]
     if event == "PostToolUse":
         # Not on Stop: a warning is no reason to send it back to work.
-        told.append(run_watch.notes(hook_input, mcp_config.parent))
+        told.append(run_watch.notes(hook_input, job_dir))
+    elif event == "Stop" and not told[0]:
+        # The person's message goes first; the next stop is judged again.
+        told.append(_gate(loop_gate.sent_back, job_dir, hook_input))
     output = hook_output(event, "\n\n".join(note for note in told if note))
     if output:
         stdout.write(json.dumps(output))
