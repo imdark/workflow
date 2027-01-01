@@ -35,6 +35,7 @@ from typing import Callable, Optional
 
 from workflow.deploy import approval_gate, automations, checkpoint
 from workflow.deploy.notes import NotesReader
+from workflow.deploy.paid import is_paid
 from workflow.deploy.push_guard import TIMEOUT_SECONDS as PUSH_TIMEOUT_SECONDS
 from workflow.deploy.registry.notesgraph import NotesGraphError, load_token
 from workflow.deploy.repo_config import (repo_instructions, repo_plugin, secret_denies,
@@ -861,12 +862,23 @@ def claude_code_argv(job: Job, prompt: str, job_dir: Path,
     skills, commands and subagents come along (see repo_config).
     """
     mcp_path = job_dir / "mcp.json"
+    # What a server of ours needs to ask the person who started the run. A
+    # question waits as long as they take: Claude Code caps a timeout at
+    # this, and its idle timeout is kept off by the progress the server sends
+    # while a question waits.
+    ask_env = {"NG_URL": client.url, "NG_WORKSPACE": client.workspace,
+               "NG_JOB": job.id, "NG_TOKEN": client.token or "",
+               "NG_JOB_DIR": str(job_dir)}
+    # A tool that costs money asks from inside its own server (see paid.py).
+    asks = any(is_paid(t) for t in ((job.profile or {}).get("automation") or {}).get("tools") or []
+               if isinstance(t, dict))
     automation_mcp = {
         "automation": {
             "type": "stdio",
             "command": sys.executable,
             "args": module_args("workflow.deploy.automation_mcp"),
-            "env": {"NG_AUTOMATION_TOOLS": str(tools_spec)},
+            "env": {"NG_AUTOMATION_TOOLS": str(tools_spec), **(ask_env if asks else {})},
+            **({"timeout": NO_TIMEOUT_MS} if asks else {}),
         },
     } if tools_spec else {}
     from workflow import run_origin
@@ -884,12 +896,7 @@ def claude_code_argv(job: Job, prompt: str, job_dir: Path,
             "type": "stdio",
             "command": sys.executable,
             "args": module_args("workflow.deploy.agent_mcp"),
-            "env": {"NG_URL": client.url, "NG_WORKSPACE": client.workspace,
-                    "NG_JOB": job.id, "NG_TOKEN": client.token or "",
-                    "NG_JOB_DIR": str(job_dir)},
-            # ask_user and approve wait for a person, as long as they take.
-            # Claude Code caps a timeout at this; its idle timeout is kept
-            # off by the progress agent_mcp sends while a question waits.
+            "env": ask_env,
             "timeout": NO_TIMEOUT_MS,
         },
         **automation_mcp,
@@ -922,7 +929,8 @@ def claude_code_argv(job: Job, prompt: str, job_dir: Path,
     scratch_dir(job_dir).mkdir(parents=True, exist_ok=True)
     session_context = "\n\n".join(part for part in (session_context, scratch_note(job_dir)) if part)
     # The automation's tools are the profile owner's own commands: allowed
-    # without asking, like NotesGraph's (the cloud runner does the same).
+    # without asking, like NotesGraph's (the cloud runner does the same). A
+    # paid one asks from inside.
     if tools_spec and "mcp__automation" not in allowed:
         allowed.append("mcp__automation")
     tool_timeout = int(profile.get("toolTimeoutMs") or ASK_TIMEOUT_MS)
