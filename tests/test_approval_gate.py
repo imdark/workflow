@@ -101,6 +101,14 @@ def test_an_approval_lasts_through_a_resume_but_not_a_fresh_start(run, tmp_path)
     assert Run(tmp_path).refusal()
 
 
+def test_an_answer_that_cannot_be_recorded_still_reaches_the_agent(run, tmp_path, capsys):
+    (tmp_path / f"{approval_gate.ANSWERS_FILE}.new").mkdir()  # so writing the record fails
+    result = run.answer("Approve")
+    assert result == {"content": [{"type": "text", "text": "Approve"}], "isError": False}
+    assert "Could not record the answer" in capsys.readouterr().err
+    assert run.refusal()
+
+
 def test_other_tools_and_profiles_without_gates_have_no_hook(run, tmp_path):
     assert not any(re.fullmatch(h["matcher"], "mcp__automation__transcribe") for h in run.hooks)
     plain = Run(tmp_path, gates=None)

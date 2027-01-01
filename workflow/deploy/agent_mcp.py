@@ -580,7 +580,11 @@ def call_tool(questions: Questions, name: str, args: dict,
             answer = questions.ask("question", asked, options=options, attachments=attachments,
                                    heartbeat=heartbeat)
             # What the profile's gates wait for (approval_gate.py).
-            record_answer(questions.job_dir, answer.get("answer"), args.get("to"))
+            try:
+                record_answer(questions.job_dir, answer.get("answer"), args.get("to"))
+            except OSError as e:
+                # The agent still gets the answer; the gated tools stay refused.
+                print(f"Could not record the answer for the approval gate: {e}", file=sys.stderr)
             return with_steers(answer.get("answer") or "")
 
         if name == "upload_artifact":
