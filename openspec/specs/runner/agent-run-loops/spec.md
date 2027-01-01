@@ -224,6 +224,15 @@ For every search and fetch a `research` run makes, its subagents' included, a ho
 - **WHEN** a `claude-code` run ends
 - **THEN** it has no `query-log.jsonl`, and its settings have no hook for one
 
+### Requirement: The log holds no secrets from a URL
+
+Before a row is written, the user and password of every URL in it SHALL be taken out, and the value of every query or fragment parameter whose name ends like a credential's (such as `api_key`, `access_token`, `password` or `X-Amz-Signature`) SHALL be replaced with `REDACTED`. This holds for the query, for why a lookup failed and for its note. A secret elsewhere, such as in a URL's path, is not recognised.
+
+#### Scenario: a key and a password
+
+- **WHEN** the run fetches `https://me:pw@a.com/x?q=film&api_key=sk-1`
+- **THEN** its row names `https://a.com/x?q=film&api_key=REDACTED`
+
 ### Requirement: The agent reads the log and the person gets it as a file
 
 The `run` server SHALL offer a `research` run the `query_log` tool, allowed without asking, which lists the log as tables, what found nothing first, and the numbers still open. When the run ends, well or not, the runner SHALL upload the same text as `query-log.md` to the run's files. A failed upload SHALL be noted in the transcript and SHALL NOT change how the run ended. An empty log is not sent.

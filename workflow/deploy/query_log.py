@@ -39,6 +39,12 @@ SAVED_RESULT = re.compile(
     r"(.+[\\/]tool-results[\\/][^\\/\n]+\.(?:txt|json))\.?$", re.MULTILINE)
 # A download prints nothing when it works.
 TO_FILE = re.compile(r"\bwget\s|\s-\w*[oO]|\s--(output|remote-name)|(?<!2)>")
+# What a URL can hold that opens something: the log leaves this device.
+USERINFO = re.compile(r"(?<=://)[^\s/?#'\"]*@")
+KEY_PARAMETER = re.compile(
+    r"((?<=[?&;#])[^=&#\s'\"?;]*(?:key|key[_-]?id|token|secret|password|passwd|passphrase|pwd|pass"
+    r"|signature|sig|credentials?|auth|authorization|jwt|sid|session[_-]?id)(?:\]|%5D)?=)"
+    r"[^&#\s'\"]+", re.I)
 
 
 def _fields(value: Any) -> dict:
@@ -49,9 +55,16 @@ def _json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
+def _without_secrets(text: str) -> str:
+    """The text with the user and password taken out of its URLs, and the
+    values of parameters named like a key."""
+    return KEY_PARAMETER.sub(r"\1REDACTED", USERINFO.sub("", text))
+
+
 def _one_line(value: Any) -> str:
+    """How any text gets into the log: short, and without the secrets of its URLs."""
     text = value if isinstance(value, str) else "" if value is None else _json(value)
-    line = " ".join(text.split())
+    line = " ".join(_without_secrets(text).split())
     return f"{line[:MAX_TEXT - 1]}…" if len(line) > MAX_TEXT else line
 
 
@@ -188,7 +201,8 @@ def _shell_lookups(args: dict, response: Any, failed: Optional[str] = None) -> l
     command = str(args.get("command") or "")
     if not re.search(r"(^|[\s|;&(])(curl|wget)\s", command):
         return []
-    urls = list(dict.fromkeys(re.findall(r"https?://[^\s'\"|;<>)]+", command)))
+    # Before the URLs are cut out: a password may hold what ends one in a shell.
+    urls = list(dict.fromkeys(re.findall(r"https?://[^\s'\"|;<>)]+", _without_secrets(command))))
     stdout = str(_fields(response).get("stdout") or "")
     # Known only when the command prints the headers, or just the code with -w.
     statuses = re.findall(r"^HTTP/[\d.]+ (\d{3})", stdout, re.MULTILINE)
