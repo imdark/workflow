@@ -18,12 +18,21 @@ Files in <job-dir>:
                      server picked for it,
                  "caffeinate"?: true to keep the Mac awake while it runs,
                      setup and teardown included,
-                 "job"?: {...what the checkpoint manifest names it by}}
+                 "job"?: {...what the checkpoint manifest names it by},
+                 "suspend"?: {"afterMs", "url", "workspace", "attempt"}:
+                     suspend it once a question has waited that long (see
+                     suspend); `attempt` marks what this go leaves,
+                 "before"?: {"steps", "costUsd", "tokens", "changes"} from
+                     before it was suspended, added to what this go does,
+                 "restarted"?: true when the go after the suspension was
+                     itself cut off, and this is another}
     log.txt      the transcript, appended as the run goes
     result.json  {"result": str, "steps": int, "error": str|null,
                   "costUsd": float|null, "tokens": int|null,
                   "changes"?: what the run changed (see run_changes)}
     exit_code    written last; its presence means the run is over
+    suspended.json  written last instead of exit_code by a run that was
+                 suspended: the question it waits on, and "before" above
 
 and base.json, session.json and checkpoint/, which say where the run started
 and carry it if it has to start again (see checkpoint).
@@ -44,13 +53,15 @@ from workflow.deploy.api_key import (
 from workflow.deploy.profile_automation import (SECRET_ENV, TOOLS_FILE, handed_over,
                                                 kill_running, retarget_tools, run_steps,
                                                 write_private)
-from workflow.deploy import loop_gate, plan_work, push_guard
+from workflow.deploy import loop_gate, plan_work, push_guard, suspend
 from workflow.deploy.run_changes import ChangeRecorder, git_changes
 
 # How long a finished session stays open for someone to read. The runner
 # does not wait for this; it reads exit_code.
 LINGER_SECONDS = 600
 TOOL_RESULT_CHARS = 400
+# What this process exits with when the run was suspended.
+SUSPENDED = 75
 
 
 def _short(value, limit: int = 160) -> str:
@@ -77,16 +88,23 @@ class Narrator:
     a ↳ and do not count as the run's own turns. Claude can emit more than
     one `result` -- the main turn ends, background agents report back, and
     it carries on -- so the outcome is the last one, said once by `finish`.
+
+    `before` is what the run had done when it was suspended, if it was: its
+    steps and spend count on from there.
     """
 
-    def __init__(self, out: TextIO, log: TextIO, cwd: Optional[str] = None):
+    def __init__(self, out: TextIO, log: TextIO, cwd: Optional[str] = None,
+                 before: Optional[dict] = None):
         self.out, self.log = out, log
         self.recorder = ChangeRecorder(cwd)
         self.result: Optional[str] = None
         self.error: Optional[str] = None
-        self.steps = 0
-        self.cost: Optional[float] = None
-        self.tokens: Optional[int] = None
+        self.before = before or {}
+        # What of `before` the resumed session counts itself (see `counted`).
+        self.base: dict = {}
+        self.steps = int(self.before.get("steps") or 0)
+        self.cost: Optional[float] = self.before.get("costUsd")
+        self.tokens: Optional[int] = self.before.get("tokens")
         # Claude's session id, from its first init: what a resume needs.
         self.session_id: Optional[str] = None
         self.started = False
@@ -106,6 +124,19 @@ class Narrator:
         except (OSError, ValueError):
             # The terminal went (tmux kill-session): the log is still kept.
             self.out = None
+
+    def counted(self, spent: Optional[dict]) -> None:
+        """What a resumed session says it has spent before doing anything. A
+        killed one starts again from nothing; whatever it does still count
+        is in `before` already."""
+        self.base = spent or {}
+
+    def spend(self, cost=None, tokens=None) -> None:
+        """The session's totals so far, on top of what came before."""
+        if isinstance(cost, (int, float)):
+            self.cost = (self.before.get("costUsd") or 0) + cost - (self.base.get("costUsd") or 0)
+        if tokens is not None:
+            self.tokens = (self.before.get("tokens") or 0) + tokens - (self.base.get("tokens") or 0)
 
     def feed(self, line: str) -> None:
         stripped = line.strip()
@@ -135,7 +166,7 @@ class Narrator:
             if isinstance(event.get("session_id"), str):
                 self.session_id = event["session_id"]
             model = event.get("model") or "?"
-            self.say(f"▶ started · model {model} · {event.get('cwd', '')}")
+            self.say(f"▶ {'going on' if self.before else 'started'} · model {model} · {event.get('cwd', '')}")
         elif kind == "assistant":
             if not sub:
                 self.steps += 1
@@ -159,16 +190,10 @@ class Narrator:
                     mark = "✗" if part.get("is_error") else "←"
                     self.say(f"  {mark} {_short(text, TOOL_RESULT_CHARS)}", sub)
         elif kind == "result" and not sub:
-            self.steps = int(event.get("num_turns") or self.steps)
-            cost = event.get("total_cost_usd")
-            self.cost = cost if isinstance(cost, (int, float)) else self.cost
+            if event.get("num_turns"):
+                self.steps = int(self.before.get("steps") or 0) + int(event["num_turns"])
             # modelUsage covers subagents too; `usage` is the main loop only.
-            usage = [u for u in (event.get("modelUsage") or {}).values() if isinstance(u, dict)]
-            if usage:
-                self.tokens = sum(
-                    int(u.get(key) or 0) for u in usage
-                    for key in ("inputTokens", "outputTokens",
-                                "cacheReadInputTokens", "cacheCreationInputTokens"))
+            self.spend(event.get("total_cost_usd"), suspend.tokens_of(event.get("modelUsage")))
             if event.get("is_error") or event.get("subtype") != "success":
                 self.result = None
                 if event.get("subtype") == "error_max_budget_usd":
@@ -324,17 +349,29 @@ def run(job_dir: Path, out: TextIO = sys.stdout) -> int:
         keep_awake(os.getpid())
 
     with open(job_dir / "log.txt", "a", encoding="utf-8") as log:
-        narrator = Narrator(out, log, cwd or os.getcwd())
-        narrator.say(f"$ {argv[0]} … ({spec.get('provider', argv[0])}, job {job_dir.name})")
-        if spec.get("claude") or spec.get("provider") in ("claude-code", "workflow", "research"):
-            narrator.say("  Claude can read and write your notes, and will ask you in "
-                         "NotesGraph when it needs something.")
-        if spec.get("provider") == "research":
-            narrator.say("  Researching with OmniSeek: cross-lingual search, papers, "
-                         "PDFs and media.")
-        if spec.get("route"):
-            narrator.say(spec["route"])
-        if spec.get("resumed") and spec.get("followsUp"):
+        before = spec.get("before") or None
+        # Going on after a suspension is silent; after an interruption it isn't.
+        silent = before and not spec.get("restarted")
+        limit = spec.get("suspend") or {}
+        talk = None
+        narrator = Narrator(out, log, cwd or os.getcwd(), before)
+        if not silent:
+            # Said already by a run that goes on after it was suspended.
+            narrator.say(f"$ {argv[0]} … ({spec.get('provider', argv[0])}, job {job_dir.name})")
+            if spec.get("claude") or spec.get("provider") in ("claude-code", "workflow", "research"):
+                narrator.say("  Claude can read and write your notes, and will ask you in "
+                             "NotesGraph when it needs something.")
+            if spec.get("provider") == "research":
+                narrator.say("  Researching with OmniSeek: cross-lingual search, papers, "
+                             "PDFs and media.")
+            if spec.get("route"):
+                narrator.say(spec["route"])
+        if before and not spec.get("resumed"):
+            narrator.say("↻ the session from before the question could not be restored; "
+                         "starting again with the answer")
+        elif silent:
+            pass
+        elif spec.get("resumed") and spec.get("followsUp"):
             narrator.say(f"↻ following up run {spec['followsUp'][:8]}: its session "
                          "resumed, in the worktree it left")
         elif spec.get("followsUp"):
@@ -349,7 +386,8 @@ def run(job_dir: Path, out: TextIO = sys.stdout) -> int:
         if automation.get("setup") and spec.get("resumed"):
             # The interrupted attempt's setup made what it works in; running
             # it again could rebuild it under the session being resumed.
-            narrator.say("⚙ setup skipped: resuming where the last attempt left it")
+            if not silent:
+                narrator.say("⚙ setup skipped: resuming where the last attempt left it")
         elif automation.get("setup"):
             try:
                 _automation_steps(automation, "setup", cwd, narrator.say)
@@ -373,6 +411,8 @@ def run(job_dir: Path, out: TextIO = sys.stdout) -> int:
             cwd = moved or cwd
             Path(cwd).mkdir(parents=True, exist_ok=True)
             narrator.recorder = ChangeRecorder(cwd)
+        if before:
+            narrator.recorder.load(before.get("changes") or {})
         # A plan step's code: its own branch, the earlier steps' work merged.
         # Before the base is taken, so the run's changes are its own alone.
         # Not when resuming: the interrupted attempt already stands there.
@@ -404,16 +444,28 @@ def run(job_dir: Path, out: TextIO = sys.stdout) -> int:
                 raise _Stopped()
             base_env = dict(os.environ)
             while True:
+                if limit:
+                    talk = suspend.ClaudeTalk(job_dir, limit["afterMs"] / 1000)
                 proc = subprocess.Popen(
-                    argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    suspend.streamed_argv(argv) if talk else argv,
+                    stdin=subprocess.PIPE if talk else None,
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                     text=True, bufsize=1, env=agent_env(base_env, extra_env),
                     cwd=cwd,
                 )
+                if talk:
+                    talk.start(proc, argv[-1], narrator.counted if before else None)
                 for line in proc.stdout:
+                    if talk:
+                        talk.feed(line)
                     narrator.feed(line)
                     checkpoints.note_session(narrator.session_id)
                     checkpoints.maybe(narrator)
                 code = proc.wait()
+                if talk:
+                    talk.end()
+                    if talk.question:
+                        break
                 narrator.finish()
                 if not (extra_env.get(API_KEY_ENV) and is_out_of_credit(narrator.error)):
                     break
@@ -439,17 +491,24 @@ def run(job_dir: Path, out: TextIO = sys.stdout) -> int:
             code = 143
         finally:
             stop.armed = False
+            if talk:
+                talk.end()
             # Teardown must not run under an agent still writing there.
             _end_agent(proc)
-            if work and not stop.requested:
+            suspended = bool(talk and talk.question and not stop.requested)
+            if work and not stop.requested and not suspended:
                 _hand_on(work, cwd or os.getcwd(), narrator, code, job_dir)
-            if automation.get("teardown"):
+            if automation.get("teardown") and not suspended:
                 # However the run ended; a failing teardown is said, not fatal.
                 try:
                     _automation_steps(automation, "teardown", cwd, narrator.say)
                 except Exception as e:
                     narrator.say(f"⚙ teardown did not finish: {e or type(e).__name__}")
             _scrub(job_dir)
+
+        if suspended:
+            _leave_suspended(job_dir, limit, talk, narrator, checkpoints)
+            return SUSPENDED
 
         if stop.requested:
             # Stopped, not ended: no exit_code, which would mark the attempt
@@ -489,6 +548,27 @@ def run(job_dir: Path, out: TextIO = sys.stdout) -> int:
     tmp.write_text(str(code))
     os.replace(tmp, job_dir / "exit_code")
     return code
+
+
+def _leave_suspended(job_dir: Path, limit: dict, talk: "suspend.ClaudeTalk",
+                     narrator: Narrator, checkpoints: Checkpointer) -> None:
+    """Leave what the run's next go needs. No teardown has run and nothing is
+    reported ended; suspended.json is written last, so the runner reads the
+    rest whole."""
+    spent = talk.spent_at_end
+    if spent:
+        narrator.spend(spent["costUsd"], spent["tokens"])
+    narrator.steps = int(narrator.before.get("steps") or 0) + len(talk.turns)
+    checkpoints.take(narrator, "suspended")
+    # The kill left them; nothing waits here now.
+    for marker in job_dir.glob("waiting-*"):
+        marker.unlink(missing_ok=True)
+    suspend.write_owner_only(job_dir / suspend.SUSPENDED_FILE, {
+        "version": suspend.VERSION, "url": limit.get("url"), "workspace": limit.get("workspace"),
+        "attempt": limit.get("attempt"),
+        "question": talk.question, "suspendedAt": time.time(),
+        "before": {"steps": narrator.steps, "costUsd": narrator.cost, "tokens": narrator.tokens,
+                   "changes": narrator.recorder.dump()}})
 
 
 def _hand_on(work, cwd: str, narrator, code: int, job_dir: Path) -> None:
@@ -531,8 +611,8 @@ def main() -> None:
     except BaseException as e:
         _record_crash(job_dir, f"the job's process failed: {type(e).__name__}: {e}"[:500])
         raise
-    if code == 143:
-        # Stopped: nobody is left to read the session.
+    if code in (143, SUSPENDED):
+        # Stopped, or to go on later: nobody is left to read the session.
         sys.exit(code)
     if os.environ.get("TMUX"):
         print(f"\n── job finished (exit {code}). This session closes in "

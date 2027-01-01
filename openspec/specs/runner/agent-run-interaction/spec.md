@@ -84,16 +84,16 @@ When the server's answer to the post already has `answeredAt` (the person chose 
 
 ### Requirement: A waiting question leaves a marker in the job folder
 
-While a call waits, the server SHALL keep a file `waiting-<question id>` holding the question's text in `NG_JOB_DIR`, and SHALL delete it when the wait ends, however it ends. When `NG_JOB_DIR` is not set it SHALL keep no such file.
+While a call waits, the server SHALL keep a file `waiting-<question id>` in `NG_JOB_DIR`, readable by the owner only: JSON with the question's `id`, `kind`, `text` and `askedAt` (seconds since 1970), and for a permission `tool` with the call's `name` and `input`. It SHALL delete it when the wait ends. When `NG_JOB_DIR` is not set it SHALL keep no such file.
 
 #### Scenario: the marker comes and goes
 
 - **WHEN** `ask_user` waits on question `q1`
-- **THEN** `waiting-q1` exists in the job folder during the wait and no `waiting-*` file is left after the answer
+- **THEN** `waiting-q1` with `id` `q1` and the question's text exists in the job folder during the wait and no `waiting-*` file is left after the answer
 
 ### Requirement: A question can wait as long as the person takes
 
-A waiting `ask_user` or `approve` SHALL have no time limit of its own. When the call carries a `progressToken`, the server SHALL send `notifications/progress` on it at most once every 20 seconds, with a `progress` that goes up each time and the message "Waiting for the user to answer". Without a token it SHALL send none.
+A waiting `ask_user` or `approve` SHALL have no time limit of its own; a job with `suspendAfterMs` may be suspended meanwhile (see `runner/agent-run-suspension`). When the call carries a `progressToken`, the server SHALL send `notifications/progress` on it at most once every 20 seconds, with a `progress` that goes up each time and the message "Waiting for the user to answer". Without a token it SHALL send none.
 
 #### Scenario: progress while waiting
 

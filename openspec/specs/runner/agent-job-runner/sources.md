@@ -27,6 +27,7 @@
 - `tests/test_blocked_tasks.py`: a job on a blocked item or task.
 - `tests/test_agent_profile_automations.py`: stopping the job's process, a crash, a profile's tools in `mcp.json`, models run on a server profile.
 - `tests/test_agent_checkpoint.py`: `worktree.json` and the worktree a later run gets back.
+- `tests/test_agent_suspend.py`: a worktree that several runs use.
 - `tests/test_worktree_prune.py`: when a task worktree may be removed.
 
 ## Related specs
@@ -35,6 +36,7 @@
 - `runner/agent-rules`: the "Agent rules" note added to the system prompt and to each subagent.
 - `runner/agent-run-loops`: when a run is sent back before it may end, what is added to its result, and a research run's query log.
 - `runner/agent-run-checkpoints`: `base.json`, `session.json`, checkpoints and their upload, resuming an interrupted attempt, follow-up jobs (`continues`), and a run that is moved (`moved`, `moveTo`).
+- `runner/agent-run-suspension`: a run closed while its question waits: `suspendAfterMs`, its slot, and how it goes on.
 - `runner/agent-run-records`: the `changes` a run reports, the loop and context warnings, and `wf agent worktrees`.
 - `runner/agent-service`: `wf agent install`, `--exit-on-update`, the API key a run signs in with and the fall back to the subscription when it is out of credit.
 - `runner/device-automations`: jobs of kind `automation`, and a profile's setup steps, teardown steps and tools, and the connection and timeout its `automation` server gets for a paid tool.
@@ -91,6 +93,7 @@
 
 ## Open questions
 
+- A follow-up that is cut off and never claimed again stays marked as using the worktree of the run it follows (`in-use-by-<job id>` in that run's folder), so that worktree is never removed. Nothing is lost by it. Who clears such marks?
 - Ctrl-C. The help of `wf agent serve` (`workflow/cli_agent.py`) and `docs/CONVERSATION_CAPTURE.md` say a job already running "is left to finish". `serve` in `workflow/deploy/jobs.py` runs jobs on daemon threads and says Ctrl-C ends the runner without waiting. With tmux the job's process does go on in its session, but nothing reports its result, and the job is claimed again when its lease lapses. Which is meant is not written down, so no requirement covers Ctrl-C.
 - `docs/MOBILE_AGENTS.md` ("Devices say what they can run") says the runner reports its providers, MCP servers, repositories and `allow_commands` with each claim. The claim sends only `runnerId`, `leaseSeconds` and `kinds`. Is the report still planned?
 - A comment in `claude_code_argv` says a run's time limit bounds it in place of a turn limit, and `_watch` leaves time spent on an open question out of that limit (tested in `tests/test_agent_claude_code.py`). `wf agent serve` gives a time limit only to command jobs, which cannot ask. Is a time limit for Claude Code jobs meant to be set?

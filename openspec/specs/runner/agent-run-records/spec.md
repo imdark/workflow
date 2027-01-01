@@ -235,7 +235,7 @@ Both warnings SHALL reach the model as added context from the run's `PostToolUse
 
 ### Requirement: A job's worktree stays when removing it would lose work
 
-When a `claude-code` job ends and is not moving to another device, wf SHALL remove its worktree (`repo/` in the job's folder) unless it has uncommitted or untracked changes, or commits on a detached HEAD that no branch holds. Branches the agent made SHALL stay in the repository. When the removed worktree was on a branch, wf SHALL write `{"branch": "<name>"}` to `worktree.json` in the job's folder.
+When a `claude-code` job ends and is not moved or suspended, wf SHALL remove its worktree (`repo/` in the job's folder) unless another run that has not ended uses it, or it has uncommitted or untracked changes, or commits on a detached HEAD that no branch holds. Branches the agent made SHALL stay in the repository. When the removed worktree was on a branch, wf SHALL write `{"branch": "<name>"}` to `worktree.json` in the job's folder.
 
 #### Scenario: the work is on a branch
 

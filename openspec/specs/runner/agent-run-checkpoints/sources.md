@@ -14,11 +14,13 @@
 
 - `tests/test_agent_checkpoint.py`: the snapshot, what moves a checkpoint, the 120 seconds, big files, a repo holding the job's folder, pruning, the base across attempts, resuming an interrupted attempt end to end, follow-ups.
 - `tests/test_agent_checkpoint_upload.py`: the manifest's `cwd`, `top` and `headBranch`, the bundle against origin, what an upload holds, upload failures, the report's answers, the last checkpoint of a moved run, a move and a failure end to end.
+- `tests/test_agent_suspend.py`: how long a suspended run's checkpoint is kept.
 - `tests/test_agent_profile_automations.py`: setup skipped on resume, resume decided where setup moved the agent, and a stopped run leaving no `exit_code`.
 
 ## Related specs
 
 - `runner/agent-job-runner`: claiming and reporting, the job's folder and worktree, how a run is stopped and cancelled, how Claude Code is started.
+- `runner/agent-run-suspension`: a run closed while its question waits, its checkpoint, and what it is told when it goes on.
 - `runner/agent-run-records`: the record of what a run changed, which counts from the same starting point; when a job's worktree is removed and `worktree.json`.
 - `runner/device-automations`: a profile's setup steps and `automation.json`.
 - `runner/multi-agent-plans`: putting a plan step on its branch, which a resumed run skips.

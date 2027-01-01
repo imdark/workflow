@@ -93,7 +93,7 @@ wf SHALL keep one checkpoint per job, in `checkpoint/` in the job's folder: `man
 
 ### Requirement: The manifest says which run it is, when, why and what it spent
 
-`manifest.json` SHALL hold `version` 1, `jobId`, `seq` (one more than the checkpoint before it, also across attempts), `takenAt` (UTC), `why` (`periodic`, `error` or `move`), `device` (the host's name), `job` (the `id`, `agentId`, `agentName`, `title`, `model` and `maxCostUsd` the runner wrote for the run), `spent` (`costUsd`, `tokens`, `steps`), `cwd`, and `session` (`id`, and `copied`: whether the transcript is in the checkpoint) when the run has a session.
+`manifest.json` SHALL hold `version` 1, `jobId`, `seq` (one more than the checkpoint before it, also across attempts), `takenAt` (UTC), `why` (`periodic`, `error`, `move` or `suspended`), `device` (the host's name), `job` (the `id`, `agentId`, `agentName`, `title`, `model` and `maxCostUsd` the runner wrote for the run), `spent` (`costUsd`, `tokens`, `steps`), `cwd`, and `session` (`id`, and `copied`: whether the transcript is in the checkpoint) when the run has a session.
 
 #### Scenario: a checkpoint of a run three steps in
 
@@ -199,7 +199,7 @@ When the session's transcript is gone from Claude Code's folder but `checkpoint/
 
 ### Requirement: A resumed run is told why it stopped, not the task again
 
-A resumed attempt's prompt SHALL be a fixed note in place of the task: the run was interrupted because the runner stopped or lost contact with NotesGraph, the conversation is restored, the working folder is as it was left with uncommitted changes, a tool call in progress may not have completed, and it should check what is done before redoing anything and ask again for any answer it was waiting on.
+Except after a suspension (`runner/agent-run-suspension`), a resumed attempt's prompt SHALL be a fixed note in place of the task: the run was interrupted because the runner stopped or lost contact with NotesGraph, the conversation is restored, the working folder is as it was left with uncommitted changes, a tool call in progress may not have completed, and it should check what is done before redoing anything and ask again for any answer it was waiting on.
 
 #### Scenario: the second attempt's prompt
 
@@ -333,12 +333,17 @@ After a job is reported `done`, and when a job is cancelled, the runner SHALL de
 
 ### Requirement: Checkpoints older than 14 days are dropped when the runner starts
 
-When `wf agent serve` starts, it SHALL drop, as for a finished run, every checkpoint under `~/.wf/agent-jobs/` whose `manifest.json` was last written more than 14 days ago.
+When `wf agent serve` starts, it SHALL drop, as for a finished run, every checkpoint under `~/.wf/agent-jobs/` whose `manifest.json` was last written more than 14 days ago. It SHALL keep a suspended run's, however old. For a run that went on after a suspension and was cut off, the 14 days SHALL count from when it went on, if that is later.
 
 #### Scenario: one old, one new
 
 - **WHEN** one job's manifest is 30 days old and another's is new
 - **THEN** one checkpoint is dropped and the new one stays
+
+#### Scenario: a suspended run
+
+- **WHEN** a suspended run's manifest is 30 days old
+- **THEN** its checkpoint stays
 
 ### Requirement: A follow-up run carries on the ended run's session
 
@@ -356,7 +361,7 @@ A `claude-code`, `workflow` or `research` job, or one run from a server profile,
 
 ### Requirement: A claude-code follow-up works in the earlier run's worktree
 
-A `claude-code` follow-up SHALL work in the earlier run's worktree (`repo/` in that run's folder) and SHALL make none of its own. When that worktree was removed, wf SHALL make it again: on the branch named in that run's `worktree.json` when git can check it out there, else detached at the commit checked out in the repository the job runs from. When the follow-up ends, that worktree SHALL be removed or kept as at the end of any `claude-code` job.
+A `claude-code` follow-up SHALL work in the earlier run's worktree (`repo/` in that run's folder) and SHALL make none of its own. When that worktree was removed, wf SHALL make it again: on the branch named in that run's `worktree.json` when git can check it out there, else detached at the commit checked out in the repository the job runs from. When the follow-up ends, that worktree SHALL be removed or kept as for any `claude-code` job.
 
 #### Scenario: a follow-up of a run whose work is on a branch
 

@@ -172,6 +172,17 @@ class ChangeRecorder:
         except (ValueError, OSError):
             return value
 
+    # --- across a suspension ----------------------------------------------
+
+    def dump(self) -> dict:
+        """What was recorded so far, for `load` when the run goes on."""
+        return {"created": self.created, "edited": self.edited,
+                "linked": self.linked, "files": self.files}
+
+    def load(self, saved: dict) -> None:
+        self.created, self.edited = dict(saved.get("created") or {}), dict(saved.get("edited") or {})
+        self.linked, self.files = list(saved.get("linked") or []), list(saved.get("files") or [])
+
     # --- the record -------------------------------------------------------
 
     def changes(self, git: Optional[dict] = None) -> Optional[dict]:

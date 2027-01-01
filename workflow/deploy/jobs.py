@@ -33,11 +33,12 @@ import time
 import urllib.error
 import urllib.request
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable, Optional
 
-from workflow.deploy import approval_gate, automations, checkpoint, loop_gate, query_log
+from workflow.deploy import (approval_gate, automations, checkpoint, loop_gate, query_log,
+                             suspend)
 from workflow.deploy.agent_mcp import Questions
 from workflow.deploy.notes import NotesReader
 from workflow.deploy.paid import is_paid
@@ -102,6 +103,9 @@ class Job:
     # For a plan step that works on code: its branch, the branches to merge
     # first and the paths it may change (see plan_work).
     work: Optional[dict] = None
+    # Suspend the run once a question of its has waited this long for its
+    # answer (see suspend); None, or a server from before it: never.
+    suspend_after_ms: Optional[int] = None
     # The id of the run on another device this one goes on from.
     moved_from: Optional[str] = None
 
@@ -124,6 +128,8 @@ class Job:
             secrets=payload.get("secrets") or None,
             continues=payload.get("continues") or None,
             work=payload.get("work") if isinstance(payload.get("work"), dict) else None,
+            suspend_after_ms=(int(payload["suspendAfterMs"])
+                              if payload.get("suspendAfterMs") is not None else None),
             moved_from=payload.get("movedFrom") or None,
         )
 
@@ -291,6 +297,18 @@ class JobClient:
             return self._request(
                 "POST", f"{self._base()}/jobs/{job_id}/checkpoint?seq={int(seq)}",
                 raw=body, raw_size=os.fstat(body.fileno()).st_size).get("checkpoint") or {}
+
+    def suspend(self, job_id: str, question_id: str) -> dict:
+        """Give back a job whose run is closed until `question_id` is answered:
+        {"suspended", "jobStatus"}. Not suspended means it was answered or
+        ended meanwhile, and `jobStatus` says which."""
+        return self._request("POST", f"{self._base()}/jobs/{job_id}/suspend",
+                             {"questionId": question_id})
+
+    def question(self, job_id: str, question_id: str) -> dict:
+        """One question of a job, with its answer once it has one."""
+        return self._request(
+            "GET", f"{self._base()}/jobs/{job_id}/questions/{question_id}").get("question") or {}
 
     def list_jobs(self, device_key: Optional[str] = None) -> list:
         query = f"?device={device_key}" if device_key else ""
@@ -1193,14 +1211,32 @@ def _left_branch(job_dir: Path) -> Optional[str]:
         return None
 
 
-def _drop_worktree_if_empty(job_dir: Path) -> None:
+# A file in the folder of the job whose worktree it is, for each run that works
+# there or will again: the job itself and its follow-ups, until they end. A
+# suspended or interrupted run's stays, with no process there to show it.
+IN_USE = "in-use-by-"
+
+
+def _use_worktree(tree_dir: Path, job_dir: Path) -> None:
+    (tree_dir / f"{IN_USE}{job_dir.name}").touch()
+
+
+def _leave_worktree(tree_dir: Path, job_dir: Path) -> None:
+    (tree_dir / f"{IN_USE}{job_dir.name}").unlink(missing_ok=True)
+
+
+def _drop_worktree_if_empty(job_dir: Path, by: Optional[Path] = None) -> None:
     """Remove a job's worktree unless removing it would lose work.
 
-    It stays when it has uncommitted changes, or commits on a detached HEAD
-    that no branch holds; commits on a branch outlive the worktree.
+    `by` is the run that is over with it (default: the job itself). The
+    worktree stays while another run uses it, when it has uncommitted changes,
+    or commits on a detached HEAD that no branch holds; commits on a branch
+    outlive the worktree. Called with _SETUP_LOCK held, so no run is starting
+    in it meanwhile.
     """
+    _leave_worktree(job_dir, by or job_dir)
     tree = job_dir / "repo"
-    if not tree.exists():
+    if not tree.exists() or any(job_dir.glob(f"{IN_USE}*")):
         return
     status = _git("-C", str(tree), "status", "--porcelain")
     if status.returncode != 0 or status.stdout.strip():
@@ -1531,7 +1567,8 @@ def _stop(session: Optional[str], proc: Optional[subprocess.Popen],
     while time.monotonic() < deadline:
         if proc is not None and proc.poll() is not None:
             return
-        if (job_dir / "stopped").exists() or (job_dir / "exit_code").exists():
+        if any((job_dir / name).exists() for name in
+               ("stopped", "exit_code", suspend.SUSPENDED_FILE)):
             return
         if folder.taken_over():
             return
@@ -1552,6 +1589,138 @@ class JobCancelled(Exception):
         """Its worktree and checkpoint stay: they may hold more than the run
         that goes on elsewhere started from."""
         return self.reason in ("move", "moved", "lost")
+
+
+class RunSuspended(Exception):
+    """The run is closed until `question_id` is answered; the job is to be
+    given back (see _give_back), with the transcript not sent yet."""
+
+    def __init__(self, question_id: str):
+        super().__init__(f"waiting for the answer to {question_id}")
+        self.question_id = question_id
+        self.pending = ""
+
+
+def _says_gone(error: NotesGraphError, what: str) -> bool:
+    """Whether NotesGraph itself says it has no such job or question. Another
+    404 (the API switched off, a proxy's page) says nothing about it."""
+    return getattr(error, "status", None) == 404 and f"No {what} '" in str(error)
+
+
+def _answer_to(client: Optional["JobClient"], job: Job, saved: dict) -> Optional[dict]:
+    """The answer a suspended run waited for; None when its question is gone.
+    Raises RunSuspended when there is none yet, or NotesGraph can't say."""
+    question_id = saved["question"]["id"]
+    if client is None:
+        raise RunSuspended(question_id)
+    try:
+        answer = client.question(job.id, question_id)
+    except NotesGraphError as e:
+        if _says_gone(e, "question"):
+            return None
+        raise RunSuspended(question_id) from e
+    if not answer.get("answeredAt"):
+        raise RunSuspended(question_id)
+    return answer
+
+
+def _let_through(job_dir: Path, saved: dict, answer: Optional[dict], again: bool = False) -> None:
+    """Approved while the run was suspended: the agent makes the call again,
+    and is not asked about it a second time. An answer to ask_user counts for
+    the profile's gates, as it does when ask_user gets it itself. `again`: the
+    run was cut off since, and what it was let through is there, or used up."""
+    question = saved["question"]
+    if answer is None:
+        return
+    if question.get("kind") == "question" and not question.get("approvals"):
+        approval_gate.record_answer(job_dir, answer.get("answer"), question.get("to"))
+    if again or not suspend.approved(question, answer):
+        return
+    if question.get("approvals"):
+        from workflow.deploy.push_guard import approve
+        approve(job_dir, question["approvals"])
+    elif question.get("tool"):
+        suspend.write_owner_only(job_dir / suspend.GRANTED_FILE, question["tool"])
+
+
+def _end_suspended(job_dir: Path) -> None:
+    """A suspended run that won't go on: the teardown its suspension put off,
+    and its saved state gone. Never raises."""
+    from workflow.deploy import profile_automation as pa
+
+    try:
+        spec = json.loads((job_dir / "cmd.json").read_text())
+    except (OSError, ValueError):
+        spec = {}
+    automation = spec.get("automation") or {}
+    if automation.get("teardown"):
+        cwd = pa.handed_over(job_dir).get("cwd") or spec.get("cwd")
+        # The tokens were scrubbed from the saved environment.
+        env = {**(automation.get("env") or {}), **pa.shell_env(job_dir.name, job_dir, cwd)}
+        try:
+            with open(job_dir / "log.txt", "a", encoding="utf-8") as log:
+                pa.run_steps("teardown", automation["teardown"], automation.get("values") or {},
+                             cwd if cwd and os.path.isdir(cwd) else str(job_dir), env,
+                             lambda text: log.write(text + "\n"))
+        except Exception:
+            pass
+    (job_dir / suspend.GRANTED_FILE).unlink(missing_ok=True)
+    suspend.forget(job_dir)
+
+
+def discard_suspended(job_dir: Path, status: str) -> bool:
+    """Clean up after a suspended run that ended without going on: stopped,
+    or moved to another device ("moved": its worktree and checkpoint stay, as
+    for any moved run). A failed one keeps its checkpoint too, to be
+    continued from. False when it is suspended no more: another runner on
+    this machine went on with it, or cleaned it up."""
+    with _JobFolder(job_dir).locked():
+        if suspend.read_suspended(job_dir) is None:
+            return False
+        _clean_up_suspended(job_dir, status)
+        return True
+
+
+def _clean_up_suspended(job_dir: Path, status: str) -> None:
+    """discard_suspended's work, with the folder locked."""
+    try:
+        spec = json.loads((job_dir / "cmd.json").read_text())
+    except (OSError, ValueError):
+        spec = {}
+    _end_suspended(job_dir)
+    followed = spec.get("followsUp")
+    tree_dir = JOB_ROOT / followed if followed else job_dir
+    if status == "moved":
+        _leave_worktree(tree_dir, job_dir)
+        return
+    with _SETUP_LOCK:
+        if spec.get("provider") == CLAUDE_CODE_MODEL:
+            _drop_worktree_if_empty(tree_dir, job_dir)
+        elif spec.get("provider") == WORKFLOW_MODEL and spec.get("cwd") not in (None, str(job_dir)):
+            _drop_task_worktree(Path(spec["cwd"]))
+    if status != "error":
+        checkpoint.discard(job_dir)
+
+
+def sweep_suspended(client: "JobClient", busy: Callable[[str], bool]) -> int:
+    """Clean up suspended runs that were stopped, or moved, while they waited:
+    nobody claims those again. Returns how many. Runs `busy` here, and those
+    of another server or workspace, are left alone."""
+    swept = 0
+    for path in JOB_ROOT.glob(f"*/{suspend.SUSPENDED_FILE}"):
+        job_dir = path.parent
+        saved = suspend.read_suspended(job_dir)
+        if saved is None or (saved.get("url"), saved.get("workspace")) != (client.url, client.workspace):
+            continue
+        try:
+            status = client.get_job(job_dir.name).get("status")
+        except NotesGraphError as e:
+            if not _says_gone(e, "job"):
+                continue
+            status = "gone"
+        if status in ("done", "error", "cancelled", "moved", "gone") and not busy(job_dir.name):
+            swept += bool(discard_suspended(job_dir, status))
+    return swept
 
 
 def run_job(job: Job, config: Optional[dict] = None, timeout: Optional[int] = None,
@@ -1597,6 +1766,12 @@ def run_job(job: Job, config: Optional[dict] = None, timeout: Optional[int] = No
     runner's run_job then raises JobCancelled("lost") and leaves the job's
     `folder` alone.
 
+    A run whose question has waited past the job's limit is suspended: its
+    process ends, its files stay, and RunSuspended is raised. Claimed again
+    with the answer, it resumes there; see suspend. Cut off after that, it goes
+    on with the same answer and what it had spent, told the answer again only
+    when its session never got it.
+
     Returns {"result", "steps", "session"}. When the capture proxy is
     reachable -- directly or down a reverse tunnel -- the conversation is
     recorded and billed to the account that owns the tunnel, so nothing
@@ -1614,9 +1789,29 @@ def run_job(job: Job, config: Optional[dict] = None, timeout: Optional[int] = No
         folder.take()
         # Before its files are cleared: an earlier attempt that never finished.
         interrupted = checkpoint.interrupted_session(job_dir)
+        saved = suspend.read_suspended(job_dir)
+    # Raises, with the run's files left as they are, when it isn't answered
+    # yet. Asked with the folder open: the server can take its time.
+    answer = _answer_to(client, job, saved) if saved else None
+    told: list = []
+    with folder.locked():
+        if folder.taken_over():
+            raise JobCancelled("lost")
+        # It went on after a suspension and was cut off: it has its answer.
+        going = None if saved else suspend.read_resuming(job_dir)
+        if going:
+            saved, answer, told = going["saved"], going.get("answer"), list(going.get("told") or [])
         for stale in ("log.txt", "result.json", "exit_code", "stopped",
+                      # Still there after a cut: the allowed call wasn't made yet.
+                      *(() if going else (suspend.GRANTED_FILE,)),
                       *job_dir.glob("waiting-*")):
             (job_dir / stale).unlink(missing_ok=True)
+    before = (saved.get("before") or {}) if saved else None
+    # The run's cap is for all of it, so this go gets what is left.
+    capped = job
+    if before and job.max_cost_usd:
+        capped = replace(job, max_cost_usd=max(
+            job.max_cost_usd - (before.get("costUsd") or 0), MIN_COST_LEFT_USD))
     resume: Optional[str] = None
 
     env: dict = {}
@@ -1635,14 +1830,26 @@ def run_job(job: Job, config: Optional[dict] = None, timeout: Optional[int] = No
                    claude_env: Optional[dict] = None) -> tuple:
         """(session to resume, prompt): this job's own interrupted attempt
         first, then the run it follows up, else a fresh start on `default`
-        (the prompt, or what makes it)."""
+        (the prompt, or what makes it). A run that was suspended is told
+        the answer it waited for, whichever it is, once."""
+        def telling(prompt: str) -> str:
+            told.append(prompt)
+            return prompt
+
         own = checkpoint.resumable(interrupted, job_dir, workdir, claude_env)
         if own:
-            return own, checkpoint.RESUME_PROMPT
+            if not saved or checkpoint.session_heard(interrupted, told, claude_env):
+                return own, checkpoint.RESUME_PROMPT
+            return own, telling(suspend.resume_prompt(saved, answer))
+        prior = None
         if followed:
             prior = checkpoint.resumable(followed[1], followed[0], workdir, claude_env)
-            return prior, _follow_up_prompt(job, prior)
-        return None, default() if callable(default) else default
+            prompt = _follow_up_prompt(job, prior)
+        else:
+            prompt = default() if callable(default) else default
+        if saved:
+            prompt = telling(f"{prompt}\n\n{suspend.start_over_note(saved, answer)}")
+        return prior, prompt
 
     with folder.locked(), _SETUP_LOCK:
         if folder.taken_over():
@@ -1664,7 +1871,7 @@ def run_job(job: Job, config: Optional[dict] = None, timeout: Optional[int] = No
             automation, tools_spec, _ = prepare_automation(job, job_dir, cwd or Path.cwd(), workdir)
             resume, prompt = first_turn(workdir, _prompt(job))
             argv, env = claude_code_argv(
-                job, prompt, job_dir, client,
+                capped, prompt, job_dir, client,
                 rules=rules, resume=resume, tools_spec=tools_spec, workdir=workdir)
         elif job.model == RESEARCH_MODEL:
             # Research reads the world, not a repo: the job directory, no worktree.
@@ -1672,7 +1879,7 @@ def run_job(job: Job, config: Optional[dict] = None, timeout: Optional[int] = No
             workdir = _resume_workdir(job_dir, workdir or job_dir, interrupted, automation)
             resume, prompt = first_turn(workdir, _prompt(job))
             argv, env = research_argv(
-                job, prompt, job_dir, client,
+                capped, prompt, job_dir, client,
                 config, rules=rules, resume=resume, tools_spec=tools_spec)
             if not resume:
                 # An agent starting over hasn't seen what those lookups found.
@@ -1685,7 +1892,7 @@ def run_job(job: Job, config: Optional[dict] = None, timeout: Optional[int] = No
             workdir = _resume_workdir(job_dir, workdir or job_dir, interrupted, automation)
             resume, prompt = first_turn(workdir, _prompt(job))
             argv, env = claude_code_argv(
-                job, prompt, job_dir, client,
+                capped, prompt, job_dir, client,
                 rules=rules, resume=resume, tools_spec=tools_spec)
         elif job.model == COMMAND_MODEL:
             provider, argv = COMMAND_MODEL, command_argv(job, config)
@@ -1712,7 +1919,7 @@ def run_job(job: Job, config: Optional[dict] = None, timeout: Optional[int] = No
                 workdir, lambda: _job_context(issue, job, workdir, wf_tools=bool(wf_tools)),
                 claude_env)
             argv, env = claude_code_argv(
-                job, prompt,
+                capped, prompt,
                 job_dir, client, plugin_dir, rules=rules,
                 extra_mcp=wf_tools, session_context=map_context(workdir), resume=resume, tools_spec=tools_spec,
                 workdir=workdir)
@@ -1742,6 +1949,13 @@ def run_job(job: Job, config: Optional[dict] = None, timeout: Optional[int] = No
              **({"route": route_line(model_route(job))}
                 if "--model" in argv and model_route(job) else {}),
              **({"caffeinate": True} if keep_awake(config) else {}),
+             **({"suspend": {"afterMs": job.suspend_after_ms, "url": client.url,
+                             "workspace": client.workspace,
+                             # So _watch knows this go's suspension from an older one's.
+                             "attempt": uuid.uuid4().hex}}
+                if claude_job and job.suspend_after_ms is not None else {}),
+             **({"before": before} if before else {}),
+             **({"restarted": True} if going else {}),
              # What its checkpoints name it by.
              "job": {"id": job.id, "agentId": job.agent_id, "agentName": job.agent_name,
                      "title": job.title, "model": job.model,
@@ -1753,11 +1967,29 @@ def run_job(job: Job, config: Optional[dict] = None, timeout: Optional[int] = No
             from workflow.session import task_branch_name
             # So `wf start` sees this repo is busy, as it does for `wf ai`.
             create_ai_pid_file(repo_path, issue.key, task_branch_name(issue))
-    keep = False
+        if job.model == CLAUDE_CODE_MODEL:
+            _use_worktree(tree_dir, job_dir)
+        if saved:
+            _let_through(job_dir, saved, answer, again=bool(going))
+            suspend.go_on(job_dir, saved, answer, told)
+    # Going on later, here or elsewhere: the worktree stays.
+    kept = lost = False
     try:
         return _watch(job, job_dir, timeout, on_tick, use_tmux, tick_seconds, folder)
     except JobCancelled as stopped:
-        keep = stopped.keeps_work
+        kept, lost = stopped.keeps_work, stopped.reason == "lost"
+        # Lost: another runner goes on with it, or this one should it be
+        # claimed here again, so what was saved and the mark on the worktree stay.
+        if not lost:
+            with folder.locked():
+                if not folder.taken_over():
+                    if kept:
+                        _leave_worktree(tree_dir, job_dir)
+                    if suspend.read_suspended(job_dir):
+                        _end_suspended(job_dir)
+        raise
+    except RunSuspended:
+        kept = True
         raise
     finally:
         with folder.locked():
@@ -1766,17 +1998,28 @@ def run_job(job: Job, config: Optional[dict] = None, timeout: Optional[int] = No
             if not folder.taken_over():
                 # Holds the NotesGraph token; nothing needs it once the run is over.
                 (job_dir / "mcp.json").unlink(missing_ok=True)
+                if not lost:
+                    (job_dir / suspend.GRANTED_FILE).unlink(missing_ok=True)
+                if not kept:
+                    suspend.forget(job_dir)
                 with _SETUP_LOCK:
-                    if job.model == CLAUDE_CODE_MODEL and not keep:
-                        _drop_worktree_if_empty(tree_dir)
+                    if job.model == CLAUDE_CODE_MODEL and not kept:
+                        _drop_worktree_if_empty(tree_dir, job_dir)
                     if issue is not None:
                         _save_session(issue, job_dir, workdir)
                     if repo_path:
                         from workflow.pid_manager import remove_ai_pid_file
                         remove_ai_pid_file(repo_path)
                     if (job.model == WORKFLOW_MODEL and workdir is not None
-                            and workdir != job_dir and not keep):
+                            and workdir != job_dir and not kept):
                         _drop_task_worktree(workdir)
+
+
+def _attempt(job_dir: Path) -> Optional[str]:
+    try:
+        return (json.loads((job_dir / "cmd.json").read_text()).get("suspend") or {}).get("attempt")
+    except (OSError, ValueError):
+        return None
 
 
 def _watch(job: Job, job_dir: Path, timeout: Optional[int],
@@ -1792,6 +2035,20 @@ def _watch(job: Job, job_dir: Path, timeout: Optional[int],
             proc = _launch(job_dir, session)
     except subprocess.CalledProcessError as e:
         raise RuntimeError(f"could not start tmux: {(e.stderr or '')[:300]}") from e
+
+    attempt = _attempt(job_dir)
+
+    def suspension() -> Optional[dict]:
+        """This go's own. One that the runner had lost, and that _launch ended,
+        may still have left its suspended.json as it went."""
+        left = suspend.read_suspended(job_dir)
+        if left and left.get("attempt") != attempt:
+            with folder.locked():
+                # Taken over: it is the other runner's, and so is its file.
+                if not folder.taken_over():
+                    (job_dir / suspend.SUSPENDED_FILE).unlink(missing_ok=True)
+            return None
+        return left
 
     log_path, exit_path = job_dir / "log.txt", job_dir / "exit_code"
     offset = 0
@@ -1812,14 +2069,19 @@ def _watch(job: Job, job_dir: Path, timeout: Optional[int],
         return decoder.decode(chunk)
 
     while True:
-        done = exit_path.exists() or (proc is not None and proc.poll() is not None)
+        ended = proc is not None and proc.poll() is not None
+        suspended = suspension()
+        done = exit_path.exists() or ended or suspended is not None
         text = drain()
         if folder.taken_over():
             # Asked after reading: what was read may be the other run's.
             raise JobCancelled("lost")
-        if on_tick and on_tick(text) and not done:
-            _stop(session, proc, folder)
+        if on_tick and on_tick(text) and (suspended or not done):
+            if not suspended:
+                _stop(session, proc, folder)
             raise JobCancelled(getattr(on_tick, "stop_reason", None) or "cancelled")
+        if suspended:
+            raise RunSuspended(suspended["question"]["id"])
         if done:
             break
         if deadline is None:
@@ -2121,7 +2383,8 @@ def _with_left_over(job: Job, reporter: _Reporter, result: str) -> str:
 
 
 def _run_claimed(client: JobClient, job: Job, config, emit) -> bool:
-    """Run a claimed job and report how it ended. True if it finished."""
+    """Run a claimed job and report how it ended. True if it finished; raises
+    RunSuspended for one to give back until its question is answered."""
     if job.kind == "automation":
         return _run_automation(client, job, config, emit)
     session = tmux_session_name(job.id) if shutil.which("tmux") else None
@@ -2129,13 +2392,18 @@ def _run_claimed(client: JobClient, job: Job, config, emit) -> bool:
     folder = _JobFolder(JOB_ROOT / job.id)
     uploader = _CheckpointUploader(client, job.id, folder.path)
     reporter = _Reporter(client, job.id, session, uploader)
+    suspended = False
     try:
         try:
             outcome = run_job(job, config, on_tick=reporter,
                               use_tmux=session is not None, client=client, folder=folder)
+        except RunSuspended:
+            suspended = True
+            raise
         finally:
+            # Suspended: it goes on, and sends the whole log when it ends.
             # Lost: the folder and the run's files are another runner's by now.
-            if reporter.stop_reason != "lost" and not folder.taken_over():
+            if not suspended and reporter.stop_reason != "lost" and not folder.taken_over():
                 _send_query_log(client, job, reporter)
         # The plan would take the verdict and go on: it has to fail here.
         unbacked = loop_gate.unbacked_pass(JOB_ROOT / job.id, outcome["result"])
@@ -2168,6 +2436,11 @@ def _run_claimed(client: JobClient, job: Job, config, emit) -> bool:
     except ClaimLost:
         # The run ended, but another runner has the job: that one reports it.
         emit("lost", job)
+    except RunSuspended as waiting:
+        # So it can go on elsewhere, should this device be gone by then.
+        uploader.flush()
+        waiting.pending = reporter.pending
+        raise
     except Exception as e:
         if reporter.stop_reason != "lost":
             # The checkpoint job_exec took as it failed, so Continue elsewhere
@@ -2178,6 +2451,40 @@ def _run_claimed(client: JobClient, job: Job, config, emit) -> bool:
                         **({"changes": e.changes}
                            if isinstance(e, RunFailed) and e.changes else {}))
     return False
+
+
+# The least a resumed run may still spend: the CLI takes no cap of nothing.
+MIN_COST_LEFT_USD = 0.01
+# Tries at giving a suspended job back, each waiting longer than the last.
+GIVE_BACK_TRIES = 5
+# How often suspended runs are checked for having been stopped meanwhile.
+SWEEP_SECONDS = 600
+
+
+def _give_back(client: JobClient, job: Job, waiting: RunSuspended,
+               pause: float = DEFAULT_POLL_SECONDS) -> str:
+    """Tell the server the run is suspended; returns where that leaves the
+    job: "suspended", "lost" when another runner has it by now, or its status
+    if it was answered or ended meanwhile. A report goes first, also with no
+    transcript left to send: it carries the claim, which /suspend does not,
+    and renews the lease for as long as the tries take.
+    With the server out of reach it counts as suspended: the lease lapses, the
+    job is claimed again, and the run goes on or is given back then."""
+    reported = False
+    for attempt in range(1, GIVE_BACK_TRIES + 1):
+        try:
+            if not reported:
+                client.report(job.id, status="running",
+                              **({"logAppend": waiting.pending} if waiting.pending else {}))
+                waiting.pending, reported = "", True
+            reply = client.suspend(job.id, waiting.question_id)
+            return "suspended" if reply.get("suspended") else str(reply.get("jobStatus") or "suspended")
+        except ClaimLost:
+            return "lost"
+        except NotesGraphError:
+            if attempt < GIVE_BACK_TRIES:
+                time.sleep(pause * attempt)
+    return "suspended"
 
 
 def serve(client: JobClient, device_key: str, runner_id: Optional[str] = None,
@@ -2193,6 +2500,9 @@ def serve(client: JobClient, device_key: str, runner_id: Optional[str] = None,
     slot that frees up is filled straight away, and jobs queued together
     start together rather than one per poll. `once` runs at most one job,
     here, and returns.
+
+    A run suspended while it waits for an answer gives its slot up; the
+    answer queues the job again, and it is claimed like any other.
 
     The threads are daemons: Ctrl-C ends the runner without waiting for
     them, as it always ended mid-job. Their leases lapse and the jobs are
@@ -2228,14 +2538,59 @@ def serve(client: JobClient, device_key: str, runner_id: Optional[str] = None,
 
     def work(job: Job) -> None:
         nonlocal completed
+        held = True
         try:
-            if _run_claimed(client, job, config, emit):
+            while True:
+                try:
+                    if _run_claimed(client, job, config, emit):
+                        with slots:
+                            completed += 1
+                    return
+                except RunSuspended as waiting:
+                    # Before it is given back: the answer can queue it at
+                    # once, and that claim must not look like a duplicate.
+                    with slots:
+                        live.discard(job.id)
+                        held = False
+                    status = _give_back(client, job, waiting, poll_seconds)
+                if status in ("suspended", "queued"):
+                    emit("suspended", job)
+                    return
+                if status == "lost":
+                    emit("lost", job)
+                    return
+                if status != "running":
+                    # Stopped, or moved, just as it was suspended.
+                    discard_suspended(JOB_ROOT / job.id, status)
+                    emit("moved" if status == "moved" else "cancelled", job)
+                    return
+                # Answered just as it was suspended: still ours, so go on.
                 with slots:
-                    completed += 1
+                    if job.id in live:
+                        return
+                    live.add(job.id)
+                    held = True
+                time.sleep(min(poll_seconds, 1))
         finally:
             with slots:
-                live.discard(job.id)
+                if held:
+                    live.discard(job.id)
             release()
+
+    def busy(job_id: str) -> bool:
+        with slots:
+            return job_id in live
+
+    def sweep() -> None:
+        while True:
+            try:
+                sweep_suspended(client, busy)
+            except Exception as e:  # noqa: BLE001 - try again next time
+                emit("error", detail=f"checking suspended runs failed: {e}")
+            time.sleep(SWEEP_SECONDS)
+
+    if not once:
+        threading.Thread(target=sweep, name="sweep-suspended", daemon=True).start()
 
     while True:
         if stop_when is not None and stop_when():

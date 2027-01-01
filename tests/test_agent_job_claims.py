@@ -205,6 +205,21 @@ def test_the_query_log_is_sent_unless_the_claim_is_lost(monkeypatch, events, dis
     assert sent == ([] if lost else ["job1"]), "the log in the folder is the other runner's"
 
 
+def test_a_claim_lost_as_the_run_is_suspended_leaves_the_job_to_the_other(
+        monkeypatch, events, discarded):
+    def body(on_tick):
+        server.give_to("other")
+        raise jobs.RunSuspended("q1")
+    runs(monkeypatch, body)
+    monkeypatch.setattr(jobs, "discard_suspended", lambda *a: pytest.fail("it is the other's"))
+    # The server would suspend the other runner's run: /suspend has no claim.
+    server = Registry()
+    server.suspend = lambda *a: pytest.fail("suspended the other runner's run")
+    assert serve(server, "laptop", once=True, on_event=events) == 0
+    assert events.seen == ["claimed", "lost"]
+    assert server.reports == [] and len(server.refused) == 1
+
+
 @pytest.mark.parametrize("fails", [False, True])
 def test_a_refused_last_report_is_not_turned_into_a_failure(
         monkeypatch, events, discarded, fails):

@@ -159,6 +159,20 @@ On "Push it" the guard SHALL let the command run and SHALL record each approved 
 - **WHEN** the person approved a push and the run then changes the approved file and pushes
 - **THEN** the person is asked again
 
+### Requirement: A yes given while the run is suspended counts
+
+When the run was suspended while the guard's question waited (see `runner/agent-run-suspension`), "Push it" SHALL record the files in that question in `pushes-approved.json`, next to those approved before, and the run SHALL be told to make the same push again. Any other answer SHALL record nothing, and the run SHALL be told that the push was not approved.
+
+#### Scenario: approved meanwhile
+
+- **WHEN** the person answers "Push it" while the run is suspended
+- **THEN** the files as they were shown are added to those approved, and earlier approvals stay
+
+#### Scenario: refused meanwhile
+
+- **WHEN** the person answers "Don't push" while the run is suspended
+- **THEN** no file is added to those approved
+
 ### Requirement: Anything but a yes stops the push and says why
 
 On any other answer the guard SHALL deny the command through the hook's JSON output (`permissionDecision: "deny"`), telling the run that the user did not approve, which files, their answer, and to take the changes out or do what they said before pushing again. A refusal SHALL NOT be remembered: the next push asks again.

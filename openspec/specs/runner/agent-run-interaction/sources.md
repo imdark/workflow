@@ -6,12 +6,14 @@
 - `workflow/deploy/steer_hook.py`: the `PostToolUse` and `Stop` hook that hands instructions to the model; `questions_for` reads the connection from `mcp.json`.
 - `workflow/deploy/ask_notifier.swift`: the Mac app: the notification, its buttons, the dialog, the cancel and click files.
 - `workflow/deploy/jobs.py`: `claude_code_argv` writes the `run` server into `mcp.json` with its environment and timeout; `run_settings` attaches the steering hook with a 30 second limit, 60 at the stop.
+- `workflow/deploy/suspend.py`: `write_owner_only`, which writes the `waiting-*` file, and `take_granted`, the call `approve` lets through.
 - `workflow/net.py`: the errors that count as a network failure. An HTTP error status is one of them.
 
 ## Tests
 
 - `tests/test_agent_claude_code.py`: the protocol, `ask_user`, `approve`, `set_title`, the waiting file, progress, a cancelled run, rate limits, steering through tools and through the hook, the Mac notification and answering from it.
 - `tests/test_agent_profile_automations.py`: `upload_artifact`, its limits and refusals, the `.verify` rule, attachments on a question, and what the tools advertise.
+- `tests/test_agent_suspend.py`: what the waiting file holds, and the call allowed while the run was suspended.
 - `tests/test_dropped_connection.py`: a reply cut during a poll, a tool call and a take of instructions.
 
 ## Related specs
@@ -20,6 +22,7 @@
 - `runner/agent-run-loops`: what else the hook sends a run back over at the stop, and the `query_log` tool a research run's server has.
 - `runner/device-automations`: asks about a paid tool's cost over the same connection.
 - `runner/agent-run-records`: the loop and context warnings the same `PostToolUse` hook adds after the instructions.
+- `runner/agent-run-suspension`: closes a run whose question waits past the job's limit, and the one call `approve` then allows without asking.
 - `safety/approval-gates`: records each answer to `ask_user`, for the tools that wait for one.
 - `safety/push-guard`: asks its "Push it?" question over the same connection.
 - `notes-graph: runners/runner-protocol`: the routes used here (`questions`, `questions/<id>`, `questions/<id>/answer`, `title`, `artifacts`, `steer/take`) and their limits.
@@ -56,6 +59,5 @@
 - `approve` returns an error result, not a deny decision, when NotesGraph cannot be reached or the run is no longer running. What Claude Code does with an error from its permission prompt tool is not checked here.
 - A line of input that is JSON but not an object (a list, a number) is not caught in `main` and would end the server. No client is known to send one.
 - Mismatch with `notes-graph: agents/plans` and `notes-graph: agents/run-questions-and-approvals`: a plan step is told to ask another role by passing `to` to `ask_user`, but the tool here has no `to` and does not send one. The question goes to the person, or is refused when the role may not ask the user.
-- Mismatch with `notes-graph: agents/agent-run-lifecycle`: the claim's `suspendAfterMs` is not read and `suspend` is never called, so a run waiting on a question keeps its slot for as long as the person takes.
 - Mismatch with `notes-graph: runners/runner-protocol`: the server's 404 to an upload means the job is not in the workspace. It is reported as "This NotesGraph server does not take artifacts yet".
 - The tests in `tests/test_agent_profile_automations.py` use artifact keys with slashes and a limit of 20 files. The server's keys have none (`agent-<start of the job id>-<random>-<name>`) and its limit is 40; the spec's examples follow the server.
