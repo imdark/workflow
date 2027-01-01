@@ -7,6 +7,8 @@
 - `workflow/deploy/automation_actions.py`: the `actions` runtime: YAML shape, placeholders, `custom_command`, wf's other actions, optional actions, log lines (`parse`, `render`, `run`).
 - `workflow/deploy/profile_automation.py`: a profile's steps and tools: placeholders, timeouts, transcript lines, step and tool environment, the tools file, the handover file (`run_steps`, `run_tool`, `shell_env`, `seconds`, `handed_over`).
 - `workflow/deploy/automation_mcp.py`: the `automation` MCP server that serves a profile's tools (`handle`, `Tools`).
+- `workflow/deploy/paid.py`: paid tools: the estimate, the question, the yeses of a run and the decision (`PaidGate`, `is_paid`, `estimate_line`, `parse_minutes`).
+- `workflow/deploy/agent_mcp.py`: asking the question and posting the decision (`Questions.ask`, `Questions.log_decision`).
 - `workflow/deploy/jobs.py`: running and reporting an automation job (`_run_automation`, `_Reporter`), preparing a profile's automation and where the agent works (`prepare_automation`, `_runner_repo`, `_resume_workdir`), adding the `automation` server and `mcp__automation` to the agent (`claude_code_argv`).
 - `workflow/deploy/job_exec.py`: setup before the agent, teardown after it and where each runs (`_automation_steps`), the resumed run, a stop during setup, removing the tools file and tokens when the run ends (`_scrub`).
 
@@ -14,10 +16,12 @@
 
 - `tests/test_automations.py`: automation jobs in all three runtimes: result, log, `sh`, environment, time limit, cancel, actions YAML, reporting, claimed kinds.
 - `tests/test_agent_profile_automations.py`: profile steps and tools: placeholders, argument variables, step order and failure, the MCP server, setup and teardown around the agent, handover, resume, stop, private files.
+- `tests/test_agent_paid_tools.py`: paid tools: the estimate, a yes and a no, calls made together, a free call, no estimate, a stopped run, the decision log, a resume, and the real server asking.
 
 ## Related specs
 
 - `runner/agent-job-runner`: claiming jobs and the kinds asked for (the 403 answer included), a job's folder and process, the agent's command line, keeping a Mac awake while a job runs, running a profile whose model the runner does not know.
+- `runner/agent-run-interaction`: how a question waits for its answer, its `waiting-*` file and its progress notifications, which a paid tool's question shares.
 - `runner/agent-run-records`: the files a run leaves (`result.json`, `log.txt`, `exit_code`, `stopped`, `cmd.json`).
 - `runner/agent-run-checkpoints`: resuming an interrupted run.
 - `runner/agent-service`: removing the API key from `cmd.json` when a run ends.
@@ -54,10 +58,12 @@
 - A tool's command is a step's command with a time limit: placeholders in a tool's command.
 - The automation server answers every request: `ping`, error -32601, a message with no `id`, and a long call not holding up others.
 - A tool call that cannot be run is still answered: an unknown tool.
+- A paid tool asks before its first call: the 120 second limit.
 - A stop kills the running step or tool: the server being stopped by a signal (only its input closing is tested).
 
 ## Open questions
 
+- A yes to a paid tool covers later calls that cost more than the estimate the person saw. The cloud runner does the same. Should a much larger call ask again?
 - The top of `workflow/deploy/profile_automation.py` says tools and teardown get `$AGENT_CWD`. Setup steps get it too, because all three share one environment. Which is meant?
 - `workflow/deploy/jobs.py` says a profile with `workdir: repo` gets no setup or teardown because wf makes the checkout. A `claude-code` or `workflow` job whose profile says another `workdir`, or none, still runs the profile's setup and teardown beside wf's own checkout. Is that meant?
 - `workflow/deploy/automation_runner.js` says it must be kept in step with the cloud runner's code runner in notes-graph. Nothing here checks that the two give code the same names.

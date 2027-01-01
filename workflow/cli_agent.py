@@ -106,6 +106,9 @@ def agent_serve(
             where = f" to {detail}" if detail else ""
             console.print(f"   [cyan]↪[/cyan] {job.agent_name} moved{where}; "
                           "its worktree stays here")
+        elif kind == "lost":
+            console.print(f"   [cyan]↪[/cyan] {job.agent_name} was claimed by another "
+                          "runner; stopped here, its files stay")
         elif kind == "failed":
             console.print(f"   [red]✗[/red] {job.agent_name}: {detail}")
         elif kind == "error":

@@ -6,7 +6,8 @@ an `automation`:
 
     setup      steps run before Claude starts (clone, install, fetch sources)
     tools      commands the agent may call as mcp__automation__<name>; each
-               param reaches the command as $ARG_<NAME>, never spliced in
+               param reaches the command as $ARG_<NAME>, never spliced in;
+               one tagged `paid` asks before a run's first call (paid.py)
     teardown   steps run after Claude exits, however it ended
     cwd        where the agent starts, e.g. "{job_dir}/repo"; default {job_dir}
 
@@ -36,7 +37,11 @@ import time
 from pathlib import Path
 from typing import Callable, Optional
 
+from workflow.deploy.paid import PaidGate, is_paid
+
 DEFAULT_TIMEOUT_SECONDS = 600
+# For a paid tool's `minutes` command, which only measures.
+COUNT_TIMEOUT_SECONDS = 120
 # What of a command's output goes back to the agent or into the log.
 OUTPUT_CHARS = 20_000
 LOG_TAIL_CHARS = 2_000
@@ -219,13 +224,29 @@ def run_steps(phase: str, steps: list, values: dict, cwd: Optional[str], env: di
             raise StepFailed(f"{phase} step '{name}' failed ({why}): {_tail(output, 300)}")
 
 
-def run_tool(spec: dict, args: dict, values: dict, cwd: Optional[str], env: dict) -> tuple:
+def run_tool(spec: dict, args: dict, values: dict, cwd: Optional[str], env: dict,
+             gate: Optional[PaidGate] = None, heartbeat: Optional[Callable[[], None]] = None) -> tuple:
     """Run one tool call. Returns (text for the agent, ok): the exit status,
-    then the output, as the cloud runner words it."""
+    then the output, as the cloud runner words it. A tool that costs money
+    runs only once `gate` lets it; `heartbeat` keeps the call alive while
+    that waits for the person."""
     try:
         env = tool_env(spec, args, env)
     except KeyError as e:
         return f"{spec.get('name')} needs '{e.args[0]}'", False
+    if is_paid(spec):
+        if gate is None:
+            return f"Not run: {spec.get('name')} costs money and this run has no way to ask.", False
+
+        def count(command: str) -> tuple:
+            code, output, _ = run_command(render(command, values), COUNT_TIMEOUT_SECONDS, cwd, env)
+            return code == 0, output
+
+        refusal = gate.check(spec, args, count, heartbeat)
+        if refusal is not None:
+            return refusal, False
+        # The server's command refuses without it, for runners that don't ask.
+        env["PAID_APPROVED"] = "1"
     timeout = seconds(spec.get("timeout"))
     code, output, timed_out = run_command(render(str(spec.get("run") or ""), values),
                                           timeout, cwd, env)

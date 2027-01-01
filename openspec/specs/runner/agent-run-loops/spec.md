@@ -30,7 +30,7 @@ Before a row is written, the user and password of every URL in it SHALL be taken
 
 ### Requirement: The agent reads the log and the person gets it as a file
 
-The `run` server SHALL offer a `research` run the `query_log` tool, allowed without asking, which lists the log as tables, what found nothing first. When the run ends, well or not, the runner SHALL upload the same text as `query-log.md` to the run's files. A failed upload SHALL be noted in the transcript and SHALL NOT change how the run ended. An empty log is not sent.
+The `run` server SHALL offer a `research` run the `query_log` tool, allowed without asking, which lists the log as tables, what found nothing first. When the run ends, well or not, the runner SHALL upload the same text as `query-log.md` to the run's files. A failed upload SHALL be noted in the transcript and SHALL NOT change how the run ended. An empty log is not sent, nor is one of a run that lost its claim to another runner.
 
 #### Scenario: a run that fails
 
