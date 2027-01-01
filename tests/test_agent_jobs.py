@@ -122,6 +122,9 @@ def serve_until(client, done, **kw):
     thread.start()
     assert done.wait(5), "the jobs never finished"
     thread.join(5)
+    # A job reports after its run returned, on its own thread.
+    for job in [t for t in threading.enumerate() if t.name.startswith("job-")]:
+        job.join(5)
     assert not errors
 
 
