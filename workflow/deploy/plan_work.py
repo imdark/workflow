@@ -32,6 +32,8 @@ GIT_TIMEOUT = 300
 _BRANCH = re.compile(r"^\w[\w./-]{0,200}$")
 # Merges and the commit of leftovers are the runner's, not the agent's.
 _AS_RUNNER = ["-c", "user.name=NotesGraph plan", "-c", "user.email=plan@notesgraph.invalid"]
+# In the job directory: {"start": the commit before the merges, "end": the one after}.
+MERGED_FILE = "merged.json"
 EDIT_TOOLS = "Edit|Write|MultiEdit|NotebookEdit"
 
 
@@ -142,6 +144,36 @@ def head(cwd: str) -> Optional[str]:
     """The commit the checkout is on, or None outside one."""
     code, out = _git(cwd, "rev-parse", "HEAD")
     return out if code == 0 else None
+
+
+def merge_start(job_dir: Path, cwd: str) -> Optional[str]:
+    """The commit the step's merges begin from. A step started over in the
+    worktree its first attempt left stands on the merged work already: it
+    began where that attempt did."""
+    now = head(cwd)
+    try:
+        kept = json.loads((job_dir / MERGED_FILE).read_text())
+        start, end = str(kept["start"]), str(kept["end"])
+    except (OSError, ValueError, KeyError, TypeError):
+        start = end = ""
+    # Not in a worktree made again since: that one has nothing merged yet.
+    if start and _git(cwd, "merge-base", "--is-ancestor", end, "HEAD")[0] == 0:
+        return start
+    if now:
+        # Noted before the merges too, for a runner that stops during them.
+        _note_merges(job_dir, now, now)
+    return now
+
+
+def merges_done(job_dir: Path, cwd: str, start: Optional[str]) -> None:
+    """Keep where the merges began, for when the step is started over."""
+    end = head(cwd)
+    if start and end:
+        _note_merges(job_dir, start, end)
+
+
+def _note_merges(job_dir: Path, start: str, end: str) -> None:
+    (job_dir / MERGED_FILE).write_text(json.dumps({"start": start, "end": end}))
 
 
 def merged_code(cwd: str, start: Optional[str]) -> bool:

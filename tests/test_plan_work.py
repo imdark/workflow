@@ -163,6 +163,26 @@ def test_whether_merged_work_changed_code_and_when_it_cannot_tell_it_did(tmp_pat
     assert plan_work.head(str(tmp_path)) is None
 
 
+def test_where_merging_began_is_kept_while_the_worktree_is(tmp_path, origin):
+    done(checkout(tmp_path, origin, "a"), Work(branch="plan/abc/backend"), "server.ts", "api\n")
+    job, reader = tmp_path / "job", checkout(tmp_path, origin, "reader")
+    job.mkdir()
+    begin = plan_work.head(str(reader))
+    assert plan_work.merge_start(job, str(reader)) == begin
+    plan_work.prepare(str(reader), Work(merge=["plan/abc/backend"]), say)
+    # Ended between the merge and the note of it, then after both.
+    assert plan_work.merge_start(job, str(reader)) == begin
+    plan_work.merges_done(job, str(reader), begin)
+    assert plan_work.merge_start(job, str(reader)) == begin
+    # Made again without the merged work: it begins where it stands now.
+    again = checkout(tmp_path, origin, "again")
+    commit = plan_work.head(str(again))
+    plan_work.merges_done(job, str(reader), "0" * 40)
+    assert plan_work.merge_start(job, str(again)) == commit
+    (job / plan_work.MERGED_FILE).write_text("[]")
+    assert plan_work.merge_start(job, str(reader)) == plan_work.head(str(reader))
+
+
 def test_branches_that_do_not_merge_are_named_and_no_merge_is_left_half_done(tmp_path, origin):
     for name in ("a", "b"):
         done(checkout(tmp_path, origin, name), Work(branch=f"plan/abc/{name}"), "README.md", f"from {name}\n")

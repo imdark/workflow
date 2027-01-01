@@ -529,6 +529,16 @@ def test_other_plan_steps_need_no_check_of_their_own(run, ng, merges, answer, fi
     assert (ng.reports[-1]["status"], ng.reports[-1]["result"]) == ("done", answer)
 
 
+@pytest.mark.parametrize("file, ends", [("src/a.py", "error"), ("docs/guide.md", "done")])
+def test_a_review_started_over_on_the_merged_work_still_knows_what_was_merged(run, ng, merges, file, ends):
+    """Its worktree is kept: the merge is already there when it starts again."""
+    work = merges(file)
+    for _ in range(2):
+        seen = run(model="claude-code", calls=[], answer=PASS, work=work)
+        assert len(seen["sent_back"]) == (3 if ends == "error" else 0)
+        assert ng.reports[-1]["status"] == ends
+
+
 def test_the_log_is_kept_when_the_run_fails(run, ng):
     run(end="error")
     assert ng.reports[-1]["status"] == "error"
