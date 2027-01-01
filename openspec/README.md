@@ -107,6 +107,7 @@ A small change edits the spec directly. A large feature can start as a proposal 
 ### tools
 
 - `tools/browser-control`: Driving the user's own Chrome
+- `tools/code-index`: find_references and find_definition: TypeScript symbols by type, one shared process for all worktrees
 - `tools/gale-control`: The gale_* MCP tools that drive a Gale editor through NotesGraph
 - `tools/screen-control`: Seeing and driving Mac windows
 - `tools/ssh-sessions`: Shared persistent SSH sessions and their MCP tools

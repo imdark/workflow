@@ -51,6 +51,7 @@ include = ["workflow*", "commands*"]
 namespaces = true
 
 [tool.setuptools.package-data]
+"workflow" = ["*.mjs"]
 "workflow.deploy" = ["*.swift", "*.js"]
 
 [project.scripts]

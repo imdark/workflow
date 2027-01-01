@@ -23,6 +23,7 @@
 - `workflow/lint.py`: what the `lint` tool calls (`lint_repo`, `LintError`).
 - `workflow/pr.py`: what the pull request and CI tools call (`pr_summary`, `pr_list`, `pr_checks`, `pr_review`, `ci_runs`, `ci_run`, `ci_workflows`, `PrError`).
 - `workflow/gale_mcp.py`: the `gale_*` tools, registered on this server.
+- `workflow/code_index.py`: `find_references` and `find_definition`, registered on this server.
 
 ## Tests
 
@@ -38,6 +39,7 @@
 ## Related specs
 
 - `tools/gale-control`: the `gale_*` tools registered on this server.
+- `tools/code-index`: `find_references` and `find_definition`, registered on this server.
 - `notes-graph: runners/gale-bridge`: the gateway the `gale_*` tools call through.
 - `gale: platform/remote-control`: what a Gale does for each call the `gale_*` tools make.
 - `memory/memory-recall`: what a fact search and a conversation search match and return.
