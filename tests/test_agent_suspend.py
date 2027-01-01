@@ -343,8 +343,8 @@ class Server(JobClient):
         return {}
 
 
-def refusal(status):
-    error = NotesGraphError(f"HTTP {status}")
+def refusal(status, said=""):
+    error = NotesGraphError(f"GET /api/registry/x failed: {status} {said}")
     error.status = status
     return error
 
@@ -425,7 +425,7 @@ def test_a_run_claimed_before_its_answer_is_given_back_untouched(device):
     run, job_dir, argvs = device
     suspended_once(run)
     kept = (job_dir / suspend.SUSPENDED_FILE).read_text()
-    for error in (None, refusal(500)):
+    for error in (None, refusal(500), refusal(404, '{"error":"Registry API is not enabled"}')):
         server = Server()
         server.question_error = error
         with pytest.raises(RunSuspended):
@@ -438,7 +438,7 @@ def test_a_run_whose_question_is_gone_goes_on_without_an_answer(device):
     run, _, _ = device
     suspended_once(run)
     server = Server()
-    server.question_error = refusal(404)
+    server.question_error = refusal(404, """{"error":"No question 'q1' on job 'job1'"}""")
     assert "ask again" in json.loads(run(server)["result"])["told"]
 
 
@@ -654,16 +654,21 @@ def test_a_run_that_moved_away_no_longer_holds_the_worktree(device, tmp_path):
     assert not tree.exists()
 
 
-def test_a_server_that_cannot_be_reached_sweeps_nothing(tmp_path, monkeypatch):
+@pytest.mark.parametrize("error, swept", [
+    (NotesGraphError("out of reach"), 0),
+    (refusal(404, '{"error":"Registry API is not enabled on this server"}'), 0),
+    (refusal(404, "<html>Not Found</html>"), 0),
+    (refusal(404, """{"error":"No job 'job1' in this workspace"}"""), 1)])
+def test_only_a_job_the_server_says_is_gone_is_swept(tmp_path, monkeypatch, error, swept):
     monkeypatch.setattr(jobs, "JOB_ROOT", tmp_path)
     job_dir = leave_suspended(tmp_path, "job1")
     server = Server()
 
-    def down(job_id):
-        raise NotesGraphError("out of reach")
-    server.get_job = down
-    assert jobs.sweep_suspended(server, lambda job_id: False) == 0
-    assert suspend.read_suspended(job_dir)
+    def fail(job_id):
+        raise error
+    server.get_job = fail
+    assert jobs.sweep_suspended(server, lambda job_id: False) == swept
+    assert bool(suspend.read_suspended(job_dir)) == (not swept)
 
 
 def test_the_teardown_put_off_runs_when_the_run_is_dropped(tmp_path, monkeypatch):

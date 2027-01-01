@@ -1393,6 +1393,12 @@ class RunSuspended(Exception):
         self.pending = ""
 
 
+def _says_gone(error: NotesGraphError, what: str) -> bool:
+    """Whether NotesGraph itself says it has no such job or question. Another
+    404 (the API switched off, a proxy's page) says nothing about it."""
+    return getattr(error, "status", None) == 404 and f"No {what} '" in str(error)
+
+
 def _answer_to(client: Optional["JobClient"], job: Job, saved: dict) -> Optional[dict]:
     """The answer a suspended run waited for; None when its question is gone.
     Raises RunSuspended when there is none yet, or NotesGraph can't say."""
@@ -1402,7 +1408,7 @@ def _answer_to(client: Optional["JobClient"], job: Job, saved: dict) -> Optional
     try:
         answer = client.question(job.id, question_id)
     except NotesGraphError as e:
-        if getattr(e, "status", None) == 404:
+        if _says_gone(e, "question"):
             return None
         raise RunSuspended(question_id) from e
     if not answer.get("answeredAt"):
@@ -1485,7 +1491,7 @@ def sweep_suspended(client: "JobClient", busy: Callable[[str], bool]) -> int:
         try:
             status = client.get_job(job_dir.name).get("status")
         except NotesGraphError as e:
-            if getattr(e, "status", None) != 404:
+            if not _says_gone(e, "job"):
                 continue
             status = "gone"
         if status in ("done", "error", "cancelled", "moved", "gone") and not busy(job_dir.name):
