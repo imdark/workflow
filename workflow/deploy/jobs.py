@@ -37,8 +37,8 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable, Optional
 
-from workflow.deploy import (approval_gate, automations, checkpoint, loop_gate, query_log,
-                             suspend)
+from workflow.deploy import (approval_gate, automations, available, checkpoint, loop_gate,
+                             query_log, suspend)
 from workflow.deploy.agent_mcp import Questions
 from workflow.deploy.notes import NotesReader
 from workflow.deploy.paid import is_paid
@@ -1943,6 +1943,8 @@ def run_job(job: Job, config: Optional[dict] = None, timeout: Optional[int] = No
              "cwd": str(workdir) if workdir else None,
              **({"claude": True} if job.model in CLAUDE_MODELS or profiled else {}),
              **({"automation": automation} if automation else {}),
+             # Checked by job_exec, as setup may install what is missing now.
+             **({"available": available.facts(job.profile, bool(tools_spec))} if claude_job else {}),
              **({"resumed": True} if resume else {}),
              **({"followsUp": job.continues} if followed else {}),
              **({"work": job.work} if job.work is not None else {}),

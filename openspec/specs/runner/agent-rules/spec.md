@@ -56,6 +56,11 @@ When there are rules, the runner SHALL add them after the system prompt, whether
 - **WHEN** the rules are empty and the prompt is "Be helpful."
 - **THEN** the prompt is unchanged
 
+#### Scenario: what is available goes after the rules
+
+- **WHEN** a Claude Code job with rules starts
+- **THEN** its process adds the "Available here" block after them (see `runner/agent-job-runner`)
+
 ### Requirement: Subagents get the rules too
 
 When there are rules, the context every subagent is handed at its start (the `SubagentStart` hook, kept in `SubagentStart.json` in the job folder) SHALL end with the same rules, under words that say the user keeps them in a note titled "Agent rules" and to follow them as they apply to the subagent's part of the work. With no rules that context SHALL NOT mention the note.

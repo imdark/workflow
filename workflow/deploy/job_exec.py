@@ -19,6 +19,8 @@ Files in <job-dir>:
                  "caffeinate"?: true to keep the Mac awake while it runs,
                      setup and teardown included,
                  "job"?: {...what the checkpoint manifest names it by},
+                 "available"?: what to check, once setup is done, for the
+                     block that ends the system prompt (see available),
                  "suspend"?: {"afterMs", "url", "workspace", "attempt"}:
                      suspend it once a question has waited that long (see
                      suspend); `attempt` marks what this go leaves,
@@ -53,7 +55,7 @@ from workflow.deploy.api_key import (
 from workflow.deploy.profile_automation import (SECRET_ENV, TOOLS_FILE, handed_over,
                                                 kill_running, retarget_tools, run_steps,
                                                 write_private)
-from workflow.deploy import loop_gate, plan_work, push_guard, suspend
+from workflow.deploy import available, loop_gate, plan_work, push_guard, suspend
 from workflow.deploy.run_changes import ChangeRecorder, git_changes
 
 # How long a finished session stays open for someone to read. The runner
@@ -443,6 +445,18 @@ def run(job_dir: Path, out: TextIO = sys.stdout) -> int:
             if stop.requested:
                 raise _Stopped()
             base_env = dict(os.environ)
+            if "available" in spec and available.PROMPT_FLAG in argv:
+                try:
+                    here = available.look(spec["available"], job_dir / "mcp.json",
+                                          agent_env(base_env, extra_env), cwd)
+                    argv = available.with_block(argv, available.block(here))
+                    missing = available.missing_line(here)
+                except _Stopped:
+                    raise
+                except Exception as e:  # noqa: BLE001 - the run goes on without the block
+                    missing = f"  Could not check what is available here: {e or type(e).__name__}"
+                if missing and not silent:
+                    narrator.say(missing)
             while True:
                 if limit:
                     talk = suspend.ClaudeTalk(job_dir, limit["afterMs"] / 1000)

@@ -175,14 +175,15 @@ def test_it_speaks_enough_mcp_to_be_loaded():
 def test_a_waiting_question_sends_progress_so_claude_code_does_not_give_up(inventory):
     # Claude Code aborts a tool call silent for its idle timeout; progress
     # on the call's token resets that, so a person can take hours.
-    inv = inventory(answer="My son, 7", answer_after=0.4)
+    # The heartbeat is ten polls long: on a busy Mac a 50 ms sleep can take 200.
+    inv = inventory(answer="My son, 7", answer_after=1.2)
     sent = []
     message = {"jsonrpc": "2.0", "id": 7, "method": "tools/call",
                "params": {"name": "ask_user", "arguments": {"question": "Who is Cosmo?"},
                           "_meta": {"progressToken": "tok-1"}}}
     real = agent_mcp.progress_heartbeat
     try:
-        agent_mcp.progress_heartbeat = lambda params, send: real(params, send, every=0.1)
+        agent_mcp.progress_heartbeat = lambda params, send: real(params, send, every=0.5)
         response = agent_mcp.handle(inv.questions(), message, sent.append)
     finally:
         agent_mcp.progress_heartbeat = real
