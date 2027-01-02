@@ -339,7 +339,8 @@ def test_an_update_does_not_wait_for_ever_on_an_idle_session(monkeypatch):
 
 def test_an_update_waits_on_a_session_in_use_but_only_so_long(monkeypatch):
     busy = "sh -c 'while :; do echo tick; sleep 0.05; done'"
-    events, exits, out = drain(monkeypatch, busy, drain_idle=0.5, drain_max=1.5)
+    # Time for 16 ticks even on a busy Mac, where one can take 200 ms.
+    events, exits, out = drain(monkeypatch, busy, drain_idle=0.5, drain_max=5)
     # It kept printing, so idleness never ended it: the cap did.
     assert "cutting" in events and out.count("tick") > 15
     assert exits and exits[0] != 0
