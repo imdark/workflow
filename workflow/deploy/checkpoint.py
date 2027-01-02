@@ -22,8 +22,9 @@ Files in <job-dir>:
         work.bundle      git bundle of the snapshot (see `bundle_range`)
         session.jsonl    a copy of Claude's session transcript
 
-A checkpoint holds no secrets: mcp.json (the NotesGraph token) is never in
-it, and .gitignore'd files (.env, node_modules) are left out of the bundle.
+A checkpoint holds no secrets: mcp.json and notesgraph-auth.json (the
+NotesGraph tokens) are never in it, and .gitignore'd files (.env,
+node_modules) are left out of the bundle.
 """
 
 import json

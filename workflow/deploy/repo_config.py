@@ -234,9 +234,14 @@ SECRET_FILES = (
 )
 
 
+# In the job folder: the header with the run's own NotesGraph token (see
+# jobs.notesgraph_mcp).
+RUN_TOKEN_FILE = "notesgraph-auth.json"
+
+
 def secret_denies(job_dir: Path) -> list:
     """Deny rules for the files that hold secrets, the run's own included:
-    mcp.json has the NotesGraph token, cmd.json the environment it starts
-    with (an API key, a profile's tokens)."""
-    own = [f"/{job_dir}/{name}" for name in ("mcp.json", "cmd.json")]
+    mcp.json has the runner's NotesGraph token, RUN_TOKEN_FILE the run's,
+    cmd.json the environment it starts with (an API key, a profile's tokens)."""
+    own = [f"/{job_dir}/{name}" for name in ("mcp.json", "cmd.json", RUN_TOKEN_FILE)]
     return [f"Read({path})" for path in (*SECRET_FILES, *own)]

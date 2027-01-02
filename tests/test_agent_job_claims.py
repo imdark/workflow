@@ -6,6 +6,7 @@ report whose `claim` is not the current one is answered 409. Only the HTTP
 layer is replaced, so what is checked is what goes over the wire.
 """
 
+import json
 import os
 import shutil
 import signal
@@ -312,6 +313,42 @@ def test_a_job_handed_back_to_its_own_runner_goes_on(monkeypatch, events, discar
         ("running", 1), ("running", 2), ("done", 2)]
     assert server.refused == [] and "lost" not in events.seen
     assert events.seen.count("claimed") == 1
+
+
+@pytest.mark.parametrize("renewed, sent", [("ut_2", "Bearer ut_2"), (None, "Bearer t")])
+def test_a_job_handed_back_gets_the_token_of_its_new_claim(
+        monkeypatch, events, discarded, job_root, renewed, sent):
+    """Claiming the job again revoked the token its agent works with."""
+    reclaimed = threading.Event()
+    seen = []
+
+    def run_job(job, config=None, on_tick=None, **kw):
+        folder = job_root / job.id
+        folder.mkdir(parents=True)
+        path = jobs.write_run_token(folder, job.run_token)
+        seen.append(json.loads(path.read_text())["Authorization"])
+        server.job["runToken"] = renewed
+        server.queue.append("job1")
+        assert reclaimed.wait(5)
+        seen.append(json.loads(path.read_text())["Authorization"])
+        assert path.stat().st_mode & 0o777 == 0o600
+        return {"result": "ok", "steps": 1, "session": None}
+    monkeypatch.setattr(jobs, "run_job", run_job)
+    server = Registry(runToken="ut_1")
+
+    def on_event(kind, job=None, detail=""):
+        events(kind, job, detail)
+        if kind == "error" and "claimed again" in str(job):
+            reclaimed.set()
+    serve(server, "laptop", poll_seconds=0.01, on_event=on_event,
+          stop_when=reclaimed.is_set)
+    assert seen == ["Bearer ut_1", sent]
+
+
+def test_a_run_on_the_runners_token_is_left_on_it(job_root):
+    (job_root / "job1").mkdir(parents=True)
+    jobs.renew_run_token(jobs.Job.from_payload({"id": "job1", "runToken": "ut_2"}), Registry())
+    assert list((job_root / "job1").iterdir()) == []
 
 
 def test_a_report_that_beats_the_answer_to_the_new_claim_is_sent_again(

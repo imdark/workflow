@@ -26,12 +26,12 @@
 
 ### Requirement: Jobs are claimed by polling the registry
 
-The runner SHALL claim work with `POST /api/registry/workspaces/<workspace>/devices/<device>/jobs/claim`, sending `runnerId` (`<hostname>-<start time>`), `leaseSeconds: 300` and the `kinds` it takes, with the NotesGraph token as a Bearer header. When the answer holds no job it SHALL wait `--interval` seconds (default 5) and ask again. With `--once` it SHALL run at most one job, print "Ran N job(s)" and exit.
+The runner SHALL claim work with `POST /api/registry/workspaces/<workspace>/devices/<device>/jobs/claim`, sending `runnerId` (`<hostname>-<start time>`), `leaseSeconds: 300`, the `kinds` it takes and `runToken: true` (asking for a token of the run's own with an agent job), with the runner's NotesGraph token as a Bearer header. When the answer holds no job it SHALL wait `--interval` seconds (default 5) and ask again. With `--once` it SHALL run at most one job, print "Ran N job(s)" and exit.
 
 #### Scenario: the claim request
 
 - **WHEN** the runner `runner-1` claims for device `laptop` in workspace `ws-1`
-- **THEN** it posts to `/api/registry/workspaces/ws-1/devices/laptop/jobs/claim` with `runnerId` `runner-1`
+- **THEN** it posts to `/api/registry/workspaces/ws-1/devices/laptop/jobs/claim` with `runnerId` `runner-1` and `runToken` true
 
 #### Scenario: an idle device
 
@@ -102,6 +102,15 @@ When a claim returns a job that this runner is still running (its lease lapsed a
 
 - **WHEN** the queue returns `j1`, then `j1` again while it runs, then `j2`
 - **THEN** `j1` is started once and `j2` once
+
+### Requirement: A run claimed again here gets its new token
+
+The server revokes a run's token when the run is claimed again. When a claim returns a job that this runner is still running with a token of its own, the runner SHALL replace the token in `notesgraph-auth.json` with the claim's `runToken`, or with the runner's own token when the claim has none. A run that started on the runner's token SHALL stay on it.
+
+#### Scenario: a running job comes back with a new token
+
+- **WHEN** a job runs with `runToken` `ut_1` and this runner's next claim returns it with `ut_2`
+- **THEN** `notesgraph-auth.json` holds `Bearer ut_2` while the run goes on
 
 ### Requirement: Every report carries the claim the runner holds
 
@@ -185,12 +194,21 @@ When the `done` report of a finished run, of kind `automation` too, gets no answ
 
 ### Requirement: Each job has its own folder
 
-A job SHALL keep its files in `~/.wf/agent-jobs/<job id>/`: `cmd.json` (what to run, readable by the owner only), `log.txt` (the transcript), `result.json`, and `exit_code`, written last and by rename, whose presence means the run is over. A new attempt at the same job SHALL first delete `log.txt`, `result.json`, `exit_code`, `stopped` and every `waiting-*` file. `mcp.json`, which holds the NotesGraph token, SHALL be mode 0600 and SHALL be deleted when the run ends.
+A job SHALL keep its files in `~/.wf/agent-jobs/<job id>/`: `cmd.json` (what to run, readable by the owner only), `log.txt` (the transcript), `result.json`, and `exit_code`, written last and by rename, whose presence means the run is over. A new attempt at the same job SHALL first delete `log.txt`, `result.json`, `exit_code`, `stopped` and every `waiting-*` file.
+
+#### Scenario: a second attempt starts clean
+
+- **WHEN** a job is run again in a folder that holds `exit_code` from its first attempt
+- **THEN** that `exit_code` is deleted before the job starts
+
+### Requirement: A job's token files are private and short-lived
+
+`mcp.json`, which holds the runner's NotesGraph token, and `notesgraph-auth.json`, which holds the run's own, SHALL be mode 0600 and SHALL be deleted when the run ends.
 
 #### Scenario: the token file is removed after the run
 
 - **WHEN** a workflow job with id `job-1234abcd` finishes
-- **THEN** `job-1234abcd/mcp.json` no longer exists
+- **THEN** `job-1234abcd/mcp.json` and `job-1234abcd/notesgraph-auth.json` no longer exist
 
 #### Scenario: the token file is private
 
@@ -442,17 +460,26 @@ A Claude Code job SHALL run `claude --print --verbose --output-format stream-jso
 
 ### Requirement: Claude Code gets NotesGraph, the run server and the run's identity
 
-`mcp.json` SHALL define `notesgraph` (HTTP, `<url>/api/workspaces/<workspace>/mcp`, the token as Bearer, and the header `x-notesgraph-run: <job id>`) and `run` (the stdio server of `runner/agent-run-interaction`, with a timeout of 2,147,483,647 ms), plus `automation` when the profile brings tools. The agent's environment SHALL hold `MCP_TOOL_TIMEOUT` (the profile's `toolTimeoutMs`, else 24 hours in ms), `NOTESGRAPH_RUN`, `NOTESGRAPH_RUN_URL` and, when the job has a title, `NOTESGRAPH_RUN_TITLE`.
+`mcp.json` SHALL define `notesgraph` (HTTP, `<url>/api/workspaces/<workspace>/mcp`, and the header `x-notesgraph-run: <job id>`) and `run` (the stdio server of `runner/agent-run-interaction`, with a timeout of 2,147,483,647 ms), plus `automation` when the profile brings tools. The agent's environment SHALL hold `MCP_TOOL_TIMEOUT` (the profile's `toolTimeoutMs`, else 24 hours in ms), `NOTESGRAPH_RUN`, `NOTESGRAPH_RUN_URL` and, when the job has a title, `NOTESGRAPH_RUN_TITLE`.
 
 #### Scenario: the MCP config
 
-- **WHEN** the command is built for job `job-1234abcd` in workspace `ws-1`
-- **THEN** `notesgraph` points at `/api/workspaces/ws-1/mcp` with the token and `x-notesgraph-run: job-1234abcd`, `run` has `NG_JOB` `job-1234abcd` and timeout 2147483647, and `notesgraph` has no timeout
+- **WHEN** the command is built for job `job-1234abcd`, which has no `runToken`, in workspace `ws-1`
+- **THEN** `notesgraph` points at `/api/workspaces/ws-1/mcp` with the runner's token and `x-notesgraph-run: job-1234abcd`, `run` has `NG_JOB` `job-1234abcd` and timeout 2147483647, and `notesgraph` has no timeout
 
 #### Scenario: the run's identity
 
 - **WHEN** the job is titled "Find a show"
 - **THEN** the environment has `NOTESGRAPH_RUN` `job-1234abcd`, `NOTESGRAPH_RUN_TITLE` "Find a show" and `NOTESGRAPH_RUN_URL` ending `/workspace/ws-1/agents?job=job-1234abcd`
+
+### Requirement: The agent's NotesGraph tools use the run's own token
+
+When the claim gave the job a `runToken`, `notesgraph` SHALL sign in with that token, through a `headersHelper` that prints `notesgraph-auth.json` from the job folder, and SHALL have no fixed `Authorization` header. Otherwise (an older server, or no token could be made) it SHALL have the runner's own token as a fixed Bearer header. The `run` server and the hooks SHALL use the runner's own token either way.
+
+#### Scenario: the run has a token of its own
+
+- **WHEN** the job came with `runToken` `ut_run` and the runner's token is `pat`
+- **THEN** `notesgraph`'s helper prints `Authorization: Bearer ut_run` as JSON, `pat` is nowhere in `notesgraph`, and `run` has `NG_TOKEN` `pat`
 
 ### Requirement: Only a short list of tools runs without asking
 

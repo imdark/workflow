@@ -166,12 +166,12 @@ wf SHALL give every agent run, in its `--settings`, `permissions.deny` rules `Re
 
 ### Requirement: A run is refused its own token files
 
-wf SHALL also deny the run `Read` of `mcp.json` and `cmd.json` in its own job folder, which hold the NotesGraph token and the environment the run starts with.
+wf SHALL also deny the run `Read` of `mcp.json`, `notesgraph-auth.json` and `cmd.json` in its own job folder, which hold the runner's NotesGraph token, the run's own and the environment the run starts with.
 
 #### Scenario: the run's job folder
 
 - **WHEN** wf builds the settings for an agent run
-- **THEN** the deny list holds a `Read` rule for the job folder's `mcp.json` and one for its `cmd.json`
+- **THEN** the deny list holds a `Read` rule for each of the job folder's `mcp.json`, `notesgraph-auth.json` and `cmd.json`
 
 ### Requirement: A run outside a checkout brings nothing from a repository
 
