@@ -475,7 +475,7 @@ When the job carries a profile, its `systemPrompt` SHALL replace the built-in sy
 #### Scenario: the server's prompt and tools
 
 - **WHEN** the profile has the system prompt "Be the agent the server says.", three allowed tools and `toolTimeoutMs` 1234
-- **THEN** that is the appended system prompt, the allowed tools are those three plus the always-added ones, and `MCP_TOOL_TIMEOUT` is "1234"
+- **THEN** that is the appended system prompt (the "Available here" block is added to it after setup), the allowed tools are those three plus the always-added ones, and `MCP_TOOL_TIMEOUT` is "1234"
 
 #### Scenario: one skill is gone
 
@@ -504,6 +504,57 @@ Without a profile, the text appended to Claude Code's system prompt SHALL tell t
 
 - **WHEN** a claude-code or workflow job with no profile is started
 - **THEN** the appended system prompt names `mcp__run__ask_user`, "Agent memory", `keyword_search` and `wf lint --fix`
+
+### Requirement: The system prompt ends with what is available to the run
+
+Each time a Claude Code job starts or goes on, its process SHALL, once setup is done, end the appended system prompt with a block headed "## Available here". It lists the device, commands, MCP servers, the profile's own commands, workspace automations and secrets, and leaves out a line with nothing to say. What is missing SHALL also be named on one "Missing here:" line of the transcript, except when a run goes on after a suspension.
+
+#### Scenario: where each line comes from
+
+- **WHEN** the block is built
+- **THEN** the device, the skills' commands and the secrets come from the profile's `surroundings`, the other commands from its automation's `requires`, the servers from `mcp.json`, and the workspace automations from NotesGraph's own tool list
+
+#### Scenario: a tool and a secret are missing
+
+- **WHEN** a skill "pdf" declares the command `no-such-tool` and the secret `PDF_KEY`, and this machine has neither
+- **THEN** the block has "no-such-tool MISSING (skill pdf)" and "PDF_KEY NOT SET (pdf)", and the transcript has "Missing here: no-such-tool, PDF_KEY (not set)"
+
+#### Scenario: setup installs the tool
+
+- **WHEN** a setup step installs a command the profile requires
+- **THEN** the block has it as present
+
+### Requirement: Commands are looked up, and a skill's is never run
+
+The job's process SHALL look for each command with `command -v`, with only `PATH`, `HOME`, `LANG` and `TMPDIR` in its environment, and give it as present or MISSING. Only a command the profile requires in a minimum version SHALL be run, for its `--version`; it is TOO OLD when that is lower or cannot be read. A name that is not a plain command name SHALL never reach the shell.
+
+#### Scenario: the lookup itself fails
+
+- **WHEN** the lookup fails or takes over 10 seconds
+- **THEN** each command is given as "could not be checked", not MISSING
+
+#### Scenario: a name that holds shell code
+
+- **WHEN** a skill declares the command `x; touch ran`
+- **THEN** nothing is run and the block does not name it
+
+### Requirement: The block never holds a secret's value
+
+The job's process SHALL give each secret the skills declare as set or NOT SET in the environment the agent starts with, and say when one that is not set is saved in the workspace, since agent runs are not given workspace secrets. It SHALL NOT put a value in the block or the transcript.
+
+#### Scenario: a secret that is set
+
+- **WHEN** a skill "pdf" declares `PDF_KEY` and the agent's environment has it
+- **THEN** the block has "PDF_KEY set (pdf)" and not its value
+
+### Requirement: A run starts even when what is available cannot be read
+
+A profile without `surroundings`, one that cannot be read, or a NotesGraph tool list that fails or takes over 10 seconds SHALL NOT stop the run.
+
+#### Scenario: NotesGraph's tool list cannot be read
+
+- **WHEN** the workspace's MCP endpoint answers `tools/list` with an error
+- **THEN** the run starts, and the block has "notesgraph (its tool list could not be read)"
 
 ### Requirement: Every subagent is given a brief at its start
 

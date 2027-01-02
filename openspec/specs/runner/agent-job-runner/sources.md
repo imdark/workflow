@@ -4,6 +4,7 @@
 
 - `workflow/deploy/jobs.py`: the runner. `JobClient` (claim, report with the claim held, read a job), `ClaimLost`, `serve` (the claim loop and its slots), `run_job` and `_watch` (prepare a job by its model, launch it, follow it), `_Reporter` (transcript and lease), `_run_claimed` (the final report), `claude_code_argv`, `run_settings`, `research_argv`, `command_argv`, `_provider_argv`, `start_job_task`, `job_workdir`, `job_home`, `_prompt`, `model_route`, `profile_skills_plugin`, `keep_awake`, `follow_log`, and the built-in prompts.
 - `workflow/deploy/job_exec.py`: the process inside the tmux session. `Narrator` (the transcript and the outcome), `run` (the opening lines, setup, the agent, stop handling, `result.json`, `exit_code`), `_record_crash`, `keep_awake`, the 10 minute linger in `main`.
+- `workflow/deploy/available.py`: the "Available here" block: what `run_job` puts in `cmd.json` for it (`facts`), and what `job_exec` checks and adds after setup (`look`, `block`, `missing_line`, `with_block`). The cloud runner's is notes-graph `tools/agent-runner/src/available.ts`.
 - `workflow/cli_agent.py`: `wf agent serve`, `attach`, `logs` and `jobs`, the lines `serve` prints for each event, and `_client_and_device`, which finds the workspace and the device.
 - `workflow/deploy/prereqs.py`: the tmux check and its install message.
 - `workflow/session.py`: `task_home`, `RepoNotHere`, `is_blocked`, `TaskBlocked`, `start_in_worktree`, `apply_claude_env`, used to route and start a job.
@@ -19,6 +20,7 @@
 - `tests/test_agent_jobs.py`: claiming, slots, the reporter, the prompt, narration, command jobs, routing of the model choice, cost and changes in reports, keeping a Mac awake.
 - `tests/test_agent_job_claims.py`: the claim sent with each report, a run whose claim is lost, a job given to its own runner again, two runners on one machine (with tmux and without), the tries at a finished run's report.
 - `tests/test_agent_claude_code.py`: the Claude Code command line, `mcp.json`, allowed tools, profiles and their skills, research and OmniSeek, workflow jobs as tasks, the claude-code worktree, the time limit and waiting markers.
+- `tests/test_agent_available.py`: the "Available here" block, from the job's profile to the prompt the agent starts with.
 - `tests/test_agent_logs.py`: `wf agent logs` and following a job.
 - `tests/test_agent_prereqs.py`: `wf agent serve` refuses to start without tmux.
 - `tests/test_automations.py`: the claim's `kinds` and the fall back on a 403.
