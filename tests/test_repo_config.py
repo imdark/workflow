@@ -196,7 +196,8 @@ def test_a_run_is_refused_the_files_that_hold_secrets(tmp_path):
     deny = json.loads(argv[argv.index("--settings") + 1])["permissions"]["deny"]
     for rule in ("Read(~/.ssh/**)", "Read(~/.aws/**)", "Read(~/.config/gh/**)",
                  "Read(//**/.env)", "Read(//**/.env.local)", "Read(//**/.credentials.json)",
-                 f"Read(/{tmp_path}/mcp.json)", f"Read(/{tmp_path}/cmd.json)"):
+                 f"Read(/{tmp_path}/mcp.json)", f"Read(/{tmp_path}/cmd.json)",
+                 f"Read(/{tmp_path}/notesgraph-auth.json)"):
         assert rule in deny, rule
     # A template is how a run learns which variables there are.
     assert not any("example" in rule or rule.endswith(".env*)") for rule in deny)

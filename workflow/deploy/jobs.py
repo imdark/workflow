@@ -33,7 +33,7 @@ import time
 import urllib.error
 import urllib.request
 import uuid
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -44,8 +44,8 @@ from workflow.deploy.notes import NotesReader
 from workflow.deploy.paid import is_paid
 from workflow.deploy.push_guard import TIMEOUT_SECONDS as PUSH_TIMEOUT_SECONDS
 from workflow.deploy.registry.notesgraph import NotesGraphError, load_token
-from workflow.deploy.repo_config import (repo_instructions, repo_plugin, secret_denies,
-                                         subagent_repo_note, without_grants)
+from workflow.deploy.repo_config import (RUN_TOKEN_FILE, repo_instructions, repo_plugin,
+                                         secret_denies, subagent_repo_note, without_grants)
 from workflow.net import NETWORK_ERRORS
 from workflow.own_module import module_args
 from workflow.rules_scope import SCOPED_SENTENCE, filter_rules, has_kept_scope
@@ -108,6 +108,10 @@ class Job:
     suspend_after_ms: Optional[int] = None
     # The id of the run on another device this one goes on from.
     moved_from: Optional[str] = None
+    # The run's own NotesGraph token, for what the agent itself calls: it may
+    # act on this run only. Claims only; None from an older server, or when
+    # the server could not make one. Out of the repr, which can reach a log.
+    run_token: Optional[str] = field(default=None, repr=False)
 
     @classmethod
     def from_payload(cls, payload: dict) -> "Job":
@@ -131,6 +135,7 @@ class Job:
             suspend_after_ms=(int(payload["suspendAfterMs"])
                               if payload.get("suspendAfterMs") is not None else None),
             moved_from=payload.get("movedFrom") or None,
+            run_token=payload.get("runToken") or None,
         )
 
 
@@ -230,7 +235,9 @@ class JobClient:
             payload = self._request(
                 "POST", f"{self._base()}/devices/{device_key}/jobs/claim",
                 {"runnerId": runner_id, "leaseSeconds": LEASE_SECONDS,
-                 "kinds": kinds},
+                 "kinds": kinds,
+                 # A token of the run's own with an agent job (Job.run_token).
+                 "runToken": True},
             )
         except NotesGraphError as e:
             if not self.take_automations or getattr(e, "status", None) != 403:
@@ -932,6 +939,50 @@ def route_line(route: dict) -> str:
     return f"  Model: {route['model']}, effort {route['effort']}{reasons}."
 
 
+def write_run_token(job_dir: Path, token: str) -> Path:
+    """Put the Authorization header the agent sends NotesGraph in its file.
+
+    Swapped in whole: Claude Code may be reading it (see notesgraph_mcp)."""
+    from workflow.deploy.profile_automation import write_private
+    path = job_dir / RUN_TOKEN_FILE
+    new = path.with_suffix(".new")
+    write_private(new, {"Authorization": f"Bearer {token}"})
+    os.replace(new, path)
+    return path
+
+
+def renew_run_token(job: Job, client: "JobClient") -> None:
+    """Hand a run going on here the token its new claim came with: that claim
+    revoked the one it had. A run that started without one is left as it is."""
+    job_dir = JOB_ROOT / job.id
+    if (job_dir / RUN_TOKEN_FILE).exists():
+        write_run_token(job_dir, job.run_token or client.token)
+
+
+def notesgraph_mcp(job: Job, job_dir: Path, client: "JobClient") -> dict:
+    """NotesGraph's own MCP endpoint, for the agent: with the run's own token,
+    which may act on this run only, or as the runner's user when the claim
+    brought none. The run header makes each edit's "Edited via MCP" stamp link
+    this run.
+
+    The run's token is read from its file by a headersHelper, not given as a
+    header: a token can be replaced while the run goes on (renew_run_token).
+    On a 401 Claude Code runs the helper again and retries the call, where a
+    fixed header leaves every later call refused. It tries once: a call made
+    after the old token is revoked and before the new one is in the file
+    disconnects NotesGraph for the rest of the run (both seen on 2.1.358)."""
+    from workflow import run_origin
+    server = {"type": "http",
+              "url": f"{client.url}/api/workspaces/{client.workspace}/mcp",
+              "headers": {run_origin.RUN_HEADER: job.id}}
+    if job.run_token:
+        path = write_run_token(job_dir, job.run_token)
+        server["headersHelper"] = f"cat {shlex.quote(str(path))}"
+    else:
+        server["headers"]["Authorization"] = f"Bearer {client.token}"
+    return server
+
+
 def claude_code_argv(job: Job, prompt: str, job_dir: Path,
                      client: "JobClient", plugin_dir: Optional[Path] = None,
                      extra_mcp: Optional[dict] = None,
@@ -942,8 +993,10 @@ def claude_code_argv(job: Job, prompt: str, job_dir: Path,
                      workdir: Optional[Path] = None) -> tuple:
     """Claude Code with NotesGraph's tools and a way to ask the user.
 
-    Returns (argv, env). The MCP config carries the NotesGraph token, so it
-    is written owner-only and removed when the run ends (see run_job).
+    Returns (argv, env). The MCP config carries the runner's NotesGraph token
+    (for the `run` server and the hooks, the runner's side of the run), so it
+    is written owner-only and removed when the run ends (see run_job). The
+    agent's own calls to NotesGraph use the run's token (see notesgraph_mcp).
     `plugin_dir` carries the task's wf skills, as `wf ai` passes them.
     `extra_mcp`, `extra_allowed` and `extra_prompt` add MCP servers,
     pre-approved tools and system prompt for a variant (see research_argv).
@@ -982,15 +1035,11 @@ def claude_code_argv(job: Job, prompt: str, job_dir: Path,
     log_queries = "omniseek" in (extra_mcp or {})
     from workflow import run_origin
 
+    # Raises on a gate it can't read: before a token is on disk, as only a
+    # run that started removes it.
+    gates = approval_gate.gates_of(job.profile)
     mcp_config = {"mcpServers": {
-        # NotesGraph's own MCP endpoint, as the user who owns this runner. The
-        # run header makes each edit's "Edited via MCP" stamp link this run.
-        "notesgraph": {
-            "type": "http",
-            "url": f"{client.url}/api/workspaces/{client.workspace}/mcp",
-            "headers": {"Authorization": f"Bearer {client.token}",
-                        run_origin.RUN_HEADER: job.id},
-        },
+        "notesgraph": notesgraph_mcp(job, job_dir, client),
         "run": {
             "type": "stdio",
             "command": sys.executable,
@@ -1002,9 +1051,6 @@ def claude_code_argv(job: Job, prompt: str, job_dir: Path,
         **automation_mcp,
         **(extra_mcp or {}),
     }}
-    # Raises on a gate it can't read: before the token is on disk, as only a
-    # run that started removes it.
-    gates = approval_gate.gates_of(job.profile)
     fd = os.open(mcp_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w") as f:
         json.dump(mcp_config, f)
@@ -1996,8 +2042,9 @@ def run_job(job: Job, config: Optional[dict] = None, timeout: Optional[int] = No
             # Another runner's now: the files, the worktree and the mark on
             # the repo are in use by its run.
             if not folder.taken_over():
-                # Holds the NotesGraph token; nothing needs it once the run is over.
-                (job_dir / "mcp.json").unlink(missing_ok=True)
+                # They hold NotesGraph tokens; nothing needs them once the run is over.
+                for name in ("mcp.json", RUN_TOKEN_FILE):
+                    (job_dir / name).unlink(missing_ok=True)
                 if not lost:
                     (job_dir / suspend.GRANTED_FILE).unlink(missing_ok=True)
                 if not kept:
@@ -2641,6 +2688,10 @@ def serve(client: JobClient, device_key: str, runner_id: Optional[str] = None,
             # The copy already running keeps reporting, now with the new claim
             # (see JobClient.claim), which renews the lease.
             release()
+            try:
+                renew_run_token(job, client)
+            except OSError as e:
+                emit("error", f"{job.id[:8]} did not get its new NotesGraph token: {e}")
             emit("error", f"{job.id[:8]} was claimed again while running here; left running")
             continue
         if once:

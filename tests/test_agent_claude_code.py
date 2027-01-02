@@ -613,6 +613,40 @@ def test_the_agent_knows_its_run_and_notesgraph_hears_which_run_is_calling(tmp_p
     assert config["notesgraph"]["headers"]["x-notesgraph-run"] == "job-1234abcd"
 
 
+def notesgraph_header(config):
+    """The Authorization header Claude Code would send, as its helper gives it."""
+    out = subprocess.run(config["notesgraph"]["headersHelper"], shell=True,
+                         capture_output=True, text=True, check=True).stdout
+    return json.loads(out)["Authorization"]
+
+
+def test_the_agent_calls_notesgraph_with_the_runs_own_token(tmp_path):
+    job_dir = tmp_path / "a job's folder"
+    job_dir.mkdir()
+    run = job(runToken="ut_run")
+    argv, env = claude_code_argv(run, "Do it", job_dir, client())
+
+    config = json.loads((job_dir / "mcp.json").read_text())["mcpServers"]
+    assert notesgraph_header(config) == "Bearer ut_run"
+    # A fixed header beside the helper would stop the retry after a 401.
+    assert config["notesgraph"]["headers"] == {"x-notesgraph-run": "job-1234abcd"}
+    assert "pat" not in json.dumps(config["notesgraph"]).replace(str(job_dir), "")
+    # The runner's side of the run stays on the runner's token.
+    assert config["run"]["env"]["NG_TOKEN"] == "pat"
+    assert stat.S_IMODE((job_dir / "notesgraph-auth.json").stat().st_mode) == 0o600
+    assert "ut_run" not in json.dumps([argv, env]) and "ut_run" not in repr(run)
+
+
+def test_without_a_run_token_the_agent_has_the_runners(tmp_path):
+    """An older server, or one that could not make the token."""
+    claude_code_argv(job(runToken=None), "Do it", tmp_path, client())
+
+    config = json.loads((tmp_path / "mcp.json").read_text())["mcpServers"]
+    assert config["notesgraph"]["headers"]["Authorization"] == "Bearer pat"
+    assert "headersHelper" not in config["notesgraph"]
+    assert not (tmp_path / "notesgraph-auth.json").exists()
+
+
 def test_rules_reach_subagents_and_the_code_map_reaches_the_session(tmp_path):
     argv, _ = claude_code_argv(job(), "Do it", tmp_path, client(),
                                rules="Tag tasks #work.", session_context="workflow/x.py: f")
@@ -797,12 +831,14 @@ def test_a_claude_code_job_needs_a_connection(tmp_path, monkeypatch):
 def test_the_token_file_is_removed_after_the_run(tmp_path, monkeypatch, started):
     def fake_argv(j, prompt, job_dir, c, plugin_dir=None, **kw):
         (job_dir / "mcp.json").write_text("{}")
+        (job_dir / "notesgraph-auth.json").write_text("{}")
         return [sys.executable, "-c", "print('done')"], {}
     monkeypatch.setattr("workflow.deploy.jobs.claude_code_argv", fake_argv)
 
     out = run_job(job(model="workflow"), config={}, use_tmux=False, client=client(), tick_seconds=0.05)
     assert out["result"] == "done"
     assert not (tmp_path / "job-1234abcd" / "mcp.json").exists()
+    assert not (tmp_path / "job-1234abcd" / "notesgraph-auth.json").exists()
     assert started["saved"] == 1, "the run is filed in the task's memory"
 
 

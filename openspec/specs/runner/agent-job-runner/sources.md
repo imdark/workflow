@@ -2,7 +2,7 @@
 
 ## Code
 
-- `workflow/deploy/jobs.py`: the runner. `JobClient` (claim, report with the claim held, read a job), `ClaimLost`, `serve` (the claim loop and its slots), `run_job` and `_watch` (prepare a job by its model, launch it, follow it), `_Reporter` (transcript and lease), `_run_claimed` (the final report), `claude_code_argv`, `run_settings`, `research_argv`, `command_argv`, `_provider_argv`, `start_job_task`, `job_workdir`, `job_home`, `_prompt`, `model_route`, `profile_skills_plugin`, `keep_awake`, `follow_log`, and the built-in prompts.
+- `workflow/deploy/jobs.py`: the runner. `JobClient` (claim, report with the claim held, read a job), `ClaimLost`, `serve` (the claim loop and its slots), `run_job` and `_watch` (prepare a job by its model, launch it, follow it), `_Reporter` (transcript and lease), `_run_claimed` (the final report), `claude_code_argv`, `notesgraph_mcp`, `write_run_token`, `renew_run_token`, `run_settings`, `research_argv`, `command_argv`, `_provider_argv`, `start_job_task`, `job_workdir`, `job_home`, `_prompt`, `model_route`, `profile_skills_plugin`, `keep_awake`, `follow_log`, and the built-in prompts.
 - `workflow/deploy/job_exec.py`: the process inside the tmux session. `Narrator` (the transcript and the outcome), `run` (the opening lines, setup, the agent, stop handling, `result.json`, `exit_code`), `_record_crash`, `keep_awake`, the 10 minute linger in `main`.
 - `workflow/cli_agent.py`: `wf agent serve`, `attach`, `logs` and `jobs`, the lines `serve` prints for each event, and `_client_and_device`, which finds the workspace and the device.
 - `workflow/deploy/prereqs.py`: the tmux check and its install message.
@@ -17,7 +17,7 @@
 ## Tests
 
 - `tests/test_agent_jobs.py`: claiming, slots, the reporter, the prompt, narration, command jobs, routing of the model choice, cost and changes in reports, keeping a Mac awake.
-- `tests/test_agent_job_claims.py`: the claim sent with each report, a run whose claim is lost, a job given to its own runner again, two runners on one machine (with tmux and without), the tries at a finished run's report.
+- `tests/test_agent_job_claims.py`: the claim sent with each report, a run whose claim is lost, a job given to its own runner again and its new token, two runners on one machine (with tmux and without), the tries at a finished run's report.
 - `tests/test_agent_claude_code.py`: the Claude Code command line, `mcp.json`, allowed tools, profiles and their skills, research and OmniSeek, workflow jobs as tasks, the claude-code worktree, the time limit and waiting markers.
 - `tests/test_agent_logs.py`: `wf agent logs` and following a job.
 - `tests/test_agent_prereqs.py`: `wf agent serve` refuses to start without tmux.
@@ -53,6 +53,7 @@
 - `tools/wf-tools-mcp`: the `wf-tools` server a workflow job is given, and `wf agent runs` and `templates`.
 - `sessions/claude-accounts`: the Claude login a workflow job runs with.
 - `notes-graph: runners/runner-protocol`: the routes the runner calls (`devices/<device>/jobs/claim`, `jobs/<job>/report`, `jobs`, `jobs/<job>`, `devices/<device>`) and what their answers hold.
+- `notes-graph: platform/access-tokens`: what a run's own token may do.
 - `notes-graph: agents/agent-run-lifecycle`: queueing, leases, cancelling and the statuses a job goes through.
 - `notes-graph: agents/agent-definitions`: the `profile` a job carries.
 - `notes-graph: agents/agent-spend-and-routing`: `maxCostUsd` and the profile's `routing`.
@@ -95,7 +96,7 @@
 
 - A follow-up that is cut off and never claimed again stays marked as using the worktree of the run it follows (`in-use-by-<job id>` in that run's folder), so that worktree is never removed. Nothing is lost by it. Who clears such marks?
 - Ctrl-C. The help of `wf agent serve` (`workflow/cli_agent.py`) and `docs/CONVERSATION_CAPTURE.md` say a job already running "is left to finish". `serve` in `workflow/deploy/jobs.py` runs jobs on daemon threads and says Ctrl-C ends the runner without waiting. With tmux the job's process does go on in its session, but nothing reports its result, and the job is claimed again when its lease lapses. Which is meant is not written down, so no requirement covers Ctrl-C.
-- `docs/MOBILE_AGENTS.md` ("Devices say what they can run") says the runner reports its providers, MCP servers, repositories and `allow_commands` with each claim. The claim sends only `runnerId`, `leaseSeconds` and `kinds`. Is the report still planned?
+- `docs/MOBILE_AGENTS.md` ("Devices say what they can run") says the runner reports its providers, MCP servers, repositories and `allow_commands` with each claim. The claim sends only `runnerId`, `leaseSeconds`, `kinds` and `runToken`. Is the report still planned?
 - A comment in `claude_code_argv` says a run's time limit bounds it in place of a turn limit, and `_watch` leaves time spent on an open question out of that limit (tested in `tests/test_agent_claude_code.py`). `wf agent serve` gives a time limit only to command jobs, which cannot ask. Is a time limit for Claude Code jobs meant to be set?
 - A job's `tools` and `maxSteps` are read from the claim and never used. Are they meant to limit a device run, or only the in-tab loop?
 - After a cancel the runner does not read the transcript again, so lines written while the run stops ("✗ stopped", teardown output) stay in `log.txt` and are not sent to the server. Is that wanted?

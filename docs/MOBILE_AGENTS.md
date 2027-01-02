@@ -39,8 +39,8 @@ checkpoint and a handoff note.
 ## What a run carries: the checkpoint
 
 A checkpoint is a small set of files the runner uploads with its reports. It
-holds no secrets: `mcp.json` (the NotesGraph token) is never in it, and text
-goes through the same redaction the share links use.
+holds no secrets: `mcp.json` and `notesgraph-auth.json` (the NotesGraph tokens)
+are never in it, and text goes through the same redaction the share links use.
 
 ```
 checkpoint/
